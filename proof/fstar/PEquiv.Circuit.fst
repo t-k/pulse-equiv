@@ -93,13 +93,13 @@ let mk_and (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> if x then (c, b) else (c, LConst false)
   | _, LConst y -> if y then (c, a) else (c, LConst false)
-  | _ -> (GAnd a b :: c, LNode (length c) false)
+  | _ -> if a = b then (c, a) else (GAnd a b :: c, LNode (length c) false)
 
 let mk_xor (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> (c, (if x then lnot b else b))
   | _, LConst y -> (c, (if y then lnot a else a))
-  | _ -> (GXor a b :: c, LNode (length c) false)
+  | _ -> if a = b then (c, LConst false) else (GXor a b :: c, LNode (length c) false)
 
 let mk_or (c:circuit) (a b:lit) : circuit & lit =
   let (c', r) = mk_and c (lnot a) (lnot b) in
