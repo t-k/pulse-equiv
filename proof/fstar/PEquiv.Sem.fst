@@ -185,6 +185,8 @@ type env = list (nat & value)
 let rec replicate (#a:Type) (n:nat) (x:a) : list a =
   if n = 0 then [] else x :: replicate (n - 1) x
 
+let const_lane (w:nat) (n:nat) : sval = Some (wrap w n)
+
 let eval_operand (e:env) (t:ty) (o:operand) : res value =
   match o with
   | OReg r ->
@@ -199,7 +201,7 @@ let eval_operand (e:env) (t:ty) (o:operand) : res value =
      | TPtr -> Bad EStuck)
   | OVec ns ->
     (match t with
-     | TVec l w -> if length ns = l then Ok (VVec (map (fun (n:nat) -> Some (wrap w n)) ns)) else Bad EStuck
+     | TVec l w -> if length ns = l then Ok (VVec (map (const_lane w) ns)) else Bad EStuck
      | _ -> Bad EStuck)
   | OPoison ->
     (match t with
