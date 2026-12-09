@@ -33,7 +33,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Circuit Circuit.Word Circuit.Arith Circuit.Shift Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Instr Sym.Bits
+FSTAR_MODULES = IR Sem Equiv Sem.Test Circuit Circuit.Word Circuit.Arith Circuit.Shift Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Instr Sym.Bits Sym.Mem
 
 .PHONY: verify-fstar
 verify-fstar:
