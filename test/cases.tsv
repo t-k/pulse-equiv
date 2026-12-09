@@ -52,7 +52,6 @@ unsupported_param_attr	test/fixtures/unsupported.ll:param_deref	test/fixtures/un
 unsupported_variable_gep	test/fixtures/unsupported.ll:variable_gep	test/fixtures/unsupported.ll:ok	16	Unsupported	getelementptr
 unsupported_udiv	test/fixtures/unsupported.ll:has_udiv	test/fixtures/unsupported.ll:ok	16	Unsupported	udiv
 unsupported_load_metadata	test/fixtures/unsupported.ll:load_range_md	test/fixtures/unsupported.ll:ok	16	Unsupported	!range
-unsupported_freeze	test/fixtures/unsupported.ll:has_freeze	test/fixtures/unsupported.ll:ok	16	Unsupported	freeze
 unsupported_wide_int	test/fixtures/unsupported.ll:wide_int	test/fixtures/unsupported.ll:ok	16	Unsupported	i128
 unsupported_two_pointers	test/fixtures/unsupported.ll:two_pointers	test/fixtures/unsupported.ll:two_pointers	16	Unsupported	pointer
 unsupported_unreachable	test/fixtures/unsupported.ll:ends_unreachable	test/fixtures/unsupported.ll:ok	16	Unsupported	unreachable
@@ -69,3 +68,13 @@ error_control_chars	build/test/ctrl.ll:ok	test/fixtures/unsupported.ll:ok	16	Uns
 error_nul_byte	build/test/nul.ll:ok	test/fixtures/unsupported.ll:ok	16	Unsupported	control
 error_bytes_zero	test/fixtures/basic.ll:ret_five	test/fixtures/basic.ll:ret_five	0	Unsupported	bytes
 error_bytes_huge	test/fixtures/basic.ll:ret_five	test/fixtures/basic.ll:ret_five	99999	Unsupported	bytes
+switch_vs_select_chain	test/fixtures/basic.ll:classify_switch	test/fixtures/basic.ll:classify_chain	1	OracleEqual	-
+switch_case_value_differs	test/fixtures/basic.ll:classify_switch	test/fixtures/basic.ll:classify_chain_wrong_case	1	NotEqual	-
+switch_default_shares_target	test/fixtures/basic.ll:switch_default_shared	test/fixtures/basic.ll:is_nine	1	OracleEqual	-
+switch_on_poison	test/fixtures/basic.ll:switch_on_poison	test/fixtures/basic.ll:ret_one	8	UndefinedA	-
+freeze_of_defined_value	test/fixtures/basic.ll:freeze_defined	test/fixtures/basic.ll:cttz_plain	8	OracleEqual	-
+freeze_of_poison_is_arbitrary	test/fixtures/basic.ll:freeze_poison	test/fixtures/basic.ll:cttz_plain	8	NotEqual	bytes: 00 00 00 00 00 00 00 00
+freeze_of_poison_is_not_deterministic	test/fixtures/basic.ll:freeze_poison	test/fixtures/basic.ll:freeze_poison	8	NotEqual	-
+freeze_of_poison_unobserved	test/fixtures/basic.ll:freeze_poison_masked	test/fixtures/basic.ll:ret_zero	8	OracleEqual	-
+unsupported_freeze_pointer	test/fixtures/unsupported.ll:has_freeze	test/fixtures/unsupported.ll:ok	16	Unsupported	freeze
+unsupported_quoted_name	test/fixtures/unsupported.ll:quoted_value	test/fixtures/unsupported.ll:ok	16	Unsupported	quoted

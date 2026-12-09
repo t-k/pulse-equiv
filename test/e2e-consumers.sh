@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Check real SIMD kernels from sibling repositories: NEON, SSE2 and the scalar reference are
+# compiled from the shipped header and compared pairwise. Then mutate the header and require
+# each mutation to be caught, so a pass cannot come from a vacuous comparison.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export PEQUIV=${PEQUIV:-build/pequiv}
+work=build/e2e
+mkdir -p "$work"
+arm=arm64-apple-macos14
+x86=x86_64-apple-macos14
+pass=0
+fail=0
+skipped=0
+
+# expect NAME VERDICT FILE_A FILE_B
+expect() {
+  local output verdict
+  set +e
+  output=$(scripts/pequiv-check --a "$3" pequiv_entry --b "$4" pequiv_entry --bytes 16 2>&1)
+  set -e
+  verdict=$(printf '%s\n' "$output" | sed -n 's/^verdict: \([A-Za-z]*\).*/\1/p' | tail -n 1)
+  if [ "$verdict" = "$2" ]; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL $1: expected $2, got ${verdict:-none}"
+    printf '%s\n' "$output" | sed 's/^/    /'
+    fail=$((fail + 1))
+  fi
+}
+
+# build HEADER FN SCALAR_MACRO PREFIX -> PREFIX.{neon,sse2,scalar}.ll
+build() {
+  scripts/emit-ir.sh --header "$1" --fn "$2" --target "$arm" -o "$4.neon.ll"
+  scripts/emit-ir.sh --header "$1" --fn "$2" --target "$x86" -o "$4.sse2.ll"
+  scripts/emit-ir.sh --header "$1" --fn "$2" --target "$arm" --define "$3" -o "$4.scalar.ll"
+  scripts/emit-ir.sh --header "$1" --fn "$2" --target "$x86" --define "$3" -o "$4.scalar-x86.ll"
+  # The SIMD builds must really contain vector code and the scalar builds must not.
+  grep -q '<16 x i8>' "$4.neon.ll"
+  grep -q '<16 x i8>' "$4.sse2.ll"
+  if grep -q ' x i8>' "$4.scalar.ll" "$4.scalar-x86.ll"; then
+    echo "FAIL $2: scalar build contains vector code"
+    fail=$((fail + 1))
+  fi
+}
+
+kernel() { # HEADER FN SCALAR_MACRO
+  local prefix="$work/$2"
+  build "$1" "$2" "$3" "$prefix"
+  expect "$2 neon=scalar" OracleEqual "$prefix.neon.ll" "$prefix.scalar.ll"
+  expect "$2 sse2=scalar" OracleEqual "$prefix.sse2.ll" "$prefix.scalar-x86.ll"
+  expect "$2 neon=sse2" OracleEqual "$prefix.neon.ll" "$prefix.sse2.ll"
+}
+
+# mutant NAME HEADER FN SCALAR_MACRO PERL_SUBSTITUTION SIDE VERDICT
+# Applies the substitution to the first match in a copy of the header, rebuilds SIDE
+# (neon, sse2 or scalar) from it, and compares against the unmodified other side.
+mutant() {
+  local dir="$work/mutant-$1" original="$work/$3"
+  mkdir -p "$dir"
+  perl -0pe "$5" "$2" > "$dir/$(basename "$2")"
+  if cmp -s "$2" "$dir/$(basename "$2")"; then
+    echo "FAIL mutant $1: substitution did not change the header"
+    fail=$((fail + 1))
+    return 0
+  fi
+  if [ "$6" = sse2 ]; then
+    scripts/emit-ir.sh --header "$dir/$(basename "$2")" --fn "$3" --target "$x86" -o "$dir/sse2.ll"
+    expect "mutant $1" "$7" "$dir/sse2.ll" "$original.scalar-x86.ll"
+  elif [ "$6" = neon ]; then
+    scripts/emit-ir.sh --header "$dir/$(basename "$2")" --fn "$3" --target "$arm" -o "$dir/neon.ll"
+    expect "mutant $1" "$7" "$dir/neon.ll" "$original.scalar.ll"
+  else
+    scripts/emit-ir.sh --header "$dir/$(basename "$2")" --fn "$3" --target "$arm" --define "$4" -o "$dir/scalar.ll"
+    expect "mutant $1" "$7" "$original.neon.ll" "$dir/scalar.ll"
+  fi
+}
+
+ptok=${PULSETOK_DIR:-../pulsetok}/native/runtime/ptok_simd.h
+if [ -f "$ptok" ]; then
+  for fn in ptok_simd_first_non_ascii16 ptok_simd_ascii_lower_run16 ptok_simd_ascii_alpha_run16 ptok_simd_ascii_space_run16; do
+    kernel "$ptok" "$fn" PTOK_SCALAR_SCANS
+  done
+  f=ptok_simd_first_non_ascii16
+  mutant zero-result "$ptok" $f PTOK_SCALAR_SCANS 's/mask == 0ULL \? 16U :/mask == 0ULL ? 15U :/' neon NotEqual
+  mutant lane-shift "$ptok" $f PTOK_SCALAR_SCANS 's/\(ptok_simd_ctz64\(mask\) >> 2\)/(ptok_simd_ctz64(mask) >> 1)/' neon NotEqual
+  # On x86 clang marks ctz(0) as poison, so dropping the guard is visible in the IR. On AArch64
+  # clang emits a ctz that is defined at zero and the same edit yields equal IR: undefined
+  # behaviour that the C front end already resolved is outside what an IR-level check can see.
+  mutant zero-guard-x86 "$ptok" $f PTOK_SCALAR_SCANS 's/return mask == 0 \? 16U : ptok_simd_ctz32/return ptok_simd_ctz32/' sse2 UndefinedA
+  mutant zero-guard-arm "$ptok" $f PTOK_SCALAR_SCANS 's/return mask == 0ULL \? 16U : /return /' neon OracleEqual
+  mutant scalar-threshold "$ptok" $f PTOK_SCALAR_SCANS 's/p\[i\] >= 0x80U/p[i] > 0x80U/' scalar NotEqual
+else
+  echo "SKIP pulsetok: $ptok not found"
+  skipped=$((skipped + 1))
+fi
+
+femu=${FIREEMU_DIR:-../fireemu-fstar}/native/runtime/femu_simd_scan.h
+if [ -f "$femu" ]; then
+  for fn in femu_simd_first_non_ascii16 femu_simd_first_zero16 femu_simd_first_zero_or_slash16 femu_simd_first_json_special16; do
+    kernel "$femu" "$fn" FEMU_SCALAR_SCANS
+  done
+else
+  echo "SKIP fireemu-fstar: $femu not found"
+  skipped=$((skipped + 1))
+fi
+
+echo "consumer checks passed: $pass, failed: $fail, repositories skipped: $skipped"
+[ "$fail" -eq 0 ]

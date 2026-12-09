@@ -419,3 +419,109 @@ declare i2 @llvm.cttz.i2(i2, i1 immarg)
 !0 = !{!1, !1, i64 0}
 !1 = !{!"omnipotent char", !2, i64 0}
 !2 = !{!"Simple C/C++ TBAA"}
+
+; ---- switch and freeze ----
+define i32 @classify_switch(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  switch i8 %2, label %5 [
+    i8 0, label %3
+    i8 47, label %3
+    i8 92, label %4
+  ]
+
+3:
+  ret i32 1
+
+4:
+  ret i32 2
+
+5:
+  ret i32 0
+}
+
+define i32 @classify_chain(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  %3 = icmp eq i8 %2, 0
+  %4 = icmp eq i8 %2, 47
+  %5 = or i1 %3, %4
+  %6 = icmp eq i8 %2, 92
+  %7 = select i1 %6, i32 2, i32 0
+  %8 = select i1 %5, i32 1, i32 %7
+  ret i32 %8
+}
+
+define i32 @classify_chain_wrong_case(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  %3 = icmp eq i8 %2, 0
+  %4 = icmp eq i8 %2, 46
+  %5 = or i1 %3, %4
+  %6 = icmp eq i8 %2, 92
+  %7 = select i1 %6, i32 2, i32 0
+  %8 = select i1 %5, i32 1, i32 %7
+  ret i32 %8
+}
+
+define i32 @switch_default_shared(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  switch i8 %2, label %other [
+    i8 7, label %other
+    i8 9, label %nine
+  ]
+
+other:
+  %r = phi i32 [ 0, %1 ], [ 0, %1 ]
+  ret i32 %r
+
+nine:
+  ret i32 1
+}
+
+define i32 @is_nine(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  %3 = icmp eq i8 %2, 9
+  %4 = zext i1 %3 to i32
+  ret i32 %4
+}
+
+define i32 @switch_on_poison(ptr %0) {
+  %2 = load i64, ptr %0, align 1
+  %3 = call i64 @llvm.cttz.i64(i64 %2, i1 true)
+  switch i64 %3, label %4 [
+    i64 1, label %5
+  ]
+
+4:
+  ret i32 1
+
+5:
+  ret i32 1
+}
+
+define i32 @freeze_defined(ptr %0) {
+  %2 = load i64, ptr %0, align 1
+  %3 = freeze i64 %2
+  %4 = call i64 @llvm.cttz.i64(i64 %3, i1 false)
+  %5 = trunc i64 %4 to i32
+  ret i32 %5
+}
+
+define i32 @freeze_poison(ptr %0) {
+  %2 = load i64, ptr %0, align 1
+  %3 = call i64 @llvm.cttz.i64(i64 %2, i1 true)
+  %4 = freeze i64 %3
+  %5 = trunc i64 %4 to i32
+  ret i32 %5
+}
+
+define i32 @freeze_poison_masked(ptr %0) {
+  %2 = load i64, ptr %0, align 1
+  %3 = call i64 @llvm.cttz.i64(i64 %2, i1 true)
+  %4 = freeze i64 %3
+  %5 = trunc i64 %4 to i32
+  %6 = and i32 %5, 0
+  ret i32 %6
+}
+
+define i32 @ret_zero(ptr %0) {
+  ret i32 0
+}

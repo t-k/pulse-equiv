@@ -66,8 +66,7 @@ define i32 @load_range_md(ptr %0) {
 }
 
 define i32 @has_freeze(ptr %0) {
-  %2 = load i32, ptr %0, align 1
-  %3 = freeze i32 %2
+  %2 = freeze ptr %0
   ret i32 5
 }
 
@@ -97,3 +96,8 @@ define i32 @ends_unreachable(ptr %0) {
 declare i32 @mystery(ptr)
 
 !0 = !{i8 0, i8 2}
+
+define i32 @quoted_value(ptr %0) {
+  %"my value" = load i8, ptr %0, align 1
+  ret i32 5
+}

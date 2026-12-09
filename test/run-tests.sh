@@ -68,4 +68,4 @@ while IFS=$'\t' read -r op shape flag rhs cfg rel; do
 done < verification/pict/binop_pairs.tsv
 
 echo "hand-written: $hand, generated: $generated, passed: $pass, failed: $fail"
-[ "$fail" -eq 0 ] && [ "$hand" -ge 70 ] && [ "$generated" -ge 48 ]
+[ "$fail" -eq 0 ] && [ "$hand" -ge 79 ] && [ "$generated" -ge 48 ]

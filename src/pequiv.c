@@ -30,6 +30,7 @@ enum {
   MAX_BLOCKS = 2048,
   MAX_ARGS = 8,
   MAX_PHI_INCOMING = 256,
+  MAX_SWITCH_CASES = 256,
   MAX_SCALAR_BITS = 64,
   MAX_LANES = 64,
   MAX_CONTRACT_BYTES = 4096
@@ -206,8 +207,10 @@ typedef enum {
   OP_GEP,
   OP_PHI,
   OP_CTTZ,
+  OP_FREEZE,
   OP_BR,
   OP_CONDBR,
+  OP_SWITCH,
   OP_RET
 } op_t;
 
@@ -235,8 +238,11 @@ typedef struct {
   int incoming_count;
   opnd_t *incoming;
   const char **incoming_label;
-  const char *target_true;
+  const char *target_true; /* br target, condbr true target, switch default */
   const char *target_false;
+  int case_count;
+  const char **case_value; /* SMT literals */
+  const char **case_label;
 } ins_t;
 
 typedef struct {
@@ -271,6 +277,7 @@ typedef struct {
   int count;
   int pos;
   int line;
+  bool has_quoted_name; /* a %"..." or @"..." name, which this translator does not accept */
 } cur_t;
 
 static bool is_word_char(char ch) {
@@ -308,7 +315,7 @@ static char *read_file(const char *path, size_t *out_len) {
 
 /* Split one line into tokens. A ';' starts a comment. */
 static cur_t tokenize(const char *text, size_t len, int line) {
-  cur_t cur = {arena_alloc(sizeof(char *) * 64), 0, 0, line};
+  cur_t cur = {arena_alloc(sizeof(char *) * 64), 0, 0, line, false};
   int cap = 64;
   size_t i = 0;
   while (i < len) {
@@ -332,8 +339,9 @@ static cur_t tokenize(const char *text, size_t len, int line) {
       i++;
     } else if (ch == '%' || ch == '@' || ch == '!') {
       i++;
-      if (i < len && text[i] == '"') {
-        unsupported(line, "quoted names are not supported");
+      if (i < len && text[i] == '"' && ch != '!') {
+        /* Reported only if the line belongs to the requested function. */
+        cur.has_quoted_name = true;
       }
       while (i < len && is_word_char(text[i])) {
         i++;
@@ -821,6 +829,17 @@ static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t re
     ins->a = parse_operand(cur, ins->ty);
     return;
   }
+  if (strcmp(opcode, "switch") == 0) {
+    ins->op = OP_SWITCH;
+    ins->cond_ty = parse_int_type(cur);
+    ins->c = parse_operand(cur, ins->cond_ty);
+    expect(cur, ",");
+    ins->target_true = parse_label_ref(cur);
+    expect(cur, "[");
+    ins->case_value = arena_alloc(sizeof(char *) * MAX_SWITCH_CASES);
+    ins->case_label = arena_alloc(sizeof(char *) * MAX_SWITCH_CASES);
+    return;
+  }
   if (strcmp(peek(cur), "label") == 0) {
     ins->op = OP_BR;
     ins->target_true = parse_label_ref(cur);
@@ -839,7 +858,7 @@ static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t re
 static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
   ins->line = cur->line;
   const char *first = next_tok(cur);
-  if (strcmp(first, "ret") == 0 || strcmp(first, "br") == 0) {
+  if (strcmp(first, "ret") == 0 || strcmp(first, "br") == 0 || strcmp(first, "switch") == 0) {
     parse_terminator(cur, ins, first, ret_ty);
     parse_trailer(cur);
     return;
@@ -877,6 +896,13 @@ static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
   } else if (strcmp(opcode, "phi") == 0) {
     ins->op = OP_PHI;
     parse_phi(cur, ins);
+  } else if (strcmp(opcode, "freeze") == 0) {
+    ins->op = OP_FREEZE;
+    ins->ty = parse_type(cur);
+    if (ins->ty.kind == TY_PTR) {
+      unsupported(cur->line, "freeze of a pointer is not supported");
+    }
+    ins->a = parse_operand(cur, ins->ty);
   } else if (strcmp(opcode, "call") == 0) {
     parse_call(cur, ins);
   } else {
@@ -975,6 +1001,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
   bool have_layout = false;
   bool in_body = false;
   bool done = false;
+  ins_t *open_switch = NULL;
   int line = 0;
   size_t start = 0;
   while (start < len && !done) {
@@ -1003,6 +1030,9 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       if (!match) {
         continue;
       }
+      if (cur.has_quoted_name) {
+        unsupported(line, "quoted names are not supported");
+      }
       fn->name = fn_name;
       fn->line = line;
       parse_define(&cur, fn);
@@ -1010,6 +1040,30 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       fn->blocks[0].label_line = line;
       fn->block_count = 1;
       in_body = true;
+      continue;
+    }
+    if (cur.has_quoted_name) {
+      unsupported(line, "quoted names are not supported");
+    }
+    if (open_switch != NULL) {
+      /* Case lines of a switch: `iN <const>, label %target`, closed by `]`. */
+      if (accept(&cur, "]")) {
+        parse_trailer(&cur);
+        open_switch = NULL;
+        continue;
+      }
+      if (open_switch->case_count == MAX_SWITCH_CASES) {
+        unsupported(line, "switch has more than %d cases", MAX_SWITCH_CASES);
+      }
+      if (!ty_eq(parse_int_type(&cur), open_switch->cond_ty)) {
+        unsupported(line, "switch case type differs from the condition type");
+      }
+      open_switch->case_value[open_switch->case_count] = bv_lit(open_switch->cond_ty.bits, parse_int_const(&cur, open_switch->cond_ty.bits));
+      expect(&cur, ",");
+      open_switch->case_label[open_switch->case_count++] = parse_label_ref(&cur);
+      if (cur.pos != cur.count) {
+        unsupported(line, "unexpected token '%s' after switch case", peek(&cur));
+      }
       continue;
     }
     if (strcmp(cur.tok[0], "}") == 0) {
@@ -1030,6 +1084,9 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       unsupported(line, "more than %d instructions", MAX_INSTRUCTIONS);
     }
     parse_instruction(&cur, &fn->ins[fn->ins_count++], fn->ret_ty);
+    if (fn->ins[fn->ins_count - 1].op == OP_SWITCH) {
+      open_switch = &fn->ins[fn->ins_count - 1];
+    }
     fn->blocks[fn->block_count - 1].count++;
   }
   if (fn->name == NULL) {
@@ -1050,7 +1107,23 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
 /* ---------- control-flow order ---------- */
 
 static bool is_terminator(op_t op) {
-  return op == OP_BR || op == OP_CONDBR || op == OP_RET;
+  return op == OP_BR || op == OP_CONDBR || op == OP_SWITCH || op == OP_RET;
+}
+
+/* Does this terminator have an edge to the block called `label`? */
+static bool branches_to(const ins_t *term, const char *label) {
+  if (term->op == OP_RET) {
+    return false;
+  }
+  if (strcmp(term->target_true, label) == 0 || (term->op == OP_CONDBR && strcmp(term->target_false, label) == 0)) {
+    return true;
+  }
+  for (int i = 0; i < term->case_count; i++) {
+    if (strcmp(term->case_label[i], label) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static int find_block(const fn_t *fn, const char *label, int line) {
@@ -1110,6 +1183,9 @@ static void dfs_visit(dfs_t *dfs, int block) {
     dfs_visit(dfs, find_block(dfs->fn, term->target_true, term->line));
     if (term->op == OP_CONDBR) {
       dfs_visit(dfs, find_block(dfs->fn, term->target_false, term->line));
+    }
+    for (int i = 0; i < term->case_count; i++) {
+      dfs_visit(dfs, find_block(dfs->fn, term->case_label[i], term->line));
     }
   }
   dfs->state[block] = 2;
@@ -1417,9 +1493,7 @@ static void emit_phi(emit_t *em, const ins_t *ins, int block) {
   for (int i = 0; i < ins->incoming_count; i++) {
     int pred = find_block(fn, ins->incoming_label[i], ins->line);
     const ins_t *term = terminator_of(fn, pred);
-    bool is_pred = term->op != OP_RET && (strcmp(term->target_true, label) == 0 ||
-                                          (term->op == OP_CONDBR && strcmp(term->target_false, label) == 0));
-    if (!is_pred) {
+    if (!branches_to(term, label)) {
       unsupported(ins->line, "phi names '%%%s', which does not branch here", ins->incoming_label[i]);
     }
     if (!em->emitted[pred]) {
@@ -1456,8 +1530,55 @@ static void emit_phi(emit_t *em, const ins_t *ins, int block) {
   emit_def(em, ins, sb_text(&value), sb_text(&poison));
 }
 
+/* One edge per distinct target: taken when the value matches one of that target's cases, or,
+ * for the default target, when it matches no case at all. */
+static void emit_switch(emit_t *em, const ins_t *ins, const char *label, const char *reach) {
+  const char *v = val(em, ins->c, ins->cond_ty, ins->line);
+  sb_add(&em->undefined, " (and %s %s)", reach, poi(em, ins->c));
+  sb_t any_case = {0};
+  sb_add(&any_case, "(or false");
+  for (int i = 0; i < ins->case_count; i++) {
+    for (int j = 0; j < i; j++) {
+      if (strcmp(ins->case_value[i], ins->case_value[j]) == 0) {
+        unsupported(ins->line, "duplicate switch case value");
+      }
+    }
+    sb_add(&any_case, " (= %s %s)", v, ins->case_value[i]);
+  }
+  sb_add(&any_case, ")");
+  for (int t = -1; t < ins->case_count; t++) {
+    const char *target = t < 0 ? ins->target_true : ins->case_label[t];
+    bool first_mention = t < 0 || strcmp(target, ins->target_true) != 0;
+    for (int j = 0; j < t && first_mention; j++) {
+      first_mention = strcmp(ins->case_label[j], target) != 0;
+    }
+    if (!first_mention) {
+      continue;
+    }
+    sb_t taken = {0};
+    sb_add(&taken, t < 0 ? "(or (not %s)" : "(or false", sb_text(&any_case));
+    for (int i = 0; i < ins->case_count; i++) {
+      if (strcmp(ins->case_label[i], target) == 0) {
+        sb_add(&taken, " (= %s %s)", v, ins->case_value[i]);
+      }
+    }
+    sb_add(em->out, "(define-fun %s () Bool (and %s %s)))\n", edge_name(em, label, target), reach, sb_text(&taken));
+  }
+}
+
+static void emit_freeze(emit_t *em, const ins_t *ins) {
+  /* freeze turns poison into an arbitrary fixed value: a fresh unconstrained constant. */
+  const char *x = val(em, ins->a, ins->ty, ins->line);
+  sb_add(em->out, "(declare-const |%s.%s.frozen| (_ BitVec %u))\n", em->side, ins->dst, ty_total_bits(ins->ty));
+  emit_def(em, ins, fmt_text("(ite %s |%s.%s.frozen| %s)", poi(em, ins->a), em->side, ins->dst, x), "false");
+}
+
 static void emit_terminator(emit_t *em, const ins_t *ins, int block, const char *reach) {
   const char *label = em->fn->blocks[block].label;
+  if (ins->op == OP_SWITCH) {
+    emit_switch(em, ins, label, reach);
+    return;
+  }
   if (ins->op == OP_RET) {
     const char *v = val(em, ins->a, ins->ty, ins->line);
     sb_add(&em->ret_value, "(ite %s %s ", reach, v);
@@ -1488,9 +1609,7 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
   sb_add(&reach_def, block == 0 ? "true" : "(or false");
   for (int k = 0; k < position && block != 0; k++) {
     const ins_t *term = terminator_of(fn, order[k]);
-    bool branches_here = term->op != OP_RET && (strcmp(term->target_true, b->label) == 0 ||
-                                                (term->op == OP_CONDBR && strcmp(term->target_false, b->label) == 0));
-    if (branches_here) {
+    if (branches_to(term, b->label)) {
       sb_add(&reach_def, " %s", edge_name(em, fn->blocks[order[k]].label, b->label));
     }
   }
@@ -1520,8 +1639,12 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
     case OP_CTTZ:
       emit_cttz(em, ins);
       break;
+    case OP_FREEZE:
+      emit_freeze(em, ins);
+      break;
     case OP_BR:
     case OP_CONDBR:
+    case OP_SWITCH:
     case OP_RET:
       emit_terminator(em, ins, block, reach);
       break;
