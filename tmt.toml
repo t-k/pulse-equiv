@@ -1,0 +1,8 @@
+# targeted-mutation-c configuration
+build_cmd = "mkdir -p build && $CC -std=c11 -O2 -Wall -Wextra -Werror -o build/pequiv-tmt src/pequiv.c"
+test_cmd = "w=$(mktemp -d) && TEST_SKIP_LLVM_AS=1 PEQUIV=build/pequiv-tmt TEST_WORK=$w test/run-tests.sh; rc=$?; rm -rf \"$w\"; exit $rc"
+include = "src/*.c"
+deterministic = true
+timeout_as_killed = true
+jobs = 4
+profile = "targeted"
