@@ -93,3 +93,59 @@ let shl_const_ok (asg:assignment) (c:circuit) (n:nat) (xs:list lit)
   append_length (zeros n) xs;
   split_ok asg c (length xs) (zeros n @ xs);
   take_drop (length xs) (zeros n @ xs)
+
+(* ---- comparisons ---- *)
+
+let ult_word (c:circuit) (xs ys:list lit) : circuit & lit =
+  let (c', _, co) = sub_word c xs ys in
+  (c', lnot co)
+
+let ult_word_ok (asg:assignment) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ length xs == length ys)
+          (ensures (let (c', r) = ult_word c xs ys in
+                    ext c c' /\ wf c' r /\ lval asg c' r == (bval asg c xs < bval asg c ys))) =
+  sub_word_ok asg c xs ys;
+  let (c', _, co) = sub_word c xs ys in
+  lnot_ok asg c' co
+
+(* Inverting the top bit maps signed order onto unsigned order. *)
+let flip_msb (xs:list lit) : list lit =
+  if length xs = 0 then xs
+  else
+    match S.drop (length xs - 1) xs with
+    | [m] -> S.take (length xs - 1) xs @ [lnot m]
+    | _ -> xs
+
+let flip_msb_ok (asg:assignment) (c:circuit) (xs:list lit)
+  : Lemma (requires wfs c xs /\ length xs > 0)
+          (ensures wfs c (flip_msb xs) /\ length (flip_msb xs) == length xs /\
+                   bval asg c (flip_msb xs) ==
+                   S.to_signed (length xs) (bval asg c xs) + pow2 (length xs - 1)) =
+  let w = length xs in
+  let lo = S.take (w - 1) xs in
+  take_drop (w - 1) xs;
+  split_ok asg c (w - 1) xs;
+  bval_bound asg c xs;
+  bval_bound asg c lo;
+  FStar.Math.Lemmas.small_mod (bval asg c xs) (pow2 w);
+  match S.drop (w - 1) xs with
+  | [m] ->
+    wfs_append c lo [m];
+    bval_append asg c lo [m];
+    lnot_ok asg c m;
+    wfs_append c lo [lnot m];
+    bval_append asg c lo [lnot m];
+    append_length lo [lnot m]
+
+let slt_word (c:circuit) (xs ys:list lit) : circuit & lit =
+  ult_word c (flip_msb xs) (flip_msb ys)
+
+let slt_word_ok (asg:assignment) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ length xs == length ys /\ length xs > 0)
+          (ensures (let (c', r) = slt_word c xs ys in
+                    let w = length xs in
+                    ext c c' /\ wf c' r /\
+                    lval asg c' r == (S.to_signed w (bval asg c xs) < S.to_signed w (bval asg c ys)))) =
+  flip_msb_ok asg c xs;
+  flip_msb_ok asg c ys;
+  ult_word_ok asg c (flip_msb xs) (flip_msb ys)
