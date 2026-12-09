@@ -49,3 +49,8 @@ verify-fstar:
 .PHONY: test-diff-fstar
 test-diff-fstar: build/pequiv verify-fstar
 	DIFF_MIN_FUNCTIONS=200 python3 test/diff-fstar.py
+
+# The verified path on the consumer kernels (needs build/e2e and verify-fstar).
+.PHONY: test-e2e-checked
+test-e2e-checked: build/pequiv verify-fstar
+	test/e2e-checked.sh

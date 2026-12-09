@@ -1,0 +1,40 @@
+#!/bin/bash
+# usage: check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL
+# Builds a native checker for one pair from the verified F* development and runs it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FSTAR_HOME="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}"
+SOLVER="${PEQUIV_SOLVER:-cadical}"
+work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+# The module name carries a digest of the inputs, so a checked file or an
+# extraction left over from another pair can never be taken for this one.
+tag="$(cat "$1" "$3" | shasum -a 256 | cut -c1-16)$(printf '%s|%s|%s|%s' "$2" "$4" "$5" "$6" | shasum -a 256 | cut -c1-8)"
+mod="Pair$tag"
+{
+  echo "module $mod"
+  echo "open PEquiv.IR"
+  echo "let fa : func ="; "$ROOT/build/pequiv" fstar --fn "$1" "$2"
+  echo "let fb : func ="; "$ROOT/build/pequiv" fstar --fn "$3" "$4"
+  echo "let problem (u:unit) = PEquiv.Verdict.problem $5 fa fb $6"
+  echo "let check (proof:list PEquiv.Lrat.step) : bool = PEquiv.Verdict.check $5 fa fb $6 proof"
+} > "$work/$mod.fst"
+cp "$ROOT/tools/driver.ml" "$work/"
+cd "$work"
+# The pair's own checked file goes to a private directory: runs in parallel
+# would otherwise overwrite each other's Kern.fst.checked.
+mkdir cache
+"$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
+  --already_cached 'PEquiv' --cache_checked_modules "$mod.fst" > fstar.log 2>&1 || { cat fstar.log; exit 4; }
+"$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
+  --codegen OCaml --custard_entry "$mod.problem" --custard_entry "$mod.check" -o Kern.ml "$mod.fst" > extract.log 2>&1 || { cat extract.log; exit 4; }
+grep -q "pair${tag}_check" Kern.ml || { echo "check-pair: the extraction does not contain this pair"; exit 4; }
+sed -i.bak -e "s/pair${tag}_problem/problem/g; s/pair${tag}_check/check/g; s/pEquiv_Lrat_step/step/g" Kern.ml
+PATH="/usr/bin:$PATH" OCAMLPATH="$FSTAR_HOME/lib" opam exec --switch pequiv -- \
+  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
+# A run that exceeds the limit proves nothing: report it as Unknown.
+limit="${PEQUIV_TIME_LIMIT:-300}"
+rc=0
+perl -e 'alarm shift; exec @ARGV' "$limit" ./checker "$work" "$SOLVER" || rc=$?
+if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
+exit "$rc"

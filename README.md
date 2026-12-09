@@ -77,3 +77,18 @@ The verified checker is not there yet: `OracleEqual` still trusts the translator
 2. M2: core IR semantics in F*, bit-blasting to AIG/CNF, and a checker with a soundness theorem that connects the two functions and the contract to the CNF, so a correct UNSAT proof of the wrong formula cannot yield `CheckedEqual`.
 3. M3: one arbitrary-length loop (`span_is_pure_ascii` in `pulsetok`) from the 16-byte lemma, with initial, preserved, early-exit, tail and progress obligations tied to the real CFG.
 4. Later: target intrinsics (`llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32cx`, `llvm.vector.reduce.*`), rewrite-based preprocessing, function contracts.
+
+## The checked path
+
+`tools/check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL` answers with a verdict whose positive case is backed by a theorem:
+
+- `PEquiv.Verdict.check_sound`: if `check n fa fb fuel proof` returns true, then `PEquiv.Equiv.equivalent fa fb n`.
+- `check` builds both symbolic runs (`PEquiv.Sym.*`), the miter (`PEquiv.Miter`), the clauses (`PEquiv.Cnf`) and replays the solver's LRAT proof (`PEquiv.Lrat`). All of it is proved in F* and extracted to OCaml.
+- Outside the trusted base: the SAT solver (CaDiCaL), its proof file, the LRAT parser and the driver (`tools/driver.ml`). A solver that lies is rejected (`test/fake-solver-unsat.sh`).
+- Inside the trusted base: the F* semantics, the translation from `.ll` text to the F* `func` value (`pequiv fstar`), F* and its extraction, the OCaml compiler.
+
+Verdicts: `Equal (checked)`, `NotProved` (the solver found an assignment; not yet replayed against the semantics), `Refused` (an instruction outside the checked fragment), `Unknown` (proof rejected, solver failure or time limit).
+
+Not in the checked fragment yet: `mul`, `shl nuw/nsw`, `lshr/ashr exact`, vector `select` on a scalar condition, poison constants, vector return values. Control flow that joins is executed once per path, so code with many joins does not finish (2 of the 24 consumer pairs); merging states at joins is the next step.
+
+`make test-e2e-checked` runs the consumer kernels through this path. It needs OCaml 5.3.0 in the opam switch `pequiv`.
