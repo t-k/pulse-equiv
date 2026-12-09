@@ -1,0 +1,282 @@
+(* Boolean circuits with sharing, and word-level operations built from them.
+
+   A circuit is an append-only list of gates. Every builder returns the grown
+   circuit and the literals of its result, and comes with a lemma that relates
+   the value of those literals, under any assignment of the inputs, to the
+   arithmetic meaning of the operation. The symbolic executor is built from
+   these, so its formulas mean what PEquiv.Sem says. *)
+module PEquiv.Circuit
+
+open FStar.List.Tot
+
+type lit =
+  | LConst : bool -> lit
+  | LNode : id:nat -> neg:bool -> lit
+
+type gate =
+  | GIn : var:nat -> gate
+  | GAnd : lit -> lit -> gate
+  | GXor : lit -> lit -> gate
+
+(* Newest gate first. The id of a gate is the number of gates below it. *)
+type circuit = list gate
+
+type assignment = nat -> bool
+
+let rec node_val (vs:list bool) (id:nat) : bool =
+  match vs with
+  | [] -> false
+  | v :: tl -> if id = length tl then v else node_val tl id
+
+let lit_val (vs:list bool) (l:lit) : bool =
+  match l with
+  | LConst b -> b
+  | LNode id neg -> node_val vs id <> neg
+
+let gate_val (asg:assignment) (vs:list bool) (g:gate) : bool =
+  match g with
+  | GIn v -> asg v
+  | GAnd a b -> lit_val vs a && lit_val vs b
+  | GXor a b -> lit_val vs a <> lit_val vs b
+
+let rec eval (asg:assignment) (c:circuit) : list bool =
+  match c with
+  | [] -> []
+  | g :: tl -> let vs = eval asg tl in gate_val asg vs g :: vs
+
+let lval (asg:assignment) (c:circuit) (l:lit) : bool = lit_val (eval asg c) l
+
+let rec eval_length (asg:assignment) (c:circuit)
+  : Lemma (length (eval asg c) == length c) [SMTPat (eval asg c)] =
+  match c with
+  | [] -> ()
+  | _ :: tl -> eval_length asg tl
+
+let wf (c:circuit) (l:lit) : bool =
+  match l with
+  | LConst _ -> true
+  | LNode id _ -> id < length c
+
+(* c' is c with zero or more gates added. *)
+let rec ext (c c':circuit) : Tot bool (decreases c') =
+  c = c' || (match c' with | [] -> false | _ :: tl -> ext c tl)
+
+let rec ext_length (c c':circuit)
+  : Lemma (requires ext c c') (ensures length c <= length c') (decreases c') =
+  if c = c' then () else match c' with | _ :: tl -> ext_length c tl
+
+let rec ext_trans (c1 c2 c3:circuit)
+  : Lemma (requires ext c1 c2 /\ ext c2 c3) (ensures ext c1 c3) (decreases c3) =
+  if c2 = c3 then () else match c3 with | _ :: tl -> ext_trans c1 c2 tl
+
+let ext_wf (c c':circuit) (l:lit)
+  : Lemma (requires ext c c' /\ wf c l) (ensures wf c' l) =
+  ext_length c c'
+
+(* Adding gates never changes the value of an existing literal. *)
+let rec ext_lval (asg:assignment) (c c':circuit) (l:lit)
+  : Lemma (requires ext c c' /\ wf c l) (ensures lval asg c' l == lval asg c l) (decreases c') =
+  if c = c' then ()
+  else match c' with
+       | _ :: tl -> ext_lval asg c tl l; ext_length c tl
+
+(* ---- single gates, with constant folding ---- *)
+
+let lnot (l:lit) : lit =
+  match l with
+  | LConst b -> LConst (not b)
+  | LNode id neg -> LNode id (not neg)
+
+let mk_in (c:circuit) (v:nat) : circuit & lit = (GIn v :: c, LNode (length c) false)
+
+let mk_and (c:circuit) (a b:lit) : circuit & lit =
+  match a, b with
+  | LConst x, _ -> if x then (c, b) else (c, LConst false)
+  | _, LConst y -> if y then (c, a) else (c, LConst false)
+  | _ -> (GAnd a b :: c, LNode (length c) false)
+
+let mk_xor (c:circuit) (a b:lit) : circuit & lit =
+  match a, b with
+  | LConst x, _ -> (c, (if x then lnot b else b))
+  | _, LConst y -> (c, (if y then lnot a else a))
+  | _ -> (GXor a b :: c, LNode (length c) false)
+
+let mk_or (c:circuit) (a b:lit) : circuit & lit =
+  let (c', r) = mk_and c (lnot a) (lnot b) in
+  (c', lnot r)
+
+(* s ? a : b, as b xor (s and (a xor b)) *)
+let mk_mux (c:circuit) (s a b:lit) : circuit & lit =
+  let (c1, d) = mk_xor c a b in
+  let (c2, m) = mk_and c1 s d in
+  mk_xor c2 b m
+
+let lnot_ok (asg:assignment) (c:circuit) (l:lit)
+  : Lemma (wf c (lnot l) == wf c l /\ lval asg c (lnot l) == not (lval asg c l)) = ()
+
+let mk_in_ok (asg:assignment) (c:circuit) (v:nat)
+  : Lemma (let (c', r) = mk_in c v in ext c c' /\ wf c' r /\ lval asg c' r == asg v) = ()
+
+let mk_and_ok (asg:assignment) (c:circuit) (a b:lit)
+  : Lemma (requires wf c a /\ wf c b)
+          (ensures (let (c', r) = mk_and c a b in
+                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a && lval asg c b))) = ()
+
+let mk_xor_ok (asg:assignment) (c:circuit) (a b:lit)
+  : Lemma (requires wf c a /\ wf c b)
+          (ensures (let (c', r) = mk_xor c a b in
+                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a <> lval asg c b))) = ()
+
+let mk_or_ok (asg:assignment) (c:circuit) (a b:lit)
+  : Lemma (requires wf c a /\ wf c b)
+          (ensures (let (c', r) = mk_or c a b in
+                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a || lval asg c b))) =
+  mk_and_ok asg c (lnot a) (lnot b)
+
+let mk_mux_ok (asg:assignment) (c:circuit) (s a b:lit)
+  : Lemma (requires wf c s /\ wf c a /\ wf c b)
+          (ensures (let (c', r) = mk_mux c s a b in
+                    ext c c' /\ wf c' r /\
+                    lval asg c' r == (if lval asg c s then lval asg c a else lval asg c b))) =
+  let (c1, d) = mk_xor c a b in
+  mk_xor_ok asg c a b;
+  ext_wf c c1 s; ext_lval asg c c1 s;
+  let (c2, m) = mk_and c1 s d in
+  mk_and_ok asg c1 s d;
+  ext_trans c c1 c2;
+  ext_wf c c2 b; ext_lval asg c c2 b;
+  mk_xor_ok asg c2 b m;
+  let (c3, _) = mk_xor c2 b m in
+  ext_trans c c2 c3
+
+(* ---- words: lists of literals, least significant bit first ---- *)
+
+let rec wfs (c:circuit) (bs:list lit) : bool =
+  match bs with
+  | [] -> true
+  | b :: tl -> wf c b && wfs c tl
+
+let b2n (b:bool) : nat = if b then 1 else 0
+
+let rec bval (asg:assignment) (c:circuit) (bs:list lit) : nat =
+  match bs with
+  | [] -> 0
+  | b :: tl -> b2n (lval asg c b) + 2 * bval asg c tl
+
+let rec bval_bound (asg:assignment) (c:circuit) (bs:list lit)
+  : Lemma (bval asg c bs < pow2 (length bs)) =
+  match bs with
+  | [] -> ()
+  | _ :: tl -> bval_bound asg c tl
+
+let rec ext_wfs (c c':circuit) (bs:list lit)
+  : Lemma (requires ext c c' /\ wfs c bs) (ensures wfs c' bs) =
+  match bs with
+  | [] -> ()
+  | b :: tl -> ext_wf c c' b; ext_wfs c c' tl
+
+let rec ext_bval (asg:assignment) (c c':circuit) (bs:list lit)
+  : Lemma (requires ext c c' /\ wfs c bs) (ensures bval asg c' bs == bval asg c bs) =
+  match bs with
+  | [] -> ()
+  | b :: tl -> ext_lval asg c c' b; ext_bval asg c c' tl
+
+(* ---- addition ---- *)
+
+let full_add (c:circuit) (x y cin:lit) : circuit & lit & lit =
+  let (c1, t) = mk_xor c x y in
+  let (c2, s) = mk_xor c1 t cin in
+  let (c3, g) = mk_and c2 x y in
+  let (c4, p) = mk_and c3 t cin in
+  let (c5, cout) = mk_or c4 g p in
+  (c5, s, cout)
+
+let full_add_ok (asg:assignment) (c:circuit) (x y cin:lit)
+  : Lemma (requires wf c x /\ wf c y /\ wf c cin)
+          (ensures (let (c', s, cout) = full_add c x y cin in
+                    ext c c' /\ wf c' s /\ wf c' cout /\
+                    b2n (lval asg c' s) + 2 * b2n (lval asg c' cout) ==
+                    b2n (lval asg c x) + b2n (lval asg c y) + b2n (lval asg c cin))) =
+  let (c1, t) = mk_xor c x y in
+  mk_xor_ok asg c x y;
+  ext_wf c c1 cin; ext_lval asg c c1 cin;
+  let (c2, s) = mk_xor c1 t cin in
+  mk_xor_ok asg c1 t cin;
+  ext_trans c c1 c2;
+  ext_wf c c2 x; ext_wf c c2 y; ext_lval asg c c2 x; ext_lval asg c c2 y;
+  let (c3, g) = mk_and c2 x y in
+  mk_and_ok asg c2 x y;
+  ext_trans c c2 c3; ext_trans c1 c2 c3;
+  ext_wf c1 c3 t; ext_lval asg c1 c3 t;
+  ext_wf c c3 cin; ext_lval asg c c3 cin;
+  let (c4, p) = mk_and c3 t cin in
+  mk_and_ok asg c3 t cin;
+  ext_wf c3 c4 g; ext_lval asg c3 c4 g;
+  let (c5, cout) = mk_or c4 g p in
+  mk_or_ok asg c4 g p;
+  ext_trans c3 c4 c5; ext_trans c c3 c5; ext_trans c2 c3 c5;
+  ext_wf c2 c5 s; ext_lval asg c2 c5 s
+
+let add_step_arith (n:nat) (s cout x y cin rest co xt yt:nat)
+  : Lemma (requires s + 2 * cout == x + y + cin /\ rest + pow2 n * co == xt + yt + cout)
+          (ensures (s + 2 * rest) + pow2 (n + 1) * co == (x + 2 * xt) + (y + 2 * yt) + cin) =
+  FStar.Math.Lemmas.pow2_double_mult n;
+  FStar.Math.Lemmas.paren_mul_right 2 (pow2 n) co
+
+let rec add_bits (c:circuit) (xs ys:list lit) (cin:lit)
+  : Tot (circuit & list lit & lit) (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, s, cout) = full_add c x y cin in
+    let (c2, rest, co) = add_bits c1 xt yt cout in
+    (c2, s :: rest, co)
+  | _ -> (c, [], cin)
+
+(* The sum bits and the carry out hold xs + ys + cin exactly. *)
+let rec add_bits_ok (asg:assignment) (c:circuit) (xs ys:list lit) (cin:lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ wf c cin /\ length xs == length ys)
+          (ensures (let (c', rs, co) = add_bits c xs ys cin in
+                    ext c c' /\ wfs c' rs /\ wf c' co /\ length rs == length xs /\
+                    bval asg c' rs + pow2 (length xs) * b2n (lval asg c' co) ==
+                    bval asg c xs + bval asg c ys + b2n (lval asg c cin)))
+          (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, s, cout) = full_add c x y cin in
+    full_add_ok asg c x y cin;
+    ext_wfs c c1 xt; ext_wfs c c1 yt;
+    ext_bval asg c c1 xt; ext_bval asg c c1 yt;
+    let (c2, rest, co) = add_bits c1 xt yt cout in
+    add_bits_ok asg c1 xt yt cout;
+    ext_trans c c1 c2;
+    ext_wf c1 c2 s; ext_lval asg c1 c2 s;
+    assert (bval asg c2 (s :: rest) == b2n (lval asg c2 s) + 2 * bval asg c2 rest);
+    assert (bval asg c xs == b2n (lval asg c x) + 2 * bval asg c xt);
+    assert (bval asg c ys == b2n (lval asg c y) + 2 * bval asg c yt);
+    add_step_arith (length xt)
+      (b2n (lval asg c1 s)) (b2n (lval asg c1 cout))
+      (b2n (lval asg c x)) (b2n (lval asg c y)) (b2n (lval asg c cin))
+      (bval asg c2 rest) (b2n (lval asg c2 co)) (bval asg c1 xt) (bval asg c1 yt)
+  | _ -> ()
+
+(* Word addition as PEquiv.Sem defines it: the sum wraps, and the carry out is
+   exactly the unsigned-overflow condition behind the nuw flag. *)
+let add_word (c:circuit) (xs ys:list lit) : circuit & list lit & lit = add_bits c xs ys (LConst false)
+
+let add_word_ok (asg:assignment) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ length xs == length ys)
+          (ensures (let (c', rs, co) = add_word c xs ys in
+                    let w = length xs in
+                    let sum = bval asg c xs + bval asg c ys in
+                    ext c c' /\ wfs c' rs /\ wf c' co /\ length rs == w /\
+                    bval asg c' rs == sum % pow2 w /\
+                    lval asg c' co == (sum >= pow2 w))) =
+  let (c', rs, co) = add_word c xs ys in
+  let w = length xs in
+  add_bits_ok asg c xs ys (LConst false);
+  bval_bound asg c' rs;
+  bval_bound asg c xs;
+  bval_bound asg c ys;
+  let carry = b2n (lval asg c' co) in
+  FStar.Math.Lemmas.lemma_mod_plus (bval asg c' rs) carry (pow2 w);
+  FStar.Math.Lemmas.small_mod (bval asg c' rs) (pow2 w)

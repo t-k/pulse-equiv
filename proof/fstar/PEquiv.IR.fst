@@ -35,6 +35,9 @@ type operand =
   | OVec : list nat -> operand       (* per-lane constants, lane 0 first *)
   | OPoison : operand
 
+(* range(iN lo, hi): the wrapping interval [lo, hi). A value outside it is poison. *)
+type range = option (nat & nat)
+
 type instr =
   | IBin : dst:nat -> op:binop -> fl:flags -> t:ty -> a:operand -> b:operand -> instr
   | ICmp : dst:nat -> p:pred -> fl:flags -> t:ty -> a:operand -> b:operand -> instr
@@ -44,7 +47,7 @@ type instr =
   | ILoad : dst:nat -> t:ty -> p:operand -> instr
   (* Constant non-negative byte offset from a pointer. *)
   | IGep : dst:nat -> inbounds:bool -> p:operand -> off:nat -> instr
-  | ICttz : dst:nat -> t:ty -> a:operand -> zero_is_poison:bool -> instr
+  | ICttz : dst:nat -> t:ty -> a:operand -> zero_is_poison:bool -> arg_range:range -> res_range:range -> instr
   | IFreeze : dst:nat -> t:ty -> a:operand -> instr
 
 type phi = {
@@ -68,5 +71,6 @@ type block = {
 (* Parameter i is register i. Block 0 is the entry block. *)
 type func = {
   params : list ty;
+  ret_range : range;
   blocks : list block;
 }

@@ -33,7 +33,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test
+FSTAR_MODULES = IR Sem Equiv Sem.Test Circuit
 
 .PHONY: verify-fstar
 verify-fstar:
@@ -42,3 +42,10 @@ verify-fstar:
 	  $(FSTAR) --include proof/fstar --cache_dir build/fstar-cache --cache_checked_modules \
 	    proof/fstar/PEquiv.$$m.fst || exit 1; \
 	done
+
+# The C translator (through Z3) against the F* semantics, on every function of the test
+# corpus with concrete inputs. Needs `make test` and `make test-consumers` to have produced
+# their IR under build/. About 100 s.
+.PHONY: test-diff-fstar
+test-diff-fstar: build/pequiv verify-fstar
+	DIFF_MIN_FUNCTIONS=200 python3 test/diff-fstar.py

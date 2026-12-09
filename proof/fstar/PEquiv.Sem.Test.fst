@@ -63,9 +63,17 @@ let _ = assert_norm (cast_scalar Trunc nuw 16 8 513 == None)
 let _ = assert_norm (cast_scalar Trunc nsw 16 8 65535 == Some 255)
 let _ = assert_norm (cast_scalar Trunc nsw 16 8 128 == None)
 
-let _ = assert_norm (cttz_scalar 16 false 0 == Some 16)
-let _ = assert_norm (cttz_scalar 16 true 0 == None)
-let _ = assert_norm (cttz_scalar 16 true 40 == Some 3)
+let _ = assert_norm (cttz_scalar 16 false None None 0 == Some 16)
+let _ = assert_norm (cttz_scalar 16 true None None 0 == None)
+let _ = assert_norm (cttz_scalar 16 true None None 40 == Some 3)
+
+let _ = assert_norm (cttz_scalar 16 false None (Some (0, 17)) 0 == Some 16)
+let _ = assert_norm (cttz_scalar 16 false None (Some (0, 16)) 0 == None)
+let _ = assert_norm (cttz_scalar 16 false (Some (1, 0)) None 0 == None)
+let _ = assert_norm (cttz_scalar 16 false (Some (1, 0)) None 8 == Some 3)
+(* A wrapping interval: [250, 5) at width 8 holds 250..255 and 0..4. *)
+let _ = assert_norm (in_range 8 (Some (250, 5)) 252 && in_range 8 (Some (250, 5)) 4)
+let _ = assert_norm (not (in_range 8 (Some (250, 5)) 5) && not (in_range 8 (Some (250, 5)) 249))
 
 (* ---- programs ---- *)
 let orc0 : oracle = fun _ -> 0
@@ -74,6 +82,7 @@ let ptr0 : list value = [VPtr (Some 0)]
 
 (* i32 f(ptr p) { return zext(load i8, p + 1) + 1; } *)
 let f_load : func = {
+  ret_range = None;
   params = [TPtr];
   blocks = [{
     phis = [];
@@ -90,6 +99,7 @@ let _ = assert_norm (run f_load [5; 7] orc0 0 ptr0 == Timeout)
 
 (* Multi-byte loads are little-endian; a vector bitcast keeps lane 0 low. *)
 let f_wide : func = {
+  ret_range = None;
   params = [TPtr];
   blocks = [{
     phis = [];
@@ -104,13 +114,14 @@ let _ = assert_norm (run f_wide [1; 2] orc0 1 ptr0 == Ret (VInt (Some 513)))
 
 (* movemask-style: compare lanes, pack the i1 lanes, count trailing zeros. *)
 let f_mask : func = {
+  ret_range = None;
   params = [TPtr];
   blocks = [{
     phis = [];
     body = [ILoad 1 (TVec 4 8) (OReg 0);
             ICmp 2 Eq no_flags (TVec 4 8) (OReg 1) (OInt 10);
             IBitcast 3 (TVec 4 1) (OReg 2) (TInt 4);
-            ICttz 4 (TInt 4) (OReg 3) true];
+            ICttz 4 (TInt 4) (OReg 3) true None None];
     term = TRet (TInt 4) (OReg 4) }] }
 
 let _ = assert_norm (run f_mask [1; 2; 10; 10] orc0 1 ptr0 == Ret (VInt (Some 2)))
@@ -119,6 +130,7 @@ let _ = assert_norm (run f_mask [1; 2; 3; 4] orc0 1 ptr0 == Ret (VInt None))
 
 (* A loop: sum the first three bytes. Block 1 is the loop header. *)
 let f_loop : func = {
+  ret_range = None;
   params = [TPtr];
   blocks = [
     { phis = []; body = []; term = TBr 1 };
@@ -139,6 +151,7 @@ let _ = assert_norm (run f_loop [10; 20] orc0 5 ptr0 == UB)
 
 (* Phis read the values from before the block: this swaps, it does not copy. *)
 let f_swap : func = {
+  ret_range = None;
   params = [TInt 8; TInt 8];
   blocks = [
     { phis = []; body = []; term = TBr 1 };
@@ -153,6 +166,7 @@ let _ = assert_norm (run f_swap [] orc0 5 [VInt (Some 9); VInt (Some 2)] == Ret 
 
 (* Poison: unobserved it is harmless, branched on it is UB, frozen it is arbitrary. *)
 let f_poison (t:terminator) : func = {
+  ret_range = None;
   params = [TInt 8];
   blocks = [
     { phis = [];
@@ -176,3 +190,8 @@ let _ = assert_norm (run (f_poison (TSwitch 8 (OReg 0) 0 [(3, 1)])) [] orc0 2 [V
 let _ = assert_norm (run (f_poison (TRet (TInt 8) (OReg 9))) [] orc0 2 a255 == Stuck)
 let _ = assert_norm (run (f_poison (TRet (TVec 2 8) (OReg 0))) [] orc0 2 a255 == Stuck)
 let _ = assert_norm (run (f_poison (TBr 7)) [] orc0 2 a255 == Stuck)
+
+(* A return value outside the function's declared range is poison. *)
+let f_ranged : func = { f_load with ret_range = Some (0, 8) }
+let _ = assert_norm (run f_ranged [5; 6] orc0 1 ptr0 == Ret (VInt (Some 7)))
+let _ = assert_norm (run f_ranged [5; 7] orc0 1 ptr0 == Ret (VInt None))

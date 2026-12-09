@@ -102,8 +102,16 @@ let cast_scalar (op:castop) (fl:flags) (wf wt:pos) (a:nat) : sval =
 let rec cttz_count (w:nat) (a:nat) : Tot nat (decreases w) =
   if w = 0 then 0 else if a % 2 = 1 then 0 else 1 + cttz_count (w - 1) (a / 2)
 
-let cttz_scalar (w:pos) (zero_is_poison:bool) (a:nat) : sval =
-  if a % pow2 w = 0 && zero_is_poison then None else Some (cttz_count w a)
+let in_range (w:pos) (r:range) (x:nat) : bool =
+  match r with
+  | None -> true
+  | Some (lo, hi) -> wrap w (x - lo) < wrap w (hi - lo)
+
+let cttz_scalar (w:pos) (zero_is_poison:bool) (arg_range res_range:range) (a:nat) : sval =
+  if (a % pow2 w = 0 && zero_is_poison) || not (in_range w arg_range a) then None
+  else
+    let r = cttz_count w a in
+    if in_range w res_range r then Some r else None
 
 (* ---- bit-level layout (little-endian, lane 0 in the low bits) ---- *)
 
@@ -317,10 +325,10 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
        if inbounds && o + off > length m then Ok ((dst, VPtr None) :: e, k)
        else Ok ((dst, VPtr (Some (o + off))) :: e, k)
      | _ -> Bad EStuck)
-  | ICttz dst t a zero_is_poison ->
+  | ICttz dst t a zero_is_poison arg_range res_range ->
     let? va = eval_operand e t a in
     let? (w, xs) = lanes_res t va in
-    let? r = rebuild t (map (lift1 (cttz_scalar w zero_is_poison)) xs) in
+    let? r = rebuild t (map (lift1 (cttz_scalar w zero_is_poison arg_range res_range)) xs) in
     Ok ((dst, r) :: e, k)
   | IFreeze dst t a ->
     let? va = eval_operand e t a in
@@ -367,6 +375,10 @@ let rec run_from (f:func) (m:memory) (orc:oracle) (fuel:nat)
           match b.term with
           | TRet t o ->
             (match eval_operand e2 t o with
+             | Ok (VInt (Some x)) ->
+               (match t with
+                | TInt w -> if in_range w f.ret_range x then Ret (VInt (Some x)) else Ret (VInt None)
+                | _ -> Stuck)
              | Ok v -> Ret v
              | Bad err -> of_err err)
           | TBr target -> run_from f m orc (fuel - 1) (Some cur) target e2 k2

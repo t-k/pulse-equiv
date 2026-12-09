@@ -185,6 +185,8 @@ static const char *ty_name(ty_t ty) {
 typedef struct {
   const char *ref; /* SSA name including '%', or NULL for a constant */
   const char *lit; /* SMT literal when ref == NULL */
+  const uint64_t *lane_value; /* numeric lanes of a constant, lane 0 first */
+  uint32_t lane_count;
 } opnd_t;
 
 typedef enum {
@@ -235,6 +237,7 @@ typedef struct {
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
+  bool inbounds;
   int incoming_count;
   opnd_t *incoming;
   const char **incoming_label;
@@ -242,6 +245,7 @@ typedef struct {
   const char *target_false;
   int case_count;
   const char **case_value; /* SMT literals */
+  uint64_t *case_number;
   const char **case_label;
 } ins_t;
 
@@ -482,7 +486,7 @@ static ty_t parse_type(cur_t *cur) {
 }
 
 static opnd_t parse_operand(cur_t *cur, ty_t ty) {
-  opnd_t opnd = {NULL, NULL};
+  opnd_t opnd = {NULL, NULL, NULL, 0};
   const char *text = peek(cur);
   if (text[0] == '%') {
     opnd.ref = next_tok(cur);
@@ -498,11 +502,18 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
     unsupported(cur->line, "pointer operand must be a value, found '%s'", text);
   }
   if (ty.kind == TY_INT) {
-    opnd.lit = bv_lit(ty.bits, parse_int_const(cur, ty.bits));
+    uint64_t *value = arena_alloc(sizeof(uint64_t));
+    *value = parse_int_const(cur, ty.bits);
+    opnd.lit = bv_lit(ty.bits, *value);
+    opnd.lane_value = value;
+    opnd.lane_count = 1;
     return opnd;
   }
   ty_t lane_ty = {TY_INT, 1, ty.bits};
   const char **lanes = arena_alloc(sizeof(char *) * ty.lanes);
+  uint64_t *lane_value = arena_alloc(sizeof(uint64_t) * ty.lanes);
+  opnd.lane_value = lane_value;
+  opnd.lane_count = ty.lanes;
   if (accept(cur, "zeroinitializer")) {
     for (uint32_t i = 0; i < ty.lanes; i++) {
       lanes[i] = bv_lit(ty.bits, 0);
@@ -512,10 +523,12 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
     if (!ty_eq(parse_int_type(cur), lane_ty)) {
       unsupported(cur->line, "splat lane type does not match %s", ty_name(ty));
     }
-    const char *lit = bv_lit(ty.bits, parse_int_const(cur, ty.bits));
+    uint64_t value = parse_int_const(cur, ty.bits);
+    const char *lit = bv_lit(ty.bits, value);
     expect(cur, ")");
     for (uint32_t i = 0; i < ty.lanes; i++) {
       lanes[i] = lit;
+      lane_value[i] = value;
     }
   } else if (accept(cur, "<")) {
     for (uint32_t i = 0; i < ty.lanes; i++) {
@@ -528,7 +541,8 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
       if (strcmp(peek(cur), "undef") == 0 || strcmp(peek(cur), "poison") == 0) {
         unsupported(cur->line, "'%s' operands are not supported", peek(cur));
       }
-      lanes[i] = bv_lit(ty.bits, parse_int_const(cur, ty.bits));
+      lane_value[i] = parse_int_const(cur, ty.bits);
+      lanes[i] = bv_lit(ty.bits, lane_value[i]);
     }
     expect(cur, ">");
   } else {
@@ -735,7 +749,12 @@ static void parse_load(cur_t *cur, ins_t *ins) {
 }
 
 static void parse_gep(cur_t *cur, ins_t *ins) {
-  while (accept(cur, "inbounds") || accept(cur, "nuw") || accept(cur, "nusw")) {
+  for (;;) {
+    if (accept(cur, "inbounds")) {
+      ins->inbounds = true;
+    } else if (!accept(cur, "nuw") && !accept(cur, "nusw")) {
+      break;
+    }
   }
   ty_t elem = parse_type(cur);
   if (elem.kind != TY_INT || elem.bits % 8 != 0) {
@@ -838,6 +857,7 @@ static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t re
     expect(cur, "[");
     ins->case_value = arena_alloc(sizeof(char *) * MAX_SWITCH_CASES);
     ins->case_label = arena_alloc(sizeof(char *) * MAX_SWITCH_CASES);
+    ins->case_number = arena_alloc(sizeof(uint64_t) * MAX_SWITCH_CASES);
     return;
   }
   if (strcmp(peek(cur), "label") == 0) {
@@ -1058,7 +1078,9 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       if (!ty_eq(parse_int_type(&cur), open_switch->cond_ty)) {
         unsupported(line, "switch case type differs from the condition type");
       }
-      open_switch->case_value[open_switch->case_count] = bv_lit(open_switch->cond_ty.bits, parse_int_const(&cur, open_switch->cond_ty.bits));
+      uint64_t case_number = parse_int_const(&cur, open_switch->cond_ty.bits);
+      open_switch->case_number[open_switch->case_count] = case_number;
+      open_switch->case_value[open_switch->case_count] = bv_lit(open_switch->cond_ty.bits, case_number);
       expect(&cur, ",");
       open_switch->case_label[open_switch->case_count++] = parse_label_ref(&cur);
       if (cur.pos != cur.count) {
@@ -1698,6 +1720,195 @@ static void emit_function(const fn_t *fn, const char *side, uint32_t bytes, sb_t
          sb_text(&em.undefined));
 }
 
+/* ---------- F* term output ----------
+ *
+ * `pequiv fstar` prints the parsed function as a term of type PEquiv.IR.func, so the F*
+ * semantics and this translator can be run on the same input and compared. Registers are
+ * numbered in order of definition (parameters first); blocks keep their order in the file.
+ */
+
+typedef struct {
+  const fn_t *fn;
+  const char **reg_name;
+  int reg_count;
+  sb_t *out;
+} dump_t;
+
+static int dump_reg(const dump_t *d, const char *name, int line) {
+  for (int i = 0; i < d->reg_count; i++) {
+    if (strcmp(d->reg_name[i], name) == 0) {
+      return i;
+    }
+  }
+  unsupported(line, "use of undefined value '%s'", name);
+  return 0;
+}
+
+static const char *dump_ty(ty_t ty) {
+  if (ty.kind == TY_PTR) {
+    return "TPtr";
+  }
+  if (ty.kind == TY_VEC) {
+    return fmt_text("(TVec %u %u)", ty.lanes, ty.bits);
+  }
+  return fmt_text("(TInt %u)", ty.bits);
+}
+
+static const char *dump_opnd(const dump_t *d, opnd_t opnd, ty_t ty, int line) {
+  if (opnd.ref != NULL) {
+    return fmt_text("(OReg %d)", dump_reg(d, opnd.ref, line));
+  }
+  if (ty.kind == TY_INT) {
+    return fmt_text("(OInt %llu)", (unsigned long long)opnd.lane_value[0]);
+  }
+  sb_t sb = {0};
+  sb_add(&sb, "(OVec [");
+  for (uint32_t i = 0; i < opnd.lane_count; i++) {
+    sb_add(&sb, i == 0 ? "%llu" : "; %llu", (unsigned long long)opnd.lane_value[i]);
+  }
+  sb_add(&sb, "])");
+  return sb_text(&sb);
+}
+
+static const char *dump_range(range_t range) {
+  if (!range.present) {
+    return "None";
+  }
+  return fmt_text("(Some (%llu, %llu))", (unsigned long long)range.lo, (unsigned long long)range.hi);
+}
+
+static const char *dump_flags(const ins_t *ins) {
+  return fmt_text("({ nuw = %s; nsw = %s; exact = %s; disjoint = %s; nneg = %s; samesign = %s })",
+                  ins->nuw ? "true" : "false", ins->nsw ? "true" : "false", ins->exact ? "true" : "false",
+                  ins->disjoint ? "true" : "false", ins->nneg ? "true" : "false", ins->samesign ? "true" : "false");
+}
+
+static const char *dump_pred(const char *pred) {
+  char *name = fmt_text("%s", pred);
+  name[0] = (char)(name[0] - 'a' + 'A');
+  return name;
+}
+
+static void dump_body_instr(const dump_t *d, const ins_t *ins) {
+  static const char *const binop[] = {"Add", "Sub", "Mul", "And", "Or", "Xor", "Shl", "LShr", "AShr"};
+  int dst = dump_reg(d, ins->dst, ins->line);
+  ty_t ptr_ty = {TY_PTR, 1, 0};
+  switch (ins->op) {
+  case OP_ICMP:
+    sb_add(d->out, "ICmp %d %s %s %s %s %s", dst, dump_pred(ins->pred), dump_flags(ins), dump_ty(ins->src_ty),
+           dump_opnd(d, ins->a, ins->src_ty, ins->line), dump_opnd(d, ins->b, ins->src_ty, ins->line));
+    break;
+  case OP_ZEXT:
+  case OP_SEXT:
+  case OP_TRUNC:
+    sb_add(d->out, "ICast %d %s %s %s %s %s", dst, ins->op == OP_ZEXT ? "ZExt" : ins->op == OP_SEXT ? "SExt" : "Trunc",
+           dump_flags(ins), dump_ty(ins->src_ty), dump_opnd(d, ins->a, ins->src_ty, ins->line), dump_ty(ins->ty));
+    break;
+  case OP_BITCAST:
+    sb_add(d->out, "IBitcast %d %s %s %s", dst, dump_ty(ins->src_ty), dump_opnd(d, ins->a, ins->src_ty, ins->line),
+           dump_ty(ins->ty));
+    break;
+  case OP_SELECT:
+    sb_add(d->out, "ISelect %d %s %s %s %s %s", dst, dump_ty(ins->cond_ty), dump_opnd(d, ins->c, ins->cond_ty, ins->line),
+           dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line), dump_opnd(d, ins->b, ins->ty, ins->line));
+    break;
+  case OP_LOAD:
+    sb_add(d->out, "ILoad %d %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ptr_ty, ins->line));
+    break;
+  case OP_GEP:
+    sb_add(d->out, "IGep %d %s %s %llu", dst, ins->inbounds ? "true" : "false", dump_opnd(d, ins->a, ptr_ty, ins->line),
+           (unsigned long long)ins->gep_offset);
+    break;
+  case OP_CTTZ:
+    sb_add(d->out, "ICttz %d %s %s %s %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
+           ins->zero_is_poison ? "true" : "false", dump_range(ins->arg_range), dump_range(ins->result_range));
+    break;
+  case OP_FREEZE:
+    sb_add(d->out, "IFreeze %d %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line));
+    break;
+  default:
+    sb_add(d->out, "IBin %d %s %s %s %s %s", dst, binop[ins->op], dump_flags(ins), dump_ty(ins->ty),
+           dump_opnd(d, ins->a, ins->ty, ins->line), dump_opnd(d, ins->b, ins->ty, ins->line));
+    break;
+  }
+}
+
+static void dump_terminator(const dump_t *d, const ins_t *ins) {
+  const fn_t *fn = d->fn;
+  ty_t bool_ty = {TY_INT, 1, 1};
+  if (ins->op == OP_RET) {
+    sb_add(d->out, "TRet %s %s", dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line));
+  } else if (ins->op == OP_BR) {
+    sb_add(d->out, "TBr %d", find_block(fn, ins->target_true, ins->line));
+  } else if (ins->op == OP_CONDBR) {
+    sb_add(d->out, "TCondBr %s %d %d", dump_opnd(d, ins->c, bool_ty, ins->line),
+           find_block(fn, ins->target_true, ins->line), find_block(fn, ins->target_false, ins->line));
+  } else {
+    sb_add(d->out, "TSwitch %u %s %d [", ins->cond_ty.bits, dump_opnd(d, ins->c, ins->cond_ty, ins->line),
+           find_block(fn, ins->target_true, ins->line));
+    for (int i = 0; i < ins->case_count; i++) {
+      sb_add(d->out, "%s(%llu, %d)", i == 0 ? "" : "; ", (unsigned long long)ins->case_number[i],
+             find_block(fn, ins->case_label[i], ins->line));
+    }
+    sb_add(d->out, "]");
+  }
+}
+
+static void dump_block(const dump_t *d, int block) {
+  const fn_t *fn = d->fn;
+  const block_t *b = &fn->blocks[block];
+  int phi_count = 0;
+  while (phi_count < b->count && fn->ins[b->first + phi_count].op == OP_PHI) {
+    phi_count++;
+  }
+  sb_add(d->out, "  { phis = [");
+  for (int k = 0; k < phi_count; k++) {
+    const ins_t *ins = &fn->ins[b->first + k];
+    sb_add(d->out, "%s\n      { phi_dst = %d; phi_ty = %s; phi_in = [", k == 0 ? "" : ";",
+           dump_reg(d, ins->dst, ins->line), dump_ty(ins->ty));
+    for (int i = 0; i < ins->incoming_count; i++) {
+      sb_add(d->out, "%s(%d, %s)", i == 0 ? "" : "; ", find_block(fn, ins->incoming_label[i], ins->line),
+             dump_opnd(d, ins->incoming[i], ins->ty, ins->line));
+    }
+    sb_add(d->out, "] }");
+  }
+  sb_add(d->out, "];\n    body = [");
+  for (int k = phi_count; k + 1 < b->count; k++) {
+    const ins_t *ins = &fn->ins[b->first + k];
+    if (ins->op == OP_PHI) {
+      unsupported(ins->line, "phi after a non-phi instruction");
+    }
+    sb_add(d->out, "%s\n      ", k == phi_count ? "" : ";");
+    dump_body_instr(d, ins);
+  }
+  sb_add(d->out, "];\n    term = ");
+  dump_terminator(d, &fn->ins[b->first + b->count - 1]);
+  sb_add(d->out, " }");
+}
+
+static void dump_fstar(const fn_t *fn, sb_t *out) {
+  dump_t d = {fn, arena_alloc(sizeof(char *) * (size_t)(fn->ins_count + fn->arg_count + 1)), 0, out};
+  check_block_shape(fn);
+  for (int i = 0; i < fn->arg_count; i++) {
+    d.reg_name[d.reg_count++] = fn->args[i].name;
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].dst != NULL) {
+      d.reg_name[d.reg_count++] = fn->ins[i].dst;
+    }
+  }
+  sb_add(out, "{ params = [");
+  for (int i = 0; i < fn->arg_count; i++) {
+    sb_add(out, "%s%s", i == 0 ? "" : "; ", dump_ty(fn->args[i].ty));
+  }
+  sb_add(out, "];\n  ret_range = %s;\n  blocks = [\n", dump_range(fn->ret_range));
+  for (int block = 0; block < fn->block_count; block++) {
+    dump_block(&d, block);
+    sb_add(out, block + 1 < fn->block_count ? ";\n" : "\n");
+  }
+  sb_add(out, "  ] }\n");
+}
+
 /* ---------- driver ---------- */
 
 static void check_signatures(const fn_t *a, const fn_t *b) {
@@ -1735,11 +1946,32 @@ static void emit_query(sb_t *out, const char *title, const char *assertion, bool
   sb_add(out, "(pop)\n");
 }
 
+static bool is_function_name(const char *name) {
+  for (const char *p = name; *p != '\0'; p++) {
+    if (!is_word_char(*p)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int write_out(sb_t *out) {
+  bool ok = fwrite(sb_text(out), 1, out->len, stdout) == out->len && fflush(stdout) == 0;
+  arena_release();
+  if (!ok) {
+    fprintf(stderr, "unsupported: cannot write output\n");
+    return 2;
+  }
+  return 0;
+}
+
 static int usage(void) {
   fprintf(stderr, "usage: pequiv emit --a FILE FUNCTION --b FILE FUNCTION --bytes N [--only 1|2|3]\n"
                   "  Writes an SMT-LIB2 script to stdout. Query 1: A undefined. Query 2: B undefined.\n"
                   "  Query 3: return values differ. Equal means all three are unsat.\n"
-                  "  --only K emits query K alone and asks the solver for the witness.\n");
+                  "  --only K emits query K alone and asks the solver for the witness.\n"
+                  "       pequiv fstar --fn FILE FUNCTION\n"
+                  "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n");
   return 2;
 }
 
@@ -1755,6 +1987,11 @@ int main(int argc, char **argv) {
   const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
   uint32_t bytes = 0;
   uint32_t only = 0;
+  if (argc == 5 && strcmp(argv[1], "fstar") == 0 && strcmp(argv[2], "--fn") == 0 && is_function_name(argv[4])) {
+    sb_t term = {0};
+    dump_fstar(parse_module(argv[3], argv[4]), &term);
+    return write_out(&term);
+  }
   if (argc < 2 || strcmp(argv[1], "emit") != 0) {
     return usage();
   }
@@ -1778,15 +2015,8 @@ int main(int argc, char **argv) {
   if (file_a == NULL || file_b == NULL || bytes == 0) {
     return usage();
   }
-  for (const char *p = name_a; *p != '\0'; p++) {
-    if (!is_word_char(*p)) {
-      return usage();
-    }
-  }
-  for (const char *p = name_b; *p != '\0'; p++) {
-    if (!is_word_char(*p)) {
-      return usage();
-    }
+  if (!is_function_name(name_a) || !is_function_name(name_b)) {
+    return usage();
   }
   const fn_t *fn_a = parse_module(file_a, name_a);
   const fn_t *fn_b = parse_module(file_b, name_b);
@@ -1816,11 +2046,5 @@ int main(int argc, char **argv) {
   if (only == 0 || only == 3) {
     emit_query(&out, "results differ", "(not (= |A.ret| |B.ret|))", only != 0, fn_a, bytes);
   }
-  bool ok = fwrite(sb_text(&out), 1, out.len, stdout) == out.len && fflush(stdout) == 0;
-  arena_release();
-  if (!ok) {
-    fprintf(stderr, "unsupported: cannot write output\n");
-    return 2;
-  }
-  return 0;
+  return write_out(&out);
 }
