@@ -53,7 +53,7 @@ The contract is: the single pointer parameter addresses `--bytes N` readable, in
 ## Tests
 
 ```sh
-make test            # 106 hand-written cases + 48 pairs generated from a PICT table
+make test            # 119 hand-written cases + 48 pairs generated from a PICT table
 make test-asan       # the same under ASan + UBSan
 make test-consumers  # real kernels from ../pulsetok and ../fireemu-fstar, plus header mutations
 ```
