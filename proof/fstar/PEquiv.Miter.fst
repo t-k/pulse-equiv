@@ -196,8 +196,15 @@ let rec asg_word_bits (asg:assignment) (fv:nat -> nat) (x:nat) (w:nat) (j:nat)
   else begin
     asg_word_bits asg fv x (w - 1) (j + 1);
     let y = x / pow2 j in
+    M.pow2_double_mult j;
+    M.pow2_double_mult (w - 1);
     M.division_multiplication_lemma x (pow2 j) 2;
-    mod_double (pow2 (w - 1)) y
+    assert (x / pow2 (j + 1) == y / 2);
+    mod_double (pow2 (w - 1)) y;
+    assert (y % pow2 w == y % 2 + 2 * ((y / 2) % pow2 (w - 1)));
+    assert (asg (fv j) == bit_of x j);
+    assert (b2n (asg (fv j)) == y % 2);
+    assert (asg_word asg fv w j == b2n (asg (fv j)) + 2 * asg_word asg fv (w - 1) (j + 1))
   end
 
 let nth0 (m:list nat) (i:nat) : nat =

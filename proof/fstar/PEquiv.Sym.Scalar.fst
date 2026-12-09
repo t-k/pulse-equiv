@@ -247,6 +247,80 @@ let sbin_shl_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys
 
 (* ---- the dispatcher ---- *)
 
+(* ---- ashr: shift the complement when the sign bit is set ---- *)
+
+let neg_div (n:nat) (d:pos) : Lemma ((- n - 1) / d == - (n / d) - 1) =
+  let q = n / d in
+  let r = n % d in
+  M.euclidean_division_definition n d;
+  M.distributivity_add_left (- q - 1) 0 d;
+  assert ((- q - 1) * d == - (q * d) - d);
+  assert (- n - 1 == (d - 1 - r) + (- q - 1) * d);
+  M.lemma_div_plus (d - 1 - r) (- q - 1) d;
+  M.small_div (d - 1 - r) d
+
+let sbin_ashr (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let w = length xs in
+  let (c1, small) = ult_word c ys (const_bits w w) in
+  let m = msb xs in
+  let (c2, fx) = mux_bits c1 m (not_bits xs) xs in
+  let (c3, sh) = lshr_var c2 fx ys 0 in
+  let (c4, rs) = mux_bits c3 m (not_bits sh) sh in
+  finish c4 pin (lnot small) rs
+
+#push-options "--z3rlimit 120"
+let sbin_ashr_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w /\ not fl.exact)
+          (ensures op_spec asg AShr fl w c pin xs ys (sbin_ashr c pin xs ys)) =
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  const_bits_ok asg c w w;
+  lt_pow2 w;
+  M.small_mod w (pow2 w);
+  let (c1, small) = ult_word c ys (const_bits w w) in
+  ult_word_ok asg c ys (const_bits w w);
+  ext_wfs c c1 xs; ext_wfs c c1 ys; ext_bval asg c c1 xs; ext_bval asg c c1 ys;
+  let m = msb xs in
+  msb_ok asg c1 xs;
+  not_bits_ok asg c1 xs;
+  let (c2, fx) = mux_bits c1 m (not_bits xs) xs in
+  mux_bits_ok asg c1 m (not_bits xs) xs;
+  ext_wfs c1 c2 ys; ext_bval asg c1 c2 ys;
+  let (c3, sh) = lshr_var c2 fx ys 0 in
+  lshr_var_ok asg c2 fx ys 0;
+  assert_norm (pow2 0 == 1);
+  ext_trans c1 c2 c3;
+  ext_wf c1 c3 m; ext_lval asg c1 c3 m;
+  not_bits_ok asg c3 sh;
+  let (c4, rs) = mux_bits c3 m (not_bits sh) sh in
+  mux_bits_ok asg c3 m (not_bits sh) sh;
+  ext_trans c c1 c3; ext_trans c c3 c4; ext_trans c1 c3 c4;
+  ext_wf c c4 pin; ext_lval asg c c4 pin;
+  ext_wf c1 c4 small; ext_lval asg c1 c4 small;
+  lnot_ok asg c4 small;
+  bval_bound asg c xs;
+  let d = pow2 b in
+  let sa = S.to_signed w a in
+  M.small_mod a (pow2 w);
+  (if a >= pow2 (w - 1) then begin
+     let n = pow2 w - 1 - a in
+     assert (sa == - n - 1);
+     neg_div n d;
+     M.lemma_div_le n (pow2 w - 1) d;
+     M.small_div 0 d;
+     assert (n / d >= 0 /\ n / d < pow2 w);
+     M.lemma_mod_plus (pow2 w - 1 - n / d) (- 1) (pow2 w);
+     M.small_mod (pow2 w - 1 - n / d) (pow2 w)
+   end else begin
+     assert (sa == a);
+     M.lemma_div_le a (pow2 w - 1) d;
+     M.small_mod (a / d) (pow2 w)
+   end);
+  finish_ok asg c4 w pin (lnot small) rs;
+  let (c5, _) = finish c4 pin (lnot small) rs in
+  ext_trans c c4 c5
+#pop-options
+
 let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : option (circuit & sscalar) =
   match op with
   | Add -> Some (sbin_add fl c pin xs ys)
@@ -256,7 +330,8 @@ let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : opt
   | Xor -> Some (sbin_xor c pin xs ys)
   | Shl -> if fl.nuw || fl.nsw then None else Some (sbin_shl c pin xs ys)
   | LShr -> if fl.exact then None else Some (sbin_lshr c pin xs ys)
-  | Mul | AShr -> None      (* no circuit yet *)
+  | AShr -> if fl.exact then None else Some (sbin_ashr c pin xs ys)
+  | Mul -> None      (* no circuit yet *)
 
 let sbin (op:binop) (fl:flags) (c:circuit) (x y:sscalar) : option (circuit & sscalar) =
   let (c0, pin) = mk_or c x.poison y.poison in
@@ -283,7 +358,8 @@ let sbin_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (x y:ssca
    | Xor -> sbin_xor_ok asg fl w c0 pin xs ys
    | Shl -> if fl.nuw || fl.nsw then () else sbin_shl_ok asg fl w c0 pin xs ys
    | LShr -> if fl.exact then () else sbin_lshr_ok asg fl w c0 pin xs ys
-   | Mul | AShr -> ());
+   | AShr -> if fl.exact then () else sbin_ashr_ok asg fl w c0 pin xs ys
+   | Mul -> ());
   match sbin_core op fl c0 pin xs ys with
   | None -> ()
   | Some (c', _) -> ext_trans c c0 c'
