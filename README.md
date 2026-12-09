@@ -87,8 +87,8 @@ The verified checker is not there yet: `OracleEqual` still trusts the translator
 - Outside the trusted base: the SAT solver (CaDiCaL), its proof file, the LRAT parser and the driver (`tools/driver.ml`). A solver that lies is rejected (`test/fake-solver-unsat.sh`).
 - Inside the trusted base: the F* semantics, the translation from `.ll` text to the F* `func` value (`pequiv fstar`), F* and its extraction, the OCaml compiler.
 
-Verdicts: `Equal (checked)`, `NotProved` (the solver found an assignment; not yet replayed against the semantics), `Refused` (an instruction outside the checked fragment), `Unknown` (proof rejected, solver failure or time limit).
+Verdicts: `Equal (checked)`, `NotEqual (replayed)` (the solver's assignment was run through the F* semantics by `PEquiv.Refute.refutes`, whose theorem `refutes_sound` gives non-equivalence; the witness bytes are printed), `Refused` (an instruction outside the checked fragment), `Unknown` (proof rejected, solver failure or time limit).
 
-Not in the checked fragment yet: `mul`, `shl nuw/nsw`, `lshr/ashr exact`, vector `select` on a scalar condition, poison constants, vector return values. Control flow that joins is executed once per path, so code with many joins does not finish (2 of the 24 consumer pairs); merging states at joins is the next step.
+Not in the checked fragment yet: `mul`, `shl nuw/nsw`, `lshr/ashr exact`, vector `select` on a scalar condition, poison constants, vector return values. Control flow that joins is merged: the executor (`PEquiv.Sym.Front`) keeps a frontier of guarded states, merges the states waiting at the same block and runs each block once. `FUEL` bounds the number of blocks executed per function after merging.
 
 `make test-e2e-checked` runs the consumer kernels through this path. It needs OCaml 5.3.0 in the opam switch `pequiv`.

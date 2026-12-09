@@ -18,6 +18,9 @@ mod="Pair$tag"
   echo "let fb : func ="; "$ROOT/build/pequiv" fstar --fn "$3" "$4"
   echo "let problem (u:unit) = PEquiv.Verdict.problem $5 fa fb $6"
   echo "let check (proof:list PEquiv.Lrat.step) : bool = PEquiv.Verdict.check $5 fa fb $6 proof"
+  echo "let refute (m:list nat) (args:list PEquiv.Sem.value) (oa ob:list nat) : bool = PEquiv.Refute.refutes $5 fa fb $6 m args oa ob"
+  echo "let params (u:unit) = fa.params"
+  echo "let bytes : nat = $5"
 } > "$work/$mod.fst"
 cp "$ROOT/tools/driver.ml" "$work/"
 cd "$work"
@@ -27,9 +30,9 @@ mkdir cache
 "$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
   --already_cached 'PEquiv' --cache_checked_modules "$mod.fst" > fstar.log 2>&1 || { cat fstar.log; exit 4; }
 "$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
-  --codegen OCaml --custard_entry "$mod.problem" --custard_entry "$mod.check" -o Kern.ml "$mod.fst" > extract.log 2>&1 || { cat extract.log; exit 4; }
+  --codegen OCaml --custard_entry "$mod.problem" --custard_entry "$mod.check" --custard_entry "$mod.refute" --custard_entry "$mod.params" --custard_entry "$mod.bytes" -o Kern.ml "$mod.fst" > extract.log 2>&1 || { cat extract.log; exit 4; }
 grep -q "pair${tag}_check" Kern.ml || { echo "check-pair: the extraction does not contain this pair"; exit 4; }
-sed -i.bak -e "s/pair${tag}_problem/problem/g; s/pair${tag}_check/check/g; s/pEquiv_Lrat_step/step/g" Kern.ml
+sed -i.bak -e "s/pair${tag}_problem/problem/g; s/pair${tag}_check/check/g; s/pair${tag}_refute/refute/g; s/pair${tag}_params/params/g; s/pair${tag}_bytes/bytes/g; s/pEquiv_Lrat_step/step/g" Kern.ml
 PATH="/usr/bin:$PATH" OCAMLPATH="$FSTAR_HOME/lib" opam exec --switch pequiv -- \
   ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
 # A run that exceeds the limit proves nothing: report it as Unknown.

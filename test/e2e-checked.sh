@@ -20,11 +20,11 @@ for f in ptok_simd_ascii_alpha_run16 ptok_simd_ascii_lower_run16 ptok_simd_ascii
   add "$f neon=sse2" "Equal (checked)" "$E/$f.neon.ll" "$E/$f.sse2.ll"
 done
 g=ptok_simd_first_non_ascii16
-add "mutant zero-result" "NotProved" "$E/mutant-zero-result/neon.ll" "$E/$g.scalar.ll"
-add "mutant lane-shift" "NotProved" "$E/mutant-lane-shift/neon.ll" "$E/$g.scalar.ll"
-add "mutant zero-guard-x86" "NotProved" "$E/mutant-zero-guard-x86/sse2.ll" "$E/$g.scalar-x86.ll"
+add "mutant zero-result" "NotEqual (replayed)" "$E/mutant-zero-result/neon.ll" "$E/$g.scalar.ll"
+add "mutant lane-shift" "NotEqual (replayed)" "$E/mutant-lane-shift/neon.ll" "$E/$g.scalar.ll"
+add "mutant zero-guard-x86" "NotEqual (replayed)" "$E/mutant-zero-guard-x86/sse2.ll" "$E/$g.scalar-x86.ll"
 add "mutant zero-guard-arm" "Equal (checked)" "$E/mutant-zero-guard-arm/neon.ll" "$E/$g.scalar.ll"
-add "mutant scalar-threshold" "NotProved" "$E/$g.neon.ll" "$E/mutant-scalar-threshold/scalar.ll"
+add "mutant scalar-threshold" "NotEqual (replayed)" "$E/$g.neon.ll" "$E/mutant-scalar-threshold/scalar.ll"
 add "lying solver, equal pair" "Unknown (the proof was rejected)" "$E/$g.sse2.ll" "$E/$g.scalar-x86.ll" "$ROOT/test/fake-solver-unsat.sh"
 add "lying solver, unequal pair" "Unknown (the proof was rejected)" "$E/mutant-zero-result/neon.ll" "$E/$g.scalar.ll" "$ROOT/test/fake-solver-unsat.sh"
 
