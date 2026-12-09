@@ -104,3 +104,4 @@ limit_bytes_4097	test/fixtures/basic.ll:ret_five	test/fixtures/basic.ll:ret_five
 limit_last_byte_out	test/fixtures/basic.ll:last_byte	test/fixtures/basic.ll:last_byte	4095	UndefinedA	-
 witness_prints_int_arg	test/fixtures/basic.ll:pick_select	test/fixtures/basic.ll:pick_branch_inverted	2	NotEqual	arg.1 = #b
 bad_function_name	test/fixtures/basic.ll:ret|b0	test/fixtures/basic.ll:ret_b0	16	Unsupported	usage
+switch_single_case	test/fixtures/basic.ll:switch_single_case	test/fixtures/basic.ll:is_nine	1	OracleEqual	-

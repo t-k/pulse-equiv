@@ -555,3 +555,16 @@ define i32 @last_byte(ptr %0) {
   %4 = zext i8 %3 to i32
   ret i32 %4
 }
+
+define i32 @switch_single_case(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  switch i8 %2, label %other [
+    i8 9, label %nine
+  ]
+
+other:
+  ret i32 0
+
+nine:
+  ret i32 1
+}

@@ -57,8 +57,37 @@ else
 fi
 hand=$((hand + 1))
 
+# Incomplete command lines print the usage text and exit 2 without reading past argv.
+usage_case() {
+  local name=$1 output rc
+  shift
+  set +e
+  output=$("$PEQUIV" "$@" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" = 2 ] && printf '%s\n' "$output" | grep -q '^usage: pequiv emit'; then
+    echo "PASS $name" >> "$work/results.txt"
+  else
+    echo "FAIL $name: exit $rc: $output" >> "$work/results.txt"
+  fi
+  hand=$((hand + 1))
+}
+f=test/fixtures/basic.ll
+usage_case cli_no_arguments
+usage_case cli_unknown_command check
+usage_case cli_emit_only emit
+usage_case cli_a_without_function emit --b $f ret_b0 --bytes 16 --a $f
+usage_case cli_a_without_anything emit --b $f ret_b0 --bytes 16 --a
+usage_case cli_b_without_function emit --a $f ret_b0 --bytes 16 --b $f
+usage_case cli_bytes_without_value emit --a $f ret_b0 --b $f ret_b0 --bytes
+usage_case cli_only_without_value emit --a $f ret_b0 --b $f ret_b0 --bytes 16 --only
+usage_case cli_missing_bytes emit --a $f ret_b0 --b $f ret_b0
+usage_case cli_missing_b emit --a $f ret_b0 --bytes 16
+usage_case cli_stray_argument emit --a $f ret_b0 --b $f ret_b0 --bytes 16 stray
+usage_case cli_bad_b_name emit --a $f ret_b0 --b $f 'ret|b0' --bytes 16
+
 pass=$(grep -c '^PASS ' "$work/results.txt" || true)
 fail=$(grep -c '^FAIL ' "$work/results.txt" || true)
 grep '^FAIL ' "$work/results.txt" || true
 echo "hand-written: $hand, generated: $generated, passed: $pass, failed: $fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq $((hand + generated)) ] && [ "$hand" -ge 106 ] && [ "$generated" -ge 48 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq $((hand + generated)) ] && [ "$hand" -ge 119 ] && [ "$generated" -ge 48 ]
