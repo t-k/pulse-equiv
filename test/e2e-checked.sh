@@ -32,7 +32,7 @@ run_one() {
   local n="$1" name want a b solver
   IFS=$'\t' read -r name want a b solver < <(sed -n "${n}p" "$list")
   local got
-  PEQUIV_SOLVER="${solver:-cadical}" "$ROOT/tools/check-pair.sh" "$a" pequiv_entry "$b" pequiv_entry 16 64 > "$out/$n.log" 2>&1
+  PEQUIV_SOLVER="${solver:-cadical}" "$ROOT/tools/check-pair.sh" "$a" pequiv_entry "$b" pequiv_entry 16 4000 > "$out/$n.log" 2>&1
   echo "exit status $?" >> "$out/$n.log"
   got="$(grep '^verdict:' "$out/$n.log" | sed 's/^verdict: //')"
   case "$got" in
