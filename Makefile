@@ -29,3 +29,16 @@ test-consumers: build/pequiv
 
 clean:
 	rm -rf build
+
+# F* core: IR syntax, executable semantics, the definition of equivalence, and
+# concrete evaluations checked by the normaliser.
+FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
+FSTAR_MODULES = IR Sem Equiv Sem.Test
+
+.PHONY: verify-fstar
+verify-fstar:
+	@mkdir -p build/fstar-cache
+	@for m in $(FSTAR_MODULES); do \
+	  $(FSTAR) --include proof/fstar --cache_dir build/fstar-cache --cache_checked_modules \
+	    proof/fstar/PEquiv.$$m.fst || exit 1; \
+	done

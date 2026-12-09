@@ -1,0 +1,394 @@
+(* Executable semantics of the IR subset, with poison, undefined behaviour and
+   loops (bounded by fuel). Memory is one read-only byte buffer; a pointer is a
+   byte offset into it. *)
+module PEquiv.Sem
+
+open FStar.List.Tot
+open PEquiv.IR
+
+(* A scalar: None is poison. Values of width w are kept below pow2 w. *)
+type sval = option nat
+
+type value =
+  | VInt : sval -> value
+  | VVec : list sval -> value
+  | VPtr : sval -> value
+
+type outcome =
+  | Ret : value -> outcome
+  | UB : outcome          (* the program has undefined behaviour on this input *)
+  | Stuck : outcome       (* the program is ill-typed or outside the subset *)
+  | Timeout : outcome     (* fuel ran out *)
+
+type err = | EUB | EStuck
+type res (a:Type) = | Ok : a -> res a | Bad : err -> res a
+
+let (let?) (#a #b:Type) (x:res a) (f:a -> res b) : res b =
+  match x with
+  | Ok v -> f v
+  | Bad e -> Bad e
+
+let of_err (e:err) : outcome = match e with | EUB -> UB | EStuck -> Stuck
+
+(* ---- scalar arithmetic ---- *)
+
+let wrap (w:nat) (x:int) : nat = x % pow2 w
+
+let to_signed (w:pos) (x:nat) : int =
+  let x = x % pow2 w in
+  if x >= pow2 (w - 1) then x - pow2 w else x
+
+let in_srange (w:pos) (v:int) : bool = - (pow2 (w - 1)) <= v && v < pow2 (w - 1)
+
+let rec bitwise (f:bool -> bool -> bool) (w:nat) (a b:nat) : Tot nat (decreases w) =
+  if w = 0 then 0
+  else (if f (a % 2 = 1) (b % 2 = 1) then 1 else 0) + 2 * bitwise f (w - 1) (a / 2) (b / 2)
+
+let band (w:nat) (a b:nat) : nat = bitwise (fun x y -> x && y) w a b
+let bor (w:nat) (a b:nat) : nat = bitwise (fun x y -> x || y) w a b
+let bxor (w:nat) (a b:nat) : nat = bitwise (fun x y -> x <> y) w a b
+
+let bin_scalar (op:binop) (fl:flags) (w:pos) (a b:nat) : sval =
+  let sa = to_signed w a in
+  let sb = to_signed w b in
+  match op with
+  | Add ->
+    if (fl.nuw && a + b >= pow2 w) || (fl.nsw && not (in_srange w (sa + sb))) then None
+    else Some (wrap w (a + b))
+  | Sub ->
+    if (fl.nuw && a < b) || (fl.nsw && not (in_srange w (sa - sb))) then None
+    else Some (wrap w (a - b))
+  | Mul ->
+    if (fl.nuw && a * b >= pow2 w) || (fl.nsw && not (in_srange w (sa * sb))) then None
+    else Some (wrap w (a * b))
+  | And -> Some (band w a b)
+  | Or -> if fl.disjoint && band w a b <> 0 then None else Some (bor w a b)
+  | Xor -> Some (bxor w a b)
+  | Shl ->
+    if b >= w then None
+    else if (fl.nuw && a * pow2 b >= pow2 w) || (fl.nsw && not (in_srange w (sa * pow2 b))) then None
+    else Some (wrap w (a * pow2 b))
+  | LShr ->
+    if b >= w then None
+    else if fl.exact && a % pow2 b <> 0 then None
+    else Some ((a % pow2 w) / pow2 b)
+  | AShr ->
+    if b >= w then None
+    else if fl.exact && a % pow2 b <> 0 then None
+    else Some (wrap w (sa / pow2 b))
+
+let cmp_scalar (p:pred) (fl:flags) (w:pos) (a b:nat) : sval =
+  let sa = to_signed w a in
+  let sb = to_signed w b in
+  if fl.samesign && (sa < 0) <> (sb < 0) then None
+  else
+    let r =
+      match p with
+      | Eq -> a = b | Ne -> a <> b
+      | Ugt -> a > b | Uge -> a >= b | Ult -> a < b | Ule -> a <= b
+      | Sgt -> sa > sb | Sge -> sa >= sb | Slt -> sa < sb | Sle -> sa <= sb
+    in
+    Some (if r then 1 else 0)
+
+let cast_scalar (op:castop) (fl:flags) (wf wt:pos) (a:nat) : sval =
+  match op with
+  | ZExt -> if fl.nneg && to_signed wf a < 0 then None else Some (a % pow2 wf)
+  | SExt -> Some (wrap wt (to_signed wf a))
+  | Trunc ->
+    let r = wrap wt a in
+    if (fl.nuw && a >= pow2 wt) || (fl.nsw && to_signed wf a <> to_signed wt r) then None
+    else Some r
+
+let rec cttz_count (w:nat) (a:nat) : Tot nat (decreases w) =
+  if w = 0 then 0 else if a % 2 = 1 then 0 else 1 + cttz_count (w - 1) (a / 2)
+
+let cttz_scalar (w:pos) (zero_is_poison:bool) (a:nat) : sval =
+  if a % pow2 w = 0 && zero_is_poison then None else Some (cttz_count w a)
+
+(* ---- bit-level layout (little-endian, lane 0 in the low bits) ---- *)
+
+type bit = option bool   (* None is a poison bit *)
+
+let rec to_bits (w:nat) (v:sval) : Tot (list bit) (decreases w) =
+  if w = 0 then []
+  else
+    match v with
+    | None -> None :: to_bits (w - 1) None
+    | Some x -> Some (x % 2 = 1) :: to_bits (w - 1) (Some (x / 2))
+
+let rec of_bits (bs:list bit) : sval =
+  match bs with
+  | [] -> Some 0
+  | b :: tl ->
+    match b, of_bits tl with
+    | Some b, Some r -> Some ((if b then 1 else 0) + 2 * r)
+    | _ -> None
+
+let rec take (#a:Type) (n:nat) (l:list a) : Tot (list a) (decreases n) =
+  if n = 0 then [] else match l with | [] -> [] | h :: t -> h :: take (n - 1) t
+
+let rec drop (#a:Type) (n:nat) (l:list a) : Tot (list a) (decreases n) =
+  if n = 0 then l else match l with | [] -> [] | _ :: t -> drop (n - 1) t
+
+let rec chunks (w:pos) (lanes:nat) (bs:list bit) : Tot (list sval) (decreases lanes) =
+  if lanes = 0 then [] else of_bits (take w bs) :: chunks w (lanes - 1) (drop w bs)
+
+let rec lanes_bits (w:pos) (xs:list sval) : list bit =
+  match xs with
+  | [] -> []
+  | x :: tl -> to_bits w x @ lanes_bits w tl
+
+let ptr_bits : pos = 64
+
+let total_bits (t:ty) : pos =
+  match t with
+  | TInt w -> w
+  | TVec l w -> l * w
+  | TPtr -> ptr_bits
+
+(* A value seen at a type, as lanes of one width. Pointers have no lanes. *)
+let lanes_of (t:ty) (v:value) : option (pos & list sval) =
+  match t, v with
+  | TInt w, VInt x -> Some (w, [x])
+  | TVec l w, VVec xs -> if length xs = l then Some (w, xs) else None
+  | _ -> None
+
+let rebuild (t:ty) (xs:list sval) : res value =
+  match t, xs with
+  | TInt _, [x] -> Ok (VInt x)
+  | TVec l _, _ -> if length xs = l then Ok (VVec xs) else Bad EStuck
+  | _ -> Bad EStuck
+
+let lanes_res (t:ty) (v:value) : res (pos & list sval) =
+  match lanes_of t v with
+  | Some r -> Ok r
+  | None -> Bad EStuck
+
+let unflatten (t:ty) (bs:list bit) : res value =
+  match t with
+  | TInt w -> Ok (VInt (of_bits (take w bs)))
+  | TVec l w -> Ok (VVec (chunks w l bs))
+  | TPtr -> Bad EStuck
+
+(* ---- environment and operands ---- *)
+
+type env = list (nat & value)
+
+let rec replicate (#a:Type) (n:nat) (x:a) : list a =
+  if n = 0 then [] else x :: replicate (n - 1) x
+
+let eval_operand (e:env) (t:ty) (o:operand) : res value =
+  match o with
+  | OReg r ->
+    (match assoc r e, t with
+     | Some (VPtr p), TPtr -> Ok (VPtr p)
+     | Some v, _ -> (match lanes_of t v with | Some _ -> Ok v | None -> Bad EStuck)
+     | None, _ -> Bad EStuck)
+  | OInt n ->
+    (match t with
+     | TInt w -> Ok (VInt (Some (wrap w n)))
+     | TVec l w -> Ok (VVec (replicate l (Some (wrap w n))))
+     | TPtr -> Bad EStuck)
+  | OVec ns ->
+    (match t with
+     | TVec l w -> if length ns = l then Ok (VVec (map (fun (n:nat) -> Some (wrap w n)) ns)) else Bad EStuck
+     | _ -> Bad EStuck)
+  | OPoison ->
+    (match t with
+     | TInt _ -> Ok (VInt None)
+     | TVec l _ -> Ok (VVec (replicate l None))
+     | TPtr -> Ok (VPtr None))
+
+let lift1 (f:nat -> sval) (a:sval) : sval =
+  match a with | Some x -> f x | None -> None
+
+let lift2 (f:nat -> nat -> sval) (a b:sval) : sval =
+  match a, b with | Some x, Some y -> f x y | _ -> None
+
+let rec map2 (f:sval -> sval -> sval) (xs ys:list sval) : list sval =
+  match xs, ys with
+  | x :: xt, y :: yt -> f x y :: map2 f xt yt
+  | _ -> []
+
+let rec select_lanes (cs xs ys:list sval) : list sval =
+  match cs, xs, ys with
+  | c :: ct, x :: xt, y :: yt ->
+    (match c with | None -> None | Some c -> if c % 2 = 1 then x else y) :: select_lanes ct xt yt
+  | _ -> []
+
+(* ---- memory ---- *)
+
+type memory = list nat   (* bytes; every element is below 256 *)
+
+let rec bytes_bits (bs:list nat) : list bit =
+  match bs with
+  | [] -> []
+  | b :: tl -> to_bits 8 (Some b) @ bytes_bits tl
+
+let load (m:memory) (t:ty) (p:value) : res value =
+  match p with
+  | VPtr (Some off) ->
+    let bits = total_bits t in
+    if t = TPtr || bits % 8 <> 0 then Bad EStuck
+    else if off + bits / 8 > length m then Bad EUB
+    else unflatten t (bytes_bits (take (bits / 8) (drop off m)))
+  | VPtr None -> Bad EUB
+  | _ -> Bad EStuck
+
+(* ---- instructions ---- *)
+
+(* The freeze oracle supplies the arbitrary value chosen for each poison lane. *)
+type oracle = nat -> nat
+
+let rec freeze_lanes (orc:oracle) (k:nat) (w:pos) (xs:list sval) : Tot (list sval & nat) (decreases xs) =
+  match xs with
+  | [] -> ([], k)
+  | x :: tl ->
+    let (r, k') = freeze_lanes orc (k + 1) w tl in
+    ((match x with | Some v -> Some v | None -> Some (wrap w (orc k))) :: r, k')
+
+let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & nat) =
+  match i with
+  | IBin dst op fl t a b ->
+    let? va = eval_operand e t a in
+    let? vb = eval_operand e t b in
+    let? (w, xs) = lanes_res t va in
+    let? (_, ys) = lanes_res t vb in
+    let? r = rebuild t (map2 (lift2 (bin_scalar op fl w)) xs ys) in
+    Ok ((dst, r) :: e, k)
+  | ICmp dst p fl t a b ->
+    let? va = eval_operand e t a in
+    let? vb = eval_operand e t b in
+    let? (w, xs) = lanes_res t va in
+    let? (_, ys) = lanes_res t vb in
+    let rs = map2 (lift2 (cmp_scalar p fl w)) xs ys in
+    let? r = (match t with | TInt _ -> rebuild (TInt 1) rs | TVec l _ -> rebuild (TVec l 1) rs | TPtr -> Bad EStuck) in
+    Ok ((dst, r) :: e, k)
+  | ICast dst op fl from a into ->
+    let? va = eval_operand e from a in
+    let? (wf, xs) = lanes_res from va in
+    let wt : pos = (match into with | TInt w -> w | TVec _ w -> w | TPtr -> 1) in
+    let shape_ok =
+      (match from, into with
+       | TInt _, TInt _ -> true
+       | TVec l1 _, TVec l2 _ -> l1 = l2
+       | _ -> false) in
+    let width_ok = (match op with | Trunc -> wt < wf | _ -> wf < wt) in
+    if not (shape_ok && width_ok) then Bad EStuck
+    else
+      let? r = rebuild into (map (lift1 (cast_scalar op fl wf wt)) xs) in
+      Ok ((dst, r) :: e, k)
+  | IBitcast dst from a into ->
+    let? va = eval_operand e from a in
+    let? (wf, xs) = lanes_res from va in
+    if total_bits from <> total_bits into then Bad EStuck
+    else
+      let? r = unflatten into (lanes_bits wf xs) in
+      Ok ((dst, r) :: e, k)
+  | ISelect dst ct c t a b ->
+    let? vc = eval_operand e ct c in
+    let? va = eval_operand e t a in
+    let? vb = eval_operand e t b in
+    (match ct, vc with
+     | TInt 1, VInt None ->
+       let? pv = eval_operand e t OPoison in
+       Ok ((dst, pv) :: e, k)
+     | TInt 1, VInt (Some cv) -> Ok ((dst, (if cv % 2 = 1 then va else vb)) :: e, k)
+     | TVec l 1, VVec cs ->
+       let? (_, xs) = lanes_res t va in
+       let? (_, ys) = lanes_res t vb in
+       (match t with
+        | TVec l2 _ ->
+          if l <> l2 then Bad EStuck
+          else
+            let? r = rebuild t (select_lanes cs xs ys) in
+            Ok ((dst, r) :: e, k)
+        | _ -> Bad EStuck)
+     | _ -> Bad EStuck)
+  | ILoad dst t p ->
+    let? vp = eval_operand e TPtr p in
+    let? r = load m t vp in
+    Ok ((dst, r) :: e, k)
+  | IGep dst inbounds p off ->
+    let? vp = eval_operand e TPtr p in
+    (match vp with
+     | VPtr None -> Ok ((dst, VPtr None) :: e, k)
+     | VPtr (Some o) ->
+       if inbounds && o + off > length m then Ok ((dst, VPtr None) :: e, k)
+       else Ok ((dst, VPtr (Some (o + off))) :: e, k)
+     | _ -> Bad EStuck)
+  | ICttz dst t a zero_is_poison ->
+    let? va = eval_operand e t a in
+    let? (w, xs) = lanes_res t va in
+    let? r = rebuild t (map (lift1 (cttz_scalar w zero_is_poison)) xs) in
+    Ok ((dst, r) :: e, k)
+  | IFreeze dst t a ->
+    let? va = eval_operand e t a in
+    let? (w, xs) = lanes_res t va in
+    let (ys, k') = freeze_lanes orc k w xs in
+    let? r = rebuild t ys in
+    Ok ((dst, r) :: e, k')
+
+let rec exec_body (m:memory) (orc:oracle) (e:env) (k:nat) (is:list instr) : Tot (res (env & nat)) (decreases is) =
+  match is with
+  | [] -> Ok (e, k)
+  | i :: tl ->
+    let? (e', k') = exec_instr m orc e k i in
+    exec_body m orc e' k' tl
+
+(* All phis of a block read the environment as it was on entry to the block. *)
+let rec exec_phis (old:env) (pred:option nat) (ps:list phi) (acc:env) : Tot (res env) (decreases ps) =
+  match ps with
+  | [] -> Ok acc
+  | p :: tl ->
+    (match pred with
+     | None -> Bad EStuck
+     | Some from ->
+       match assoc from p.phi_in with
+       | None -> Bad EStuck
+       | Some o ->
+         let? v = eval_operand old p.phi_ty o in
+         exec_phis old pred tl ((p.phi_dst, v) :: acc))
+
+let rec run_from (f:func) (m:memory) (orc:oracle) (fuel:nat)
+                 (pred:option nat) (cur:nat) (e:env) (k:nat)
+  : Tot outcome (decreases fuel) =
+  if fuel = 0 then Timeout
+  else
+    match nth f.blocks cur with
+    | None -> Stuck
+    | Some b ->
+      match exec_phis e pred b.phis e with
+      | Bad err -> of_err err
+      | Ok e1 ->
+        match exec_body m orc e1 k b.body with
+        | Bad err -> of_err err
+        | Ok (e2, k2) ->
+          match b.term with
+          | TRet t o ->
+            (match eval_operand e2 t o with
+             | Ok v -> Ret v
+             | Bad err -> of_err err)
+          | TBr target -> run_from f m orc (fuel - 1) (Some cur) target e2 k2
+          | TCondBr c l1 l2 ->
+            (match eval_operand e2 (TInt 1) c with
+             | Ok (VInt (Some x)) -> run_from f m orc (fuel - 1) (Some cur) (if x % 2 = 1 then l1 else l2) e2 k2
+             | Ok (VInt None) -> UB      (* branching on poison *)
+             | Ok _ -> Stuck
+             | Bad err -> of_err err)
+          | TSwitch w c default cases ->
+            (match eval_operand e2 (TInt w) c with
+             | Ok (VInt (Some x)) ->
+               let target = (match assoc x cases with | Some l -> l | None -> default) in
+               run_from f m orc (fuel - 1) (Some cur) target e2 k2
+             | Ok (VInt None) -> UB
+             | Ok _ -> Stuck
+             | Bad err -> of_err err)
+
+let rec bind_args (i:nat) (args:list value) : Tot env (decreases args) =
+  match args with
+  | [] -> []
+  | v :: tl -> (i, v) :: bind_args (i + 1) tl
+
+let run (f:func) (m:memory) (orc:oracle) (fuel:nat) (args:list value) : outcome =
+  run_from f m orc fuel None 0 (bind_args 0 args) 0

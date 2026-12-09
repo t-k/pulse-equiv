@@ -1,0 +1,72 @@
+(* The accepted LLVM IR subset as an abstract syntax tree.
+
+   This is the single definition every other component is measured against:
+   the semantics in PEquiv.Sem gives it meaning, and a checker is sound only
+   if its verdict implies PEquiv.Equiv.equivalent for the two trees it read. *)
+module PEquiv.IR
+
+type ty =
+  | TInt : w:pos -> ty
+  | TVec : lanes:pos -> w:pos -> ty
+  | TPtr : ty
+
+type binop = | Add | Sub | Mul | And | Or | Xor | Shl | LShr | AShr
+
+(* Poison-generating flags. A flag that does not apply to an opcode is ignored. *)
+type flags = {
+  nuw : bool;
+  nsw : bool;
+  exact : bool;
+  disjoint : bool;
+  nneg : bool;
+  samesign : bool;
+}
+
+let no_flags : flags =
+  { nuw = false; nsw = false; exact = false; disjoint = false; nneg = false; samesign = false }
+
+type pred = | Eq | Ne | Ugt | Uge | Ult | Ule | Sgt | Sge | Slt | Sle
+
+type castop = | ZExt | SExt | Trunc
+
+type operand =
+  | OReg : nat -> operand
+  | OInt : nat -> operand            (* scalar constant, or a splat at a vector type *)
+  | OVec : list nat -> operand       (* per-lane constants, lane 0 first *)
+  | OPoison : operand
+
+type instr =
+  | IBin : dst:nat -> op:binop -> fl:flags -> t:ty -> a:operand -> b:operand -> instr
+  | ICmp : dst:nat -> p:pred -> fl:flags -> t:ty -> a:operand -> b:operand -> instr
+  | ICast : dst:nat -> op:castop -> fl:flags -> from:ty -> a:operand -> into:ty -> instr
+  | IBitcast : dst:nat -> from:ty -> a:operand -> into:ty -> instr
+  | ISelect : dst:nat -> ct:ty -> c:operand -> t:ty -> a:operand -> b:operand -> instr
+  | ILoad : dst:nat -> t:ty -> p:operand -> instr
+  (* Constant non-negative byte offset from a pointer. *)
+  | IGep : dst:nat -> inbounds:bool -> p:operand -> off:nat -> instr
+  | ICttz : dst:nat -> t:ty -> a:operand -> zero_is_poison:bool -> instr
+  | IFreeze : dst:nat -> t:ty -> a:operand -> instr
+
+type phi = {
+  phi_dst : nat;
+  phi_ty : ty;
+  phi_in : list (nat & operand);     (* predecessor block index, value *)
+}
+
+type terminator =
+  | TRet : t:ty -> v:operand -> terminator
+  | TBr : target:nat -> terminator
+  | TCondBr : c:operand -> if_true:nat -> if_false:nat -> terminator
+  | TSwitch : w:pos -> c:operand -> default:nat -> cases:list (nat & nat) -> terminator
+
+type block = {
+  phis : list phi;
+  body : list instr;
+  term : terminator;
+}
+
+(* Parameter i is register i. Block 0 is the entry block. *)
+type func = {
+  params : list ty;
+  blocks : list block;
+}
