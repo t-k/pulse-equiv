@@ -58,6 +58,19 @@ make test-asan       # the same under ASan + UBSan
 make test-consumers  # real kernels from ../pulsetok and ../fireemu-fstar, plus header mutations
 ```
 
+## F* core
+
+`proof/fstar` holds the definition every verdict is meant to be measured against.
+
+- `PEquiv.IR`: the accepted IR as a syntax tree.
+- `PEquiv.Sem`: executable semantics with per-lane poison, undefined behaviour, freeze, loops (bounded by fuel).
+- `PEquiv.Equiv`: what "equivalent" means: for every buffer, argument list and freeze choice, both functions terminate with the same fully defined value.
+- `PEquiv.Circuit`: Boolean circuits with sharing, and word operations (add, subtract, bitwise, equality, select) each proved against the arithmetic it stands for.
+
+`make verify-fstar` checks them. `pequiv fstar --fn FILE FUNCTION` prints a parsed function as a term of `PEquiv.IR.func`, and `make test-diff-fstar` runs the translator (through Z3) and the F* semantics on the same functions and concrete inputs and requires the same result.
+
+The verified checker is not there yet: `OracleEqual` still trusts the translator and Z3. The differential check is evidence that the two agree, not a proof.
+
 ## Roadmap
 
 1. M1 (this): automatic comparison from real C, Z3 as an unverified oracle.
