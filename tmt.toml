@@ -6,3 +6,6 @@ deterministic = true
 timeout_as_killed = true
 jobs = 4
 profile = "targeted"
+# Survivors are rebuilt with ASan+UBSan: an off-by-one loop bound that only reads past an array
+# does not change the output, but the sanitizer build stops on it.
+sanitizer_build_cmd = "mkdir -p build && $CC -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -o build/pequiv-tmt src/pequiv.c"

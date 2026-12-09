@@ -40,6 +40,13 @@ fi
 set +e
 "$z3_bin" -T:"$timeout" "$scratch/all.smt2" > "$scratch/all.out" 2>&1
 set -e
+# A solver error means part of the script was not understood; the remaining answers would
+# then be about a different formula, so they must not be trusted.
+if grep -q '(error' "$scratch/all.out"; then
+  grep '(error' "$scratch/all.out" | head -n 5
+  echo "verdict: Unknown (solver reported an error)"
+  exit 3
+fi
 answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/all.out" | tr '\n' ' ' | sed 's/ $//')
 
 failing=0
@@ -59,7 +66,7 @@ esac
 set +e
 "$z3_bin" -T:"$timeout" "$scratch/one.smt2" > "$scratch/one.out" 2>&1
 set -e
-if ! grep -q '^sat$' "$scratch/one.out"; then
+if grep -q '(error' "$scratch/one.out" || ! grep -q '^sat$' "$scratch/one.out"; then
   cat "$scratch/one.out"
   echo "verdict: Unknown (witness query did not reproduce)"
   exit 3

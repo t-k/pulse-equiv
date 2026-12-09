@@ -1,0 +1,66 @@
+# PulseEquiv
+
+Equivalence checking for pairs of LLVM IR functions, built for the F* / Pulse / C-with-PAL projects next to this repository (`fireemu-fstar`, `pulsetok`, `pulsec`, `targeted-mutation-c`).
+
+Those projects prove that a NEON kernel, an SSE2 kernel and a scalar reference agree by hand-writing an SMT-LIB file that restates the C. Nothing ties the restatement to the code, and it has already drifted once (`pulsec/verification/smt/verify_analyzer_simd.smt2` lacks stop conditions that `an_simd_body_run` has). PulseEquiv removes the restatement: it compiles the shipped header with clang and compares the resulting IR.
+
+## Status
+
+Milestone 1 of 4. What exists today:
+
+- `pequiv` translates two functions from a strict subset of textual LLVM IR into one QF_BV script.
+- `pequiv-check` runs Z3 on it and prints a verdict with a counterexample.
+- Eight real kernels (four from `pulsetok`, four from `fireemu-fstar`) are checked NEON = scalar, SSE2 = scalar and NEON = SSE2, and five edits of the shipped header are each classified as expected.
+
+What does not exist yet: the F* semantics and the verified checker. Until then the positive verdict is named `OracleEqual`, because it trusts this translator and Z3.
+
+## Use
+
+```sh
+make
+scripts/emit-ir.sh --header ../pulsetok/native/runtime/ptok_simd.h --fn ptok_simd_first_non_ascii16 \
+  --target arm64-apple-macos14 -o build/neon.ll
+scripts/emit-ir.sh --header ../pulsetok/native/runtime/ptok_simd.h --fn ptok_simd_first_non_ascii16 \
+  --target arm64-apple-macos14 --define PTOK_SCALAR_SCANS -o build/scalar.ll
+scripts/pequiv-check --a build/neon.ll pequiv_entry --b build/scalar.ll pequiv_entry --bytes 16
+```
+
+| Verdict | Exit | Meaning |
+|---|---|---|
+| `OracleEqual` | 0 | For every input in the contract, neither function does anything undefined and the return values agree. |
+| `NotEqual` | 1 | Both are defined on some input and return different values. The input bytes are printed. |
+| `UndefinedA`, `UndefinedB` | 1 | That function can read outside the contract, branch on poison, or return poison. |
+| `Unsupported` | 2 | The IR uses something outside the accepted subset. Nothing is skipped silently. |
+| `Unknown` | 3 | Z3 timed out. |
+
+The contract is: the single pointer parameter addresses `--bytes N` readable, initialized bytes, shared by both functions. Integer parameters are shared symbolic inputs.
+
+## Accepted IR
+
+- Types: `i1`..`i64`, fixed vectors of up to 64 lanes, `ptr` (one parameter, constant offsets only).
+- Instructions: `add sub mul and or xor shl lshr ashr`, `icmp`, `zext sext trunc bitcast`, `select`, `load` (align 1), `getelementptr` (constant index), `phi`, `freeze`, `llvm.cttz` on scalars, `br`, `switch`, `ret`.
+- Poison: `nuw nsw exact disjoint nneg samesign`, oversized shifts, `cttz` with zero-is-poison, and `range` on returns, call results and call arguments are all tracked. A poison value is fine as long as it is not observed (an unselected `select` arm, for example).
+- Control flow must be acyclic. clang unrolls the fixed 16-iteration scalar loops at `-O2`.
+- Little-endian only. Loops, stores, `undef`, other intrinsics and unknown attributes are refused.
+
+## What a verdict covers
+
+- The claim is about the IR pair. Extending it to the C source or to the shipped binary trusts clang's front end, optimizer and back end. `emit-ir.sh` appends the compiler version, target, header hash and flags to each IR file.
+- Undefined behaviour that the C front end already resolved is invisible. On AArch64 clang emits a count-trailing-zeros that is defined at zero, so removing the zero guard from the NEON kernel yields equal IR; on x86 the same edit is reported as `UndefinedA`. Both are in `test/e2e-consumers.sh`.
+- Vector poison is one flag per value, not per lane. This can only turn an equal verdict into an undefined one.
+- Two functions that each `freeze` a poison value are not equal to each other, because the frozen values are independent.
+
+## Tests
+
+```sh
+make test            # 106 hand-written cases + 48 pairs generated from a PICT table
+make test-asan       # the same under ASan + UBSan
+make test-consumers  # real kernels from ../pulsetok and ../fireemu-fstar, plus header mutations
+```
+
+## Roadmap
+
+1. M1 (this): automatic comparison from real C, Z3 as an unverified oracle.
+2. M2: core IR semantics in F*, bit-blasting to AIG/CNF, and a checker with a soundness theorem that connects the two functions and the contract to the CNF, so a correct UNSAT proof of the wrong formula cannot yield `CheckedEqual`.
+3. M3: one arbitrary-length loop (`span_is_pure_ascii` in `pulsetok`) from the 16-byte lemma, with initial, preserved, early-exit, tail and progress obligations tied to the real CFG.
+4. Later: target intrinsics (`llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32cx`, `llvm.vector.reduce.*`), rewrite-based preprocessing, function contracts.

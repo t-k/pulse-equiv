@@ -101,3 +101,122 @@ define i32 @quoted_value(ptr %0) {
   %"my value" = load i8, ptr %0, align 1
   ret i32 5
 }
+
+; ---- malformed or out-of-limit input (not all of these are valid LLVM IR) ----
+define i32 @empty_block(ptr %0) {
+  br label %a
+
+a:
+
+b:
+  ret i32 5
+}
+
+define i32 @code_after_terminator(ptr %0) {
+  ret i32 5
+  %2 = load i8, ptr %0, align 1
+}
+
+define i32 @missing_terminator(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+}
+
+define i32 @duplicate_label(ptr %0) {
+  br label %a
+
+a:
+  br label %b
+
+b:
+  ret i32 5
+
+a:
+  ret i32 6
+}
+
+define i32 @duplicate_value(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  %2 = load i8, ptr %0, align 1
+  ret i32 5
+}
+
+define i32 @duplicate_case(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  switch i8 %2, label %a [
+    i8 1, label %a
+    i8 2, label %b
+    i8 2, label %a
+  ]
+
+a:
+  ret i32 5
+
+b:
+  ret i32 6
+}
+
+define i32 @int_65(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  %3 = zext i8 %2 to i65
+  ret i32 5
+}
+
+define i32 @lanes_65(ptr %0) {
+  %2 = load <65 x i8>, ptr %0, align 1
+  ret i32 5
+}
+
+define i32 @lanes_0(ptr %0) {
+  %2 = load <0 x i8>, ptr %0, align 1
+  ret i32 5
+}
+
+define i32 @const_too_big(ptr %0) {
+  %2 = load i64, ptr %0, align 1
+  %3 = add i64 %2, 18446744073709551616
+  ret i32 5
+}
+
+define i32 @phi_from_stranger(ptr %0) {
+  br label %a
+
+a:
+  br label %b
+
+b:
+  %x = phi i32 [ 5, %1 ]
+  ret i32 %x
+}
+
+define i32 @pointer_as_int(ptr %0) {
+  %2 = add i32 %0, 1
+  ret i32 5
+}
+
+define i32 @vector_as_int(ptr %0) {
+  %2 = load <2 x i8>, ptr %0, align 1
+  %3 = zext i16 %2 to i32
+  ret i32 5
+}
+
+define i32 @zext_same_width(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = zext i32 %2 to i32
+  ret i32 5
+}
+
+define i32 @trunc_same_width(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = trunc i32 %2 to i32
+  ret i32 5
+}
+
+define i32 @gep_too_far(ptr %0) {
+  %2 = getelementptr i8, ptr %0, i64 4097
+  ret i32 5
+}
+
+define i32 @trailing_garbage(ptr %0) {
+  %2 = load i8, ptr %0, align 1 extra
+  ret i32 5
+}

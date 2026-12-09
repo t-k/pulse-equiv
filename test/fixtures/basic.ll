@@ -525,3 +525,33 @@ define i32 @freeze_poison_masked(ptr %0) {
 define i32 @ret_zero(ptr %0) {
   ret i32 0
 }
+
+; ---- limits that must still be accepted ----
+define i32 @max_lanes(ptr %0) {
+  %2 = load <64 x i8>, ptr %0, align 1
+  %3 = icmp slt <64 x i8> %2, zeroinitializer
+  %4 = bitcast <64 x i1> %3 to i64
+  %5 = call i64 @llvm.cttz.i64(i64 %4, i1 false)
+  %6 = trunc i64 %5 to i32
+  ret i32 %6
+}
+
+define i32 @max_const(ptr %0) {
+  %2 = load i64, ptr %0, align 1
+  %3 = add i64 %2, 18446744073709551615
+  %4 = add i64 %3, 1
+  %5 = trunc i64 %4 to i32
+  ret i32 %5
+}
+
+define i32 @far_gep_unread(ptr %0) {
+  %2 = getelementptr i8, ptr %0, i64 4096
+  ret i32 5
+}
+
+define i32 @last_byte(ptr %0) {
+  %2 = getelementptr i8, ptr %0, i64 4095
+  %3 = load i8, ptr %2, align 1
+  %4 = zext i8 %3 to i32
+  ret i32 %4
+}

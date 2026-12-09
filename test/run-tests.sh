@@ -45,8 +45,20 @@ while IFS=$'\t' read -r op shape flag rhs cfg rel; do
 done < verification/pict/binop_pairs.tsv
 
 tr '\037\n' '\0\0' < "$jobs_file" | xargs -0 -n 8 -P "${TEST_JOBS:-8}" test/run-case.sh > "$work/results.txt"
+# A solver error must never be read as an equal verdict, whatever the answers say.
+set +e
+error_output=$(Z3_EXE=test/fake-z3-error.sh scripts/pequiv-check --a test/fixtures/basic.ll ret_b0 --b test/fixtures/basic.ll ret_b0 --bytes 16 2>&1)
+error_rc=$?
+set -e
+if [ "$error_rc" = 3 ] && printf '%s\n' "$error_output" | grep -q '^verdict: Unknown'; then
+  echo "PASS solver_error_is_unknown" >> "$work/results.txt"
+else
+  echo "FAIL solver_error_is_unknown: exit $error_rc: $error_output" >> "$work/results.txt"
+fi
+hand=$((hand + 1))
+
 pass=$(grep -c '^PASS ' "$work/results.txt" || true)
 fail=$(grep -c '^FAIL ' "$work/results.txt" || true)
 grep '^FAIL ' "$work/results.txt" || true
 echo "hand-written: $hand, generated: $generated, passed: $pass, failed: $fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq $((hand + generated)) ] && [ "$hand" -ge 79 ] && [ "$generated" -ge 48 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq $((hand + generated)) ] && [ "$hand" -ge 106 ] && [ "$generated" -ge 48 ]

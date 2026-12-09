@@ -78,3 +78,29 @@ freeze_of_poison_is_not_deterministic	test/fixtures/basic.ll:freeze_poison	test/
 freeze_of_poison_unobserved	test/fixtures/basic.ll:freeze_poison_masked	test/fixtures/basic.ll:ret_zero	8	OracleEqual	-
 unsupported_freeze_pointer	test/fixtures/unsupported.ll:has_freeze	test/fixtures/unsupported.ll:ok	16	Unsupported	freeze
 unsupported_quoted_name	test/fixtures/unsupported.ll:quoted_value	test/fixtures/unsupported.ll:ok	16	Unsupported	quoted
+malformed_empty_block	test/fixtures/unsupported.ll:empty_block	test/fixtures/unsupported.ll:ok	16	Unsupported	empty
+malformed_code_after_terminator	test/fixtures/unsupported.ll:code_after_terminator	test/fixtures/unsupported.ll:ok	16	Unsupported	terminator
+malformed_missing_terminator	test/fixtures/unsupported.ll:missing_terminator	test/fixtures/unsupported.ll:ok	16	Unsupported	terminator
+malformed_duplicate_label	test/fixtures/unsupported.ll:duplicate_label	test/fixtures/unsupported.ll:ok	16	Unsupported	duplicate
+malformed_duplicate_value	test/fixtures/unsupported.ll:duplicate_value	test/fixtures/unsupported.ll:ok	16	Unsupported	twice
+malformed_duplicate_case	test/fixtures/unsupported.ll:duplicate_case	test/fixtures/unsupported.ll:ok	16	Unsupported	duplicate
+malformed_int_65	test/fixtures/unsupported.ll:int_65	test/fixtures/unsupported.ll:ok	16	Unsupported	i65
+malformed_lanes_65	test/fixtures/unsupported.ll:lanes_65	test/fixtures/unsupported.ll:ok	16	Unsupported	65
+malformed_lanes_0	test/fixtures/unsupported.ll:lanes_0	test/fixtures/unsupported.ll:ok	16	Unsupported	lane
+malformed_const_too_big	test/fixtures/unsupported.ll:const_too_big	test/fixtures/unsupported.ll:ok	16	Unsupported	64
+malformed_phi_from_stranger	test/fixtures/unsupported.ll:phi_from_stranger	test/fixtures/unsupported.ll:ok	16	Unsupported	branch
+malformed_zext_same_width	test/fixtures/unsupported.ll:zext_same_width	test/fixtures/unsupported.ll:ok	16	Unsupported	incompatible
+malformed_trunc_same_width	test/fixtures/unsupported.ll:trunc_same_width	test/fixtures/unsupported.ll:ok	16	Unsupported	incompatible
+malformed_gep_too_far	test/fixtures/unsupported.ll:gep_too_far	test/fixtures/unsupported.ll:ok	16	Unsupported	large
+malformed_trailing_garbage	test/fixtures/unsupported.ll:trailing_garbage	test/fixtures/unsupported.ll:ok	16	Unsupported	extra
+message_names_pointer_type	test/fixtures/unsupported.ll:pointer_as_int	test/fixtures/unsupported.ll:ok	16	Unsupported	has type ptr but is used as i32
+message_names_vector_type	test/fixtures/unsupported.ll:vector_as_int	test/fixtures/unsupported.ll:ok	16	Unsupported	has type <2 x i8> but is used as i16
+message_names_int_types	test/fixtures/unsupported.ll:type_confusion	test/fixtures/unsupported.ll:ok	16	Unsupported	has type i8 but is used as i32
+limit_max_lanes	test/fixtures/basic.ll:max_lanes	test/fixtures/basic.ll:max_lanes	64	OracleEqual	-
+limit_max_const	test/fixtures/basic.ll:max_const	test/fixtures/basic.ll:trunc_plain	8	OracleEqual	-
+limit_far_gep_unread	test/fixtures/basic.ll:far_gep_unread	test/fixtures/basic.ll:ret_five	16	OracleEqual	-
+limit_max_bytes	test/fixtures/basic.ll:last_byte	test/fixtures/basic.ll:last_byte	4096	OracleEqual	-
+limit_bytes_4097	test/fixtures/basic.ll:ret_five	test/fixtures/basic.ll:ret_five	4097	Unsupported	bytes
+limit_last_byte_out	test/fixtures/basic.ll:last_byte	test/fixtures/basic.ll:last_byte	4095	UndefinedA	-
+witness_prints_int_arg	test/fixtures/basic.ll:pick_select	test/fixtures/basic.ll:pick_branch_inverted	2	NotEqual	arg.1 = #b
+bad_function_name	test/fixtures/basic.ll:ret|b0	test/fixtures/basic.ll:ret_b0	16	Unsupported	usage
