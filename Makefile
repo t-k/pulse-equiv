@@ -1,0 +1,31 @@
+# pequiv: equivalence checking of LLVM IR function pairs.
+CC = /usr/bin/clang
+CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
+SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
+
+.PHONY: all test test-asan test-consumers clean
+
+all: build/pequiv
+
+build/pequiv: src/pequiv.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $<
+
+build/pequiv-asan: src/pequiv.c
+	@mkdir -p build
+	$(CC) $(SAN_CFLAGS) -o $@ $<
+
+# Hand-written cases plus the PICT-generated operator pairs.
+test: build/pequiv
+	PEQUIV=build/pequiv test/run-tests.sh
+
+# The same suite against the ASan+UBSan build.
+test-asan: build/pequiv-asan
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 test/run-tests.sh
+
+# Real kernels from sibling repositories (skipped with a notice when a repository is absent).
+test-consumers: build/pequiv
+	PEQUIV=build/pequiv test/e2e-consumers.sh
+
+clean:
+	rm -rf build

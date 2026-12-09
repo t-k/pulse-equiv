@@ -1,0 +1,12 @@
+# Generated function pairs for the binary-operator slice of pequiv.
+# Expected verdict is derived by test/gen-binop-case.sh from the row alone.
+OP:    add, sub, mul, and, or, xor, shl, lshr, ashr
+SHAPE: i8, i32, i64, v16i8, v8i16
+FLAG:  none, nuw, nsw, exact, disjoint
+RHS:   input, const
+CFG:   straight, diamond
+REL:   same, mutated
+
+IF [FLAG] = "nuw" OR [FLAG] = "nsw" THEN [OP] IN {"add", "sub", "mul", "shl"};
+IF [FLAG] = "exact" THEN [OP] IN {"lshr", "ashr"};
+IF [FLAG] = "disjoint" THEN [OP] = "or";

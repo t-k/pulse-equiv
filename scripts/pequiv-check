@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Decide whether two LLVM IR functions are observably equal under the byte contract.
+#
+#   pequiv-check --a FILE FUNCTION --b FILE FUNCTION --bytes N [--timeout SECONDS]
+#
+# Prints "verdict: <V>" and exits 0 OracleEqual, 1 NotEqual/UndefinedA/UndefinedB,
+# 2 Unsupported, 3 Unknown. "Oracle" marks that the unsat answers come from Z3 and the
+# translation is not yet checked by a verified checker.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+pequiv=${PEQUIV:-$here/../build/pequiv}
+z3_bin=${Z3_EXE:-$(command -v z3 2>/dev/null || echo /opt/homebrew/bin/z3)}
+timeout=60
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --timeout) timeout="${2:?--timeout needs seconds}"; shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/pequiv-check.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+
+set +e
+"$pequiv" emit ${args[@]+"${args[@]}"} > "$scratch/all.smt2" 2> "$scratch/emit.err"
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+  cat "$scratch/emit.err"
+  if [ "$rc" -ne 2 ]; then
+    echo "verdict: Error (pequiv exited with $rc)"
+    exit 4
+  fi
+  echo "verdict: Unsupported"
+  exit 2
+fi
+
+set +e
+"$z3_bin" -T:"$timeout" "$scratch/all.smt2" > "$scratch/all.out" 2>&1
+set -e
+answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/all.out" | tr '\n' ' ' | sed 's/ $//')
+
+failing=0
+case "$answers" in
+  "unsat unsat unsat") echo "verdict: OracleEqual"; exit 0 ;;
+  "sat"*) failing=1 ;;
+  "unsat sat"*) failing=2 ;;
+  "unsat unsat sat") failing=3 ;;
+  *)
+    cat "$scratch/all.out"
+    echo "verdict: Unknown (solver answered: ${answers:-nothing})"
+    exit 3 ;;
+esac
+
+# Ask again for the failing query alone, with a witness.
+"$pequiv" emit ${args[@]+"${args[@]}"} --only "$failing" > "$scratch/one.smt2"
+set +e
+"$z3_bin" -T:"$timeout" "$scratch/one.smt2" > "$scratch/one.out" 2>&1
+set -e
+if ! grep -q '^sat$' "$scratch/one.out"; then
+  cat "$scratch/one.out"
+  echo "verdict: Unknown (witness query did not reproduce)"
+  exit 3
+fi
+bytes=$(grep -E '\(m[0-9]+ #x[0-9a-f]{2}\)' "$scratch/one.out" | sed -E 's/.*\(m([0-9]+) #x([0-9a-f]{2})\).*/\1 \2/' | sort -n | awk '{printf " %s", $2}')
+echo "bytes:$bytes"
+grep -E '\|(arg\.[0-9]+|A\.ret|B\.ret)\|' "$scratch/one.out" | sed -E 's/^[ (]*\|([^|]+)\| ([^)]+)\).*/\1 = \2/'
+case "$failing" in
+  1) echo "verdict: UndefinedA" ;;
+  2) echo "verdict: UndefinedB" ;;
+  3) echo "verdict: NotEqual" ;;
+esac
+exit 1

@@ -1,0 +1,9 @@
+OP	SHAPE	FLAG	RHS	CFG	REL
+add	i32	none	input	straight	same
+add	i32	none	input	straight	mutated
+shl	i8	none	input	straight	same
+lshr	v8i16	none	const	straight	same
+add	v16i8	none	const	diamond	same
+mul	i64	nsw	input	straight	same
+or	i32	disjoint	const	diamond	same
+ashr	v16i8	exact	const	straight	mutated

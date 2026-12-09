@@ -1,0 +1,4 @@
+build/
+docs.local/
+*.checked
+.DS_Store

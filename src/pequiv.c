@@ -1,0 +1,1703 @@
+/*
+ * pequiv: translate two functions from a small, strict subset of textual LLVM IR into one
+ * SMT-LIB2 (QF_BV) script that asks whether they are observably equal under the contract
+ * "the pointer argument addresses `bytes` readable, initialized bytes".
+ *
+ * The script holds three queries, each expected to be unsat:
+ *   1. function A can do something undefined (out-of-range load, branch on poison, poison return)
+ *   2. function B can do the same
+ *   3. the two return values differ
+ *
+ * Anything outside the accepted subset stops with "unsupported" (exit 2). Nothing is skipped
+ * silently: an unknown attribute or instruction may carry meaning this translator does not model.
+ *
+ * Value encoding: iN is a bit-vector of N bits. <L x iN> is one bit-vector of L*N bits with
+ * lane 0 in the lowest bits, so a little-endian bitcast is the identity. Poison is one Bool
+ * per value; for vectors it over-approximates (any poisoned lane poisons the whole value),
+ * which can only turn an equal verdict into an undefined one, never the reverse.
+ */
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  MAX_FILE_BYTES = 4 * 1024 * 1024,
+  MAX_TOKENS = 4096,
+  MAX_INSTRUCTIONS = 20000,
+  MAX_BLOCKS = 2048,
+  MAX_ARGS = 8,
+  MAX_PHI_INCOMING = 256,
+  MAX_SCALAR_BITS = 64,
+  MAX_LANES = 64,
+  MAX_CONTRACT_BYTES = 4096
+};
+
+/* ---------- arena: every allocation is released at exit, on success and on error ---------- */
+
+typedef struct arena_chunk {
+  struct arena_chunk *next;
+} arena_chunk_t;
+
+static arena_chunk_t *g_arena;
+
+static void arena_release(void) {
+  while (g_arena != NULL) {
+    arena_chunk_t *next = g_arena->next;
+    free(g_arena);
+    g_arena = next;
+  }
+}
+
+static void fail_exit(void) {
+  arena_release();
+  exit(2);
+}
+
+static void *arena_alloc(size_t size) {
+  if (size > (size_t)64 * 1024 * 1024) {
+    fprintf(stderr, "unsupported: allocation too large\n");
+    fail_exit();
+  }
+  arena_chunk_t *chunk = malloc(sizeof(arena_chunk_t) + size);
+  if (chunk == NULL) {
+    fprintf(stderr, "unsupported: out of memory\n");
+    fail_exit();
+  }
+  chunk->next = g_arena;
+  g_arena = chunk;
+  memset(chunk + 1, 0, size);
+  return chunk + 1;
+}
+
+static char *arena_strndup(const char *text, size_t len) {
+  char *copy = arena_alloc(len + 1);
+  memcpy(copy, text, len);
+  return copy;
+}
+
+/* ---------- diagnostics ---------- */
+
+static const char *g_file = "";
+
+static void unsupported(int line, const char *fmt, ...) {
+  va_list args;
+  fprintf(stderr, "unsupported: %s:%d: ", g_file, line);
+  va_start(args, fmt);
+  vfprintf(stderr, fmt, args);
+  va_end(args);
+  fputc('\n', stderr);
+  fail_exit();
+}
+
+/* ---------- string builder ---------- */
+
+typedef struct {
+  char *text;
+  size_t len;
+  size_t cap;
+} sb_t;
+
+static void sb_reserve(sb_t *sb, size_t extra) {
+  if (sb->len + extra + 1 <= sb->cap) {
+    return;
+  }
+  size_t cap = sb->cap == 0 ? 256 : sb->cap;
+  while (cap < sb->len + extra + 1) {
+    cap *= 2;
+  }
+  char *grown = arena_alloc(cap);
+  if (sb->len > 0) {
+    memcpy(grown, sb->text, sb->len);
+  }
+  sb->text = grown;
+  sb->cap = cap;
+}
+
+static void sb_add(sb_t *sb, const char *fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  int need = vsnprintf(NULL, 0, fmt, args);
+  va_end(args);
+  if (need < 0) {
+    unsupported(0, "formatting failed");
+  }
+  sb_reserve(sb, (size_t)need);
+  va_start(args, fmt);
+  vsnprintf(sb->text + sb->len, (size_t)need + 1, fmt, args);
+  va_end(args);
+  sb->len += (size_t)need;
+}
+
+static const char *sb_text(sb_t *sb) {
+  sb_reserve(sb, 0);
+  return sb->text;
+}
+
+static char *fmt_text(const char *fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  int need = vsnprintf(NULL, 0, fmt, args);
+  va_end(args);
+  if (need < 0) {
+    unsupported(0, "formatting failed");
+  }
+  char *text = arena_alloc((size_t)need + 1);
+  va_start(args, fmt);
+  vsnprintf(text, (size_t)need + 1, fmt, args);
+  va_end(args);
+  return text;
+}
+
+/* ---------- types ---------- */
+
+typedef enum { TY_INT, TY_VEC, TY_PTR } ty_kind_t;
+
+typedef struct {
+  ty_kind_t kind;
+  uint32_t lanes; /* 1 for TY_INT */
+  uint32_t bits;  /* bits per lane */
+} ty_t;
+
+static bool ty_eq(ty_t a, ty_t b) {
+  return a.kind == b.kind && a.lanes == b.lanes && a.bits == b.bits;
+}
+
+static uint32_t ty_total_bits(ty_t ty) {
+  return ty.lanes * ty.bits;
+}
+
+static const char *ty_name(ty_t ty) {
+  if (ty.kind == TY_PTR) {
+    return "ptr";
+  }
+  if (ty.kind == TY_VEC) {
+    return fmt_text("<%u x i%u>", ty.lanes, ty.bits);
+  }
+  return fmt_text("i%u", ty.bits);
+}
+
+/* ---------- operands and instructions ---------- */
+
+typedef struct {
+  const char *ref; /* SSA name including '%', or NULL for a constant */
+  const char *lit; /* SMT literal when ref == NULL */
+} opnd_t;
+
+typedef enum {
+  OP_ADD,
+  OP_SUB,
+  OP_MUL,
+  OP_AND,
+  OP_OR,
+  OP_XOR,
+  OP_SHL,
+  OP_LSHR,
+  OP_ASHR,
+  OP_ICMP,
+  OP_ZEXT,
+  OP_SEXT,
+  OP_TRUNC,
+  OP_BITCAST,
+  OP_SELECT,
+  OP_LOAD,
+  OP_GEP,
+  OP_PHI,
+  OP_CTTZ,
+  OP_BR,
+  OP_CONDBR,
+  OP_RET
+} op_t;
+
+typedef struct {
+  bool present;
+  uint32_t bits;
+  uint64_t lo;
+  uint64_t hi;
+} range_t;
+
+typedef struct {
+  op_t op;
+  int line;
+  const char *dst;
+  ty_t ty;     /* result type */
+  ty_t src_ty; /* operand type of icmp, casts, select arms; condition type lives in cond_ty */
+  ty_t cond_ty;
+  opnd_t a, b, c;
+  bool nuw, nsw, exact, disjoint, nneg, samesign;
+  const char *pred;
+  bool zero_is_poison;
+  range_t result_range;
+  range_t arg_range;
+  uint64_t gep_offset;
+  int incoming_count;
+  opnd_t *incoming;
+  const char **incoming_label;
+  const char *target_true;
+  const char *target_false;
+} ins_t;
+
+typedef struct {
+  const char *label;
+  int first;
+  int count;
+  int label_line;
+} block_t;
+
+typedef struct {
+  ty_t ty;
+  const char *name;
+} arg_t;
+
+typedef struct {
+  const char *name;
+  int line;
+  ty_t ret_ty;
+  range_t ret_range;
+  arg_t args[MAX_ARGS];
+  int arg_count;
+  ins_t *ins;
+  int ins_count;
+  block_t *blocks;
+  int block_count;
+} fn_t;
+
+/* ---------- reading and tokenizing ---------- */
+
+typedef struct {
+  char **tok;
+  int count;
+  int pos;
+  int line;
+} cur_t;
+
+static bool is_word_char(char ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' ||
+         ch == '_' || ch == '$' || ch == '-';
+}
+
+static char *read_file(const char *path, size_t *out_len) {
+  FILE *fp = fopen(path, "rb");
+  if (fp == NULL) {
+    unsupported(0, "cannot open file");
+  }
+  char *text = arena_alloc(MAX_FILE_BYTES + 1);
+  size_t len = fread(text, 1, MAX_FILE_BYTES + 1, fp);
+  bool read_error = ferror(fp) != 0;
+  fclose(fp);
+  if (read_error) {
+    unsupported(0, "cannot read file");
+  }
+  if (len > MAX_FILE_BYTES) {
+    unsupported(0, "file is larger than %d bytes", MAX_FILE_BYTES);
+  }
+  int line = 1;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char ch = (unsigned char)text[i];
+    if (ch == '\n') {
+      line++;
+    } else if ((ch < 0x20 && ch != '\t' && ch != '\r') || ch == 0x7F) {
+      unsupported(line, "control character 0x%02x in input", ch);
+    }
+  }
+  *out_len = len;
+  return text;
+}
+
+/* Split one line into tokens. A ';' starts a comment. */
+static cur_t tokenize(const char *text, size_t len, int line) {
+  cur_t cur = {arena_alloc(sizeof(char *) * 64), 0, 0, line};
+  int cap = 64;
+  size_t i = 0;
+  while (i < len) {
+    char ch = text[i];
+    if (ch == ' ' || ch == '\t' || ch == '\r') {
+      i++;
+      continue;
+    }
+    if (ch == ';') {
+      break;
+    }
+    size_t start = i;
+    if (ch == '"') {
+      i++;
+      while (i < len && text[i] != '"') {
+        i++;
+      }
+      if (i == len) {
+        unsupported(line, "unterminated string");
+      }
+      i++;
+    } else if (ch == '%' || ch == '@' || ch == '!') {
+      i++;
+      if (i < len && text[i] == '"') {
+        unsupported(line, "quoted names are not supported");
+      }
+      while (i < len && is_word_char(text[i])) {
+        i++;
+      }
+    } else if (is_word_char(ch)) {
+      while (i < len && is_word_char(text[i])) {
+        i++;
+      }
+    } else {
+      i++;
+    }
+    if (cur.count == MAX_TOKENS) {
+      unsupported(line, "more than %d tokens on one line", MAX_TOKENS);
+    }
+    if (cur.count == cap) {
+      char **grown = arena_alloc(sizeof(char *) * (size_t)cap * 2);
+      memcpy(grown, cur.tok, sizeof(char *) * (size_t)cap);
+      cur.tok = grown;
+      cap *= 2;
+    }
+    cur.tok[cur.count++] = arena_strndup(text + start, i - start);
+  }
+  return cur;
+}
+
+static const char *peek(const cur_t *cur) {
+  return cur->pos < cur->count ? cur->tok[cur->pos] : "";
+}
+
+static const char *next_tok(cur_t *cur) {
+  if (cur->pos >= cur->count) {
+    unsupported(cur->line, "unexpected end of line");
+  }
+  return cur->tok[cur->pos++];
+}
+
+static bool accept(cur_t *cur, const char *word) {
+  if (strcmp(peek(cur), word) == 0) {
+    cur->pos++;
+    return true;
+  }
+  return false;
+}
+
+static void expect(cur_t *cur, const char *word) {
+  if (!accept(cur, word)) {
+    unsupported(cur->line, "expected '%s' but found '%s'", word, peek(cur));
+  }
+}
+
+static bool all_digits(const char *text) {
+  if (*text == '\0') {
+    return false;
+  }
+  for (const char *p = text; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Parse a decimal number that fits in 32 bits (lane counts, widths, alignments). */
+static uint32_t parse_small(cur_t *cur, const char *what) {
+  const char *text = next_tok(cur);
+  if (!all_digits(text) || strlen(text) > 9) {
+    unsupported(cur->line, "expected %s but found '%s'", what, text);
+  }
+  return (uint32_t)strtoul(text, NULL, 10);
+}
+
+static uint64_t mask_bits(uint32_t bits) {
+  return bits == 64 ? UINT64_MAX : ((UINT64_C(1) << bits) - 1);
+}
+
+/* Parse an integer constant of the given width and reduce it modulo 2^bits. */
+static uint64_t parse_int_const(cur_t *cur, uint32_t bits) {
+  const char *text = next_tok(cur);
+  if (strcmp(text, "true") == 0 || strcmp(text, "false") == 0) {
+    if (bits != 1) {
+      unsupported(cur->line, "'%s' used with type i%u", text, bits);
+    }
+    return text[0] == 't' ? 1 : 0;
+  }
+  bool negative = text[0] == '-';
+  const char *digits = negative ? text + 1 : text;
+  if (!all_digits(digits) || strlen(digits) > 20) {
+    unsupported(cur->line, "expected an integer constant but found '%s'", text);
+  }
+  uint64_t value = 0;
+  for (const char *p = digits; *p != '\0'; p++) {
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (value > (UINT64_MAX - digit) / 10) {
+      unsupported(cur->line, "integer constant '%s' does not fit in 64 bits", text);
+    }
+    value = value * 10 + digit;
+  }
+  if (negative) {
+    value = (uint64_t)0 - value;
+  }
+  return value & mask_bits(bits);
+}
+
+static const char *bv_lit(uint32_t bits, uint64_t value) {
+  return fmt_text("(_ bv%llu %u)", (unsigned long long)(value & mask_bits(bits)), bits);
+}
+
+static ty_t parse_int_type(cur_t *cur) {
+  const char *text = next_tok(cur);
+  if (text[0] != 'i' || !all_digits(text + 1) || strlen(text) > 5) {
+    unsupported(cur->line, "expected an integer type but found '%s'", text);
+  }
+  unsigned long bits = strtoul(text + 1, NULL, 10);
+  if (bits < 1 || bits > MAX_SCALAR_BITS) {
+    unsupported(cur->line, "integer type %s is outside i1..i%d", text, MAX_SCALAR_BITS);
+  }
+  ty_t ty = {TY_INT, 1, (uint32_t)bits};
+  return ty;
+}
+
+static ty_t parse_type(cur_t *cur) {
+  if (accept(cur, "ptr")) {
+    ty_t ty = {TY_PTR, 1, 0};
+    return ty;
+  }
+  if (accept(cur, "<")) {
+    uint32_t lanes = parse_small(cur, "a lane count");
+    if (lanes < 1 || lanes > MAX_LANES) {
+      unsupported(cur->line, "vector lane count %u is outside 1..%d", lanes, MAX_LANES);
+    }
+    expect(cur, "x");
+    ty_t lane = parse_int_type(cur);
+    expect(cur, ">");
+    ty_t ty = {TY_VEC, lanes, lane.bits};
+    return ty;
+  }
+  return parse_int_type(cur);
+}
+
+static opnd_t parse_operand(cur_t *cur, ty_t ty) {
+  opnd_t opnd = {NULL, NULL};
+  const char *text = peek(cur);
+  if (text[0] == '%') {
+    opnd.ref = next_tok(cur);
+    if (opnd.ref[1] == '\0') {
+      unsupported(cur->line, "empty value name");
+    }
+    return opnd;
+  }
+  if (strcmp(text, "undef") == 0 || strcmp(text, "poison") == 0) {
+    unsupported(cur->line, "'%s' operands are not supported", text);
+  }
+  if (ty.kind == TY_PTR) {
+    unsupported(cur->line, "pointer operand must be a value, found '%s'", text);
+  }
+  if (ty.kind == TY_INT) {
+    opnd.lit = bv_lit(ty.bits, parse_int_const(cur, ty.bits));
+    return opnd;
+  }
+  ty_t lane_ty = {TY_INT, 1, ty.bits};
+  const char **lanes = arena_alloc(sizeof(char *) * ty.lanes);
+  if (accept(cur, "zeroinitializer")) {
+    for (uint32_t i = 0; i < ty.lanes; i++) {
+      lanes[i] = bv_lit(ty.bits, 0);
+    }
+  } else if (accept(cur, "splat")) {
+    expect(cur, "(");
+    if (!ty_eq(parse_int_type(cur), lane_ty)) {
+      unsupported(cur->line, "splat lane type does not match %s", ty_name(ty));
+    }
+    const char *lit = bv_lit(ty.bits, parse_int_const(cur, ty.bits));
+    expect(cur, ")");
+    for (uint32_t i = 0; i < ty.lanes; i++) {
+      lanes[i] = lit;
+    }
+  } else if (accept(cur, "<")) {
+    for (uint32_t i = 0; i < ty.lanes; i++) {
+      if (i > 0) {
+        expect(cur, ",");
+      }
+      if (!ty_eq(parse_int_type(cur), lane_ty)) {
+        unsupported(cur->line, "vector constant lane type does not match %s", ty_name(ty));
+      }
+      if (strcmp(peek(cur), "undef") == 0 || strcmp(peek(cur), "poison") == 0) {
+        unsupported(cur->line, "'%s' operands are not supported", peek(cur));
+      }
+      lanes[i] = bv_lit(ty.bits, parse_int_const(cur, ty.bits));
+    }
+    expect(cur, ">");
+  } else {
+    unsupported(cur->line, "unsupported vector operand '%s'", text);
+  }
+  if (ty.lanes == 1) {
+    opnd.lit = lanes[0];
+    return opnd;
+  }
+  sb_t sb = {0};
+  sb_add(&sb, "(concat");
+  for (uint32_t i = ty.lanes; i > 0; i--) {
+    sb_add(&sb, " %s", lanes[i - 1]);
+  }
+  sb_add(&sb, ")");
+  opnd.lit = sb_text(&sb);
+  return opnd;
+}
+
+/* range(iN lo, hi): the value is poison unless it lies in the wrapping interval [lo, hi). */
+static range_t parse_range(cur_t *cur) {
+  range_t range = {true, 0, 0, 0};
+  expect(cur, "(");
+  range.bits = parse_int_type(cur).bits;
+  range.lo = parse_int_const(cur, range.bits);
+  expect(cur, ",");
+  range.hi = parse_int_const(cur, range.bits);
+  expect(cur, ")");
+  if (range.lo == range.hi) {
+    unsupported(cur->line, "range with equal bounds is not supported");
+  }
+  return range;
+}
+
+static const char *parse_label_ref(cur_t *cur) {
+  expect(cur, "label");
+  const char *text = next_tok(cur);
+  if (text[0] != '%' || text[1] == '\0') {
+    unsupported(cur->line, "expected a label but found '%s'", text);
+  }
+  return text + 1;
+}
+
+/* After an instruction only harmless metadata may follow. */
+static void parse_trailer(cur_t *cur) {
+  static const char *const harmless[] = {"!tbaa", "!llvm.loop", "!prof", "!dbg"};
+  while (cur->pos < cur->count) {
+    if (accept(cur, "#")) {
+      (void)parse_small(cur, "an attribute group number");
+      continue;
+    }
+    expect(cur, ",");
+    const char *kind = next_tok(cur);
+    bool known = false;
+    for (size_t i = 0; i < sizeof(harmless) / sizeof(harmless[0]); i++) {
+      known = known || strcmp(kind, harmless[i]) == 0;
+    }
+    if (!known) {
+      unsupported(cur->line, "unsupported trailing token '%s'", kind);
+    }
+    const char *node = next_tok(cur);
+    if (node[0] != '!' || !all_digits(node + 1)) {
+      unsupported(cur->line, "expected a metadata node but found '%s'", node);
+    }
+  }
+}
+
+static bool binop_from_name(const char *name, op_t *op) {
+  static const struct {
+    const char *name;
+    op_t op;
+  } table[] = {{"add", OP_ADD}, {"sub", OP_SUB},   {"mul", OP_MUL},   {"and", OP_AND},  {"or", OP_OR},
+               {"xor", OP_XOR}, {"shl", OP_SHL},   {"lshr", OP_LSHR}, {"ashr", OP_ASHR}};
+  for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+    if (strcmp(name, table[i].name) == 0) {
+      *op = table[i].op;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void parse_binop(cur_t *cur, ins_t *ins) {
+  for (;;) {
+    if (accept(cur, "nuw")) {
+      ins->nuw = true;
+    } else if (accept(cur, "nsw")) {
+      ins->nsw = true;
+    } else if (accept(cur, "exact")) {
+      ins->exact = true;
+    } else if (accept(cur, "disjoint")) {
+      ins->disjoint = true;
+    } else {
+      break;
+    }
+  }
+  bool wraps = ins->op == OP_ADD || ins->op == OP_SUB || ins->op == OP_MUL || ins->op == OP_SHL;
+  bool shifts_right = ins->op == OP_LSHR || ins->op == OP_ASHR;
+  if (((ins->nuw || ins->nsw) && !wraps) || (ins->exact && !shifts_right) || (ins->disjoint && ins->op != OP_OR)) {
+    unsupported(cur->line, "flag does not apply to this instruction");
+  }
+  ins->ty = parse_type(cur);
+  if (ins->ty.kind == TY_PTR) {
+    unsupported(cur->line, "arithmetic on a pointer type");
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  expect(cur, ",");
+  ins->b = parse_operand(cur, ins->ty);
+}
+
+static void parse_icmp(cur_t *cur, ins_t *ins) {
+  static const char *const preds[] = {"eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle"};
+  ins->samesign = accept(cur, "samesign");
+  const char *pred = next_tok(cur);
+  for (size_t i = 0; i < sizeof(preds) / sizeof(preds[0]); i++) {
+    if (strcmp(pred, preds[i]) == 0) {
+      ins->pred = preds[i];
+    }
+  }
+  if (ins->pred == NULL) {
+    unsupported(cur->line, "unsupported icmp predicate '%s'", pred);
+  }
+  ins->src_ty = parse_type(cur);
+  if (ins->src_ty.kind == TY_PTR) {
+    unsupported(cur->line, "icmp on pointers is not supported");
+  }
+  ins->a = parse_operand(cur, ins->src_ty);
+  expect(cur, ",");
+  ins->b = parse_operand(cur, ins->src_ty);
+  ins->ty = ins->src_ty;
+  ins->ty.bits = 1;
+}
+
+static void parse_cast(cur_t *cur, ins_t *ins) {
+  for (;;) {
+    if (ins->op == OP_ZEXT && accept(cur, "nneg")) {
+      ins->nneg = true;
+    } else if (ins->op == OP_TRUNC && accept(cur, "nuw")) {
+      ins->nuw = true;
+    } else if (ins->op == OP_TRUNC && accept(cur, "nsw")) {
+      ins->nsw = true;
+    } else {
+      break;
+    }
+  }
+  ins->src_ty = parse_type(cur);
+  ins->a = parse_operand(cur, ins->src_ty);
+  expect(cur, "to");
+  ins->ty = parse_type(cur);
+  if (ins->src_ty.kind == TY_PTR || ins->ty.kind == TY_PTR) {
+    unsupported(cur->line, "casts involving pointers are not supported");
+  }
+  if (ins->op == OP_BITCAST) {
+    if (ty_total_bits(ins->src_ty) != ty_total_bits(ins->ty)) {
+      unsupported(cur->line, "bitcast between types of different size");
+    }
+    if (ty_total_bits(ins->ty) > MAX_SCALAR_BITS && ins->ty.kind == TY_INT) {
+      unsupported(cur->line, "bitcast result type is too wide");
+    }
+    return;
+  }
+  bool widening = ins->op != OP_TRUNC;
+  if (ins->src_ty.kind != ins->ty.kind || ins->src_ty.lanes != ins->ty.lanes ||
+      (widening ? ins->src_ty.bits >= ins->ty.bits : ins->src_ty.bits <= ins->ty.bits)) {
+    unsupported(cur->line, "cast between incompatible types %s and %s", ty_name(ins->src_ty), ty_name(ins->ty));
+  }
+}
+
+static void parse_select(cur_t *cur, ins_t *ins) {
+  ins->cond_ty = parse_type(cur);
+  ins->c = parse_operand(cur, ins->cond_ty);
+  expect(cur, ",");
+  ins->ty = parse_type(cur);
+  ins->a = parse_operand(cur, ins->ty);
+  expect(cur, ",");
+  if (!ty_eq(parse_type(cur), ins->ty)) {
+    unsupported(cur->line, "select arms have different types");
+  }
+  ins->b = parse_operand(cur, ins->ty);
+  bool scalar_cond = ins->cond_ty.kind == TY_INT && ins->cond_ty.bits == 1;
+  bool lane_cond = ins->cond_ty.kind == TY_VEC && ins->cond_ty.bits == 1 && ins->ty.kind == TY_VEC &&
+                   ins->cond_ty.lanes == ins->ty.lanes;
+  if (ins->ty.kind == TY_PTR || (!scalar_cond && !lane_cond)) {
+    unsupported(cur->line, "unsupported select type combination");
+  }
+}
+
+static void parse_load(cur_t *cur, ins_t *ins) {
+  ins->ty = parse_type(cur);
+  if (ins->ty.kind == TY_PTR || ins->ty.bits % 8 != 0) {
+    unsupported(cur->line, "load of type %s is not supported", ty_name(ins->ty));
+  }
+  ty_t ptr_ty = {TY_PTR, 1, 0};
+  expect(cur, ",");
+  expect(cur, "ptr");
+  ins->a = parse_operand(cur, ptr_ty);
+  expect(cur, ",");
+  expect(cur, "align");
+  uint32_t align = parse_small(cur, "an alignment");
+  if (align != 1) {
+    /* The contract promises readable bytes, not alignment, so an aligned load could be undefined. */
+    unsupported(cur->line, "load with align %u; only align 1 is supported", align);
+  }
+}
+
+static void parse_gep(cur_t *cur, ins_t *ins) {
+  while (accept(cur, "inbounds") || accept(cur, "nuw") || accept(cur, "nusw")) {
+  }
+  ty_t elem = parse_type(cur);
+  if (elem.kind != TY_INT || elem.bits % 8 != 0) {
+    unsupported(cur->line, "getelementptr element type %s is not supported", ty_name(elem));
+  }
+  ty_t ptr_ty = {TY_PTR, 1, 0};
+  expect(cur, ",");
+  expect(cur, "ptr");
+  ins->a = parse_operand(cur, ptr_ty);
+  expect(cur, ",");
+  ty_t index_ty = parse_int_type(cur);
+  if (peek(cur)[0] == '%' || peek(cur)[0] == '-') {
+    unsupported(cur->line, "getelementptr index must be a non-negative constant");
+  }
+  uint64_t index = parse_int_const(cur, index_ty.bits);
+  if (index > MAX_CONTRACT_BYTES) {
+    unsupported(cur->line, "getelementptr index is too large");
+  }
+  ins->gep_offset = index * (elem.bits / 8);
+  ins->ty = ptr_ty;
+}
+
+static void parse_phi(cur_t *cur, ins_t *ins) {
+  ins->ty = parse_type(cur);
+  if (ins->ty.kind == TY_PTR) {
+    unsupported(cur->line, "phi of pointers is not supported");
+  }
+  ins->incoming = arena_alloc(sizeof(opnd_t) * MAX_PHI_INCOMING);
+  ins->incoming_label = arena_alloc(sizeof(char *) * MAX_PHI_INCOMING);
+  do {
+    if (ins->incoming_count == MAX_PHI_INCOMING) {
+      unsupported(cur->line, "phi has more than %d incoming values", MAX_PHI_INCOMING);
+    }
+    expect(cur, "[");
+    ins->incoming[ins->incoming_count] = parse_operand(cur, ins->ty);
+    expect(cur, ",");
+    const char *label = next_tok(cur);
+    if (label[0] != '%' || label[1] == '\0') {
+      unsupported(cur->line, "expected a label but found '%s'", label);
+    }
+    ins->incoming_label[ins->incoming_count++] = label + 1;
+    expect(cur, "]");
+  } while (accept(cur, ","));
+}
+
+/* Only llvm.cttz.iN on scalars is modelled. */
+static void parse_call(cur_t *cur, ins_t *ins) {
+  for (;;) {
+    if (accept(cur, "range")) {
+      ins->result_range = parse_range(cur);
+    } else if (!accept(cur, "noundef")) {
+      break;
+    }
+  }
+  ins->ty = parse_type(cur);
+  const char *callee = next_tok(cur);
+  const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
+  if (ins->ty.kind != TY_INT || strcmp(callee, expected) != 0) {
+    unsupported(cur->line, "call to '%s' is not supported", callee);
+  }
+  expect(cur, "(");
+  if (!ty_eq(parse_type(cur), ins->ty)) {
+    unsupported(cur->line, "cttz argument type mismatch");
+  }
+  for (;;) {
+    if (accept(cur, "range")) {
+      ins->arg_range = parse_range(cur);
+    } else if (!accept(cur, "noundef")) {
+      break;
+    }
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  expect(cur, ",");
+  expect(cur, "i1");
+  ins->zero_is_poison = parse_int_const(cur, 1) == 1;
+  expect(cur, ")");
+  if ((ins->result_range.present && ins->result_range.bits != ins->ty.bits) ||
+      (ins->arg_range.present && ins->arg_range.bits != ins->ty.bits)) {
+    unsupported(cur->line, "range attribute width does not match the call type");
+  }
+  ins->op = OP_CTTZ;
+}
+
+static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t ret_ty) {
+  if (strcmp(opcode, "ret") == 0) {
+    ins->op = OP_RET;
+    ins->ty = parse_type(cur);
+    if (!ty_eq(ins->ty, ret_ty)) {
+      unsupported(cur->line, "ret type differs from the function return type");
+    }
+    ins->a = parse_operand(cur, ins->ty);
+    return;
+  }
+  if (strcmp(peek(cur), "label") == 0) {
+    ins->op = OP_BR;
+    ins->target_true = parse_label_ref(cur);
+    return;
+  }
+  ty_t bool_ty = {TY_INT, 1, 1};
+  ins->op = OP_CONDBR;
+  expect(cur, "i1");
+  ins->c = parse_operand(cur, bool_ty);
+  expect(cur, ",");
+  ins->target_true = parse_label_ref(cur);
+  expect(cur, ",");
+  ins->target_false = parse_label_ref(cur);
+}
+
+static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
+  ins->line = cur->line;
+  const char *first = next_tok(cur);
+  if (strcmp(first, "ret") == 0 || strcmp(first, "br") == 0) {
+    parse_terminator(cur, ins, first, ret_ty);
+    parse_trailer(cur);
+    return;
+  }
+  if (first[0] != '%' || first[1] == '\0' || strcmp(peek(cur), "=") != 0) {
+    unsupported(cur->line, "unsupported instruction '%s'", first);
+  }
+  ins->dst = first;
+  expect(cur, "=");
+  const char *opcode = next_tok(cur);
+  if (strcmp(opcode, "tail") == 0 || strcmp(opcode, "notail") == 0) {
+    opcode = next_tok(cur);
+    if (strcmp(opcode, "call") != 0) {
+      unsupported(cur->line, "expected 'call' after tail marker");
+    }
+  }
+  if (binop_from_name(opcode, &ins->op)) {
+    parse_binop(cur, ins);
+  } else if (strcmp(opcode, "icmp") == 0) {
+    ins->op = OP_ICMP;
+    parse_icmp(cur, ins);
+  } else if (strcmp(opcode, "zext") == 0 || strcmp(opcode, "sext") == 0 || strcmp(opcode, "trunc") == 0 ||
+             strcmp(opcode, "bitcast") == 0) {
+    ins->op = opcode[0] == 'z' ? OP_ZEXT : opcode[0] == 's' ? OP_SEXT : opcode[0] == 't' ? OP_TRUNC : OP_BITCAST;
+    parse_cast(cur, ins);
+  } else if (strcmp(opcode, "select") == 0) {
+    ins->op = OP_SELECT;
+    parse_select(cur, ins);
+  } else if (strcmp(opcode, "load") == 0) {
+    ins->op = OP_LOAD;
+    parse_load(cur, ins);
+  } else if (strcmp(opcode, "getelementptr") == 0) {
+    ins->op = OP_GEP;
+    parse_gep(cur, ins);
+  } else if (strcmp(opcode, "phi") == 0) {
+    ins->op = OP_PHI;
+    parse_phi(cur, ins);
+  } else if (strcmp(opcode, "call") == 0) {
+    parse_call(cur, ins);
+  } else {
+    unsupported(cur->line, "unsupported instruction '%s'", opcode);
+  }
+  parse_trailer(cur);
+}
+
+/* define [linkage and return attributes] <type> @name(<params>) ... { */
+static void parse_define(cur_t *cur, fn_t *fn) {
+  static const char *const harmless[] = {"noundef",   "zeroext", "signext", "dso_local",
+                                         "internal",  "hidden",  "private", "local_unnamed_addr",
+                                         "unnamed_addr"};
+  static const char *const harmless_param[] = {"noundef", "readonly", "nonnull", "noalias",
+                                               "nocapture", "zeroext", "signext"};
+  expect(cur, "define");
+  bool have_type = false;
+  while (peek(cur)[0] != '@') {
+    bool known = false;
+    for (size_t i = 0; i < sizeof(harmless) / sizeof(harmless[0]); i++) {
+      known = known || strcmp(peek(cur), harmless[i]) == 0;
+    }
+    if (known) {
+      cur->pos++;
+    } else if (accept(cur, "range")) {
+      fn->ret_range = parse_range(cur);
+    } else if (!have_type) {
+      fn->ret_ty = parse_type(cur);
+      have_type = true;
+    } else {
+      unsupported(cur->line, "unsupported token '%s' in function header", peek(cur));
+    }
+  }
+  if (!have_type || fn->ret_ty.kind != TY_INT) {
+    unsupported(cur->line, "function must return an integer of at most %d bits", MAX_SCALAR_BITS);
+  }
+  if (fn->ret_range.present && fn->ret_range.bits != fn->ret_ty.bits) {
+    unsupported(cur->line, "return range width does not match the return type");
+  }
+  cur->pos++; /* @name, already matched by the caller */
+  expect(cur, "(");
+  while (!accept(cur, ")")) {
+    if (fn->arg_count > 0) {
+      expect(cur, ",");
+    }
+    if (fn->arg_count == MAX_ARGS) {
+      unsupported(cur->line, "more than %d parameters", MAX_ARGS);
+    }
+    arg_t *arg = &fn->args[fn->arg_count++];
+    arg->ty = parse_type(cur);
+    if (arg->ty.kind == TY_VEC) {
+      unsupported(cur->line, "vector parameters are not supported");
+    }
+    while (peek(cur)[0] != '%') {
+      bool known = false;
+      for (size_t i = 0; i < sizeof(harmless_param) / sizeof(harmless_param[0]); i++) {
+        known = known || strcmp(peek(cur), harmless_param[i]) == 0;
+      }
+      if (known) {
+        cur->pos++;
+      } else if (accept(cur, "captures")) {
+        expect(cur, "(");
+        expect(cur, "none");
+        expect(cur, ")");
+      } else {
+        unsupported(cur->line, "unsupported parameter attribute '%s'", peek(cur));
+      }
+    }
+    arg->name = next_tok(cur);
+  }
+  if (strcmp(cur->tok[cur->count - 1], "{") != 0) {
+    unsupported(cur->line, "function header must end with '{'");
+  }
+}
+
+/* The entry block of clang output has no label line; its implicit name is the next free number. */
+static const char *entry_label(const fn_t *fn) {
+  int unnamed = 0;
+  for (int i = 0; i < fn->arg_count; i++) {
+    if (all_digits(fn->args[i].name + 1)) {
+      unnamed++;
+    }
+  }
+  return fmt_text("%d", unnamed);
+}
+
+static fn_t *parse_module(const char *path, const char *fn_name) {
+  g_file = path;
+  size_t len = 0;
+  char *text = read_file(path, &len);
+  fn_t *fn = arena_alloc(sizeof(fn_t));
+  fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
+  const char *wanted = fmt_text("@%s", fn_name);
+  bool little_endian = false;
+  bool have_layout = false;
+  bool in_body = false;
+  bool done = false;
+  int line = 0;
+  size_t start = 0;
+  while (start < len && !done) {
+    size_t end = start;
+    while (end < len && text[end] != '\n') {
+      end++;
+    }
+    line++;
+    cur_t cur = tokenize(text + start, end - start, line);
+    start = end + 1;
+    if (cur.count == 0) {
+      continue;
+    }
+    if (!in_body) {
+      if (cur.count >= 4 && strcmp(cur.tok[0], "target") == 0 && strcmp(cur.tok[1], "datalayout") == 0) {
+        have_layout = true;
+        little_endian = cur.tok[3][0] == '"' && cur.tok[3][1] == 'e';
+      }
+      if (strcmp(cur.tok[0], "define") != 0) {
+        continue;
+      }
+      bool match = false;
+      for (int i = 1; i < cur.count; i++) {
+        match = match || (strcmp(cur.tok[i], wanted) == 0 && i + 1 < cur.count && strcmp(cur.tok[i + 1], "(") == 0);
+      }
+      if (!match) {
+        continue;
+      }
+      fn->name = fn_name;
+      fn->line = line;
+      parse_define(&cur, fn);
+      fn->blocks[0].label = entry_label(fn);
+      fn->blocks[0].label_line = line;
+      fn->block_count = 1;
+      in_body = true;
+      continue;
+    }
+    if (strcmp(cur.tok[0], "}") == 0) {
+      done = true;
+      continue;
+    }
+    if (cur.count == 2 && strcmp(cur.tok[1], ":") == 0) {
+      if (fn->block_count == MAX_BLOCKS) {
+        unsupported(line, "more than %d basic blocks", MAX_BLOCKS);
+      }
+      block_t *block = &fn->blocks[fn->block_count++];
+      block->label = cur.tok[0];
+      block->first = fn->ins_count;
+      block->label_line = line;
+      continue;
+    }
+    if (fn->ins_count == MAX_INSTRUCTIONS) {
+      unsupported(line, "more than %d instructions", MAX_INSTRUCTIONS);
+    }
+    parse_instruction(&cur, &fn->ins[fn->ins_count++], fn->ret_ty);
+    fn->blocks[fn->block_count - 1].count++;
+  }
+  if (fn->name == NULL) {
+    unsupported(0, "function '%s' not found", fn_name);
+  }
+  if (!done) {
+    unsupported(fn->line, "function body is not closed");
+  }
+  if (!have_layout) {
+    unsupported(0, "no target datalayout line; byte order is unknown");
+  }
+  if (!little_endian) {
+    unsupported(0, "big-endian datalayout is not supported");
+  }
+  return fn;
+}
+
+/* ---------- control-flow order ---------- */
+
+static bool is_terminator(op_t op) {
+  return op == OP_BR || op == OP_CONDBR || op == OP_RET;
+}
+
+static int find_block(const fn_t *fn, const char *label, int line) {
+  for (int i = 0; i < fn->block_count; i++) {
+    if (strcmp(fn->blocks[i].label, label) == 0) {
+      return i;
+    }
+  }
+  unsupported(line, "branch to unknown label '%%%s'", label);
+  return -1;
+}
+
+static const ins_t *terminator_of(const fn_t *fn, int block) {
+  const block_t *b = &fn->blocks[block];
+  return &fn->ins[b->first + b->count - 1];
+}
+
+static void check_block_shape(const fn_t *fn) {
+  for (int i = 0; i < fn->block_count; i++) {
+    const block_t *b = &fn->blocks[i];
+    if (b->count == 0) {
+      unsupported(b->label_line, "basic block '%%%s' is empty", b->label);
+    }
+    for (int k = 0; k < b->count; k++) {
+      const ins_t *ins = &fn->ins[b->first + k];
+      bool last = k == b->count - 1;
+      if (is_terminator(ins->op) != last) {
+        unsupported(ins->line, "basic block '%%%s' must end with exactly one terminator", b->label);
+      }
+    }
+    for (int j = 0; j < i; j++) {
+      if (strcmp(fn->blocks[j].label, b->label) == 0) {
+        unsupported(b->label_line, "duplicate label '%%%s'", b->label);
+      }
+    }
+  }
+}
+
+typedef struct {
+  const fn_t *fn;
+  uint8_t *state; /* 0 unvisited, 1 on the stack, 2 finished */
+  int *postorder;
+  int count;
+} dfs_t;
+
+static void dfs_visit(dfs_t *dfs, int block) {
+  if (dfs->state[block] == 2) {
+    return;
+  }
+  const ins_t *term = terminator_of(dfs->fn, block);
+  if (dfs->state[block] == 1) {
+    unsupported(term->line, "loop through block '%%%s'; only acyclic control flow is supported",
+                dfs->fn->blocks[block].label);
+  }
+  dfs->state[block] = 1;
+  if (term->op != OP_RET) {
+    dfs_visit(dfs, find_block(dfs->fn, term->target_true, term->line));
+    if (term->op == OP_CONDBR) {
+      dfs_visit(dfs, find_block(dfs->fn, term->target_false, term->line));
+    }
+  }
+  dfs->state[block] = 2;
+  dfs->postorder[dfs->count++] = block;
+}
+
+/* ---------- SMT emission ---------- */
+
+typedef struct {
+  const char *name;
+  ty_t ty;
+  uint64_t ptr_offset;
+} value_t;
+
+typedef struct {
+  const fn_t *fn;
+  const char *side; /* "A" or "B" */
+  uint32_t bytes;
+  sb_t *out;
+  value_t *values;
+  int value_count;
+  sb_t undefined;   /* disjuncts: reachable undefined behaviour */
+  sb_t ret_value;   /* nested ite over return blocks */
+  sb_t ret_poison;
+  int ret_count;
+  bool *emitted;    /* per block */
+} emit_t;
+
+static const value_t *lookup(const emit_t *em, const char *name, int line) {
+  for (int i = 0; i < em->value_count; i++) {
+    if (strcmp(em->values[i].name, name) == 0) {
+      return &em->values[i];
+    }
+  }
+  unsupported(line, "use of undefined value '%s'", name);
+  return NULL;
+}
+
+static void define_value(emit_t *em, const char *name, ty_t ty, uint64_t ptr_offset, int line) {
+  for (int i = 0; i < em->value_count; i++) {
+    if (strcmp(em->values[i].name, name) == 0) {
+      unsupported(line, "value '%s' is defined twice", name);
+    }
+  }
+  value_t value = {name, ty, ptr_offset};
+  em->values[em->value_count++] = value;
+}
+
+/* SMT term for the value of an operand; checks the operand's type. */
+static const char *val(const emit_t *em, opnd_t opnd, ty_t ty, int line) {
+  if (opnd.ref == NULL) {
+    return opnd.lit;
+  }
+  const value_t *value = lookup(em, opnd.ref, line);
+  if (!ty_eq(value->ty, ty)) {
+    unsupported(line, "value '%s' has type %s but is used as %s", opnd.ref, ty_name(value->ty), ty_name(ty));
+  }
+  return fmt_text("|%s.%s|", em->side, opnd.ref);
+}
+
+static const char *poi(const emit_t *em, opnd_t opnd) {
+  return opnd.ref == NULL ? "false" : fmt_text("|%s.%s.p|", em->side, opnd.ref);
+}
+
+static const char *lane(ty_t ty, const char *term, uint32_t index) {
+  if (ty.kind != TY_VEC) {
+    return term;
+  }
+  return fmt_text("((_ extract %u %u) %s)", (index + 1) * ty.bits - 1, index * ty.bits, term);
+}
+
+static const char *sign_bit(uint32_t bits, const char *term) {
+  return fmt_text("((_ extract %u %u) %s)", bits - 1, bits - 1, term);
+}
+
+static void emit_def(emit_t *em, const ins_t *ins, const char *value, const char *poison) {
+  sb_add(em->out, "(define-fun |%s.%s| () (_ BitVec %u) %s)\n", em->side, ins->dst, ty_total_bits(ins->ty), value);
+  sb_add(em->out, "(define-fun |%s.%s.p| () Bool %s)\n", em->side, ins->dst, poison);
+  define_value(em, ins->dst, ins->ty, 0, ins->line);
+}
+
+static const char *range_violation(range_t range, const char *term) {
+  return fmt_text("(not (bvult (bvsub %s %s) %s))", term, bv_lit(range.bits, range.lo),
+                  bv_lit(range.bits, range.hi - range.lo));
+}
+
+/* Value of one lane of a binary operator, and the condition under which its flags make it poison. */
+static const char *binop_lane(const ins_t *ins, const char *x, const char *y, sb_t *violation) {
+  static const char *const smt_name[] = {"bvadd", "bvsub", "bvmul", "bvand", "bvor", "bvxor", "bvshl", "bvlshr", "bvashr"};
+  uint32_t n = ins->ty.bits;
+  const char *r = fmt_text("(%s %s %s)", smt_name[ins->op], x, y);
+  const char *sx = sign_bit(n, x);
+  const char *sy = sign_bit(n, y);
+  const char *sr = sign_bit(n, r);
+  switch (ins->op) {
+  case OP_ADD:
+    if (ins->nuw) {
+      sb_add(violation, " (bvult %s %s)", r, x);
+    }
+    if (ins->nsw) {
+      sb_add(violation, " (and (= %s %s) (not (= %s %s)))", sx, sy, sx, sr);
+    }
+    break;
+  case OP_SUB:
+    if (ins->nuw) {
+      sb_add(violation, " (bvult %s %s)", x, y);
+    }
+    if (ins->nsw) {
+      sb_add(violation, " (and (not (= %s %s)) (not (= %s %s)))", sx, sy, sx, sr);
+    }
+    break;
+  case OP_MUL:
+    if (ins->nuw) {
+      sb_add(violation, " (not (= ((_ extract %u %u) (bvmul ((_ zero_extend %u) %s) ((_ zero_extend %u) %s))) %s))",
+             2 * n - 1, n, n, x, n, y, bv_lit(n, 0));
+    }
+    if (ins->nsw) {
+      sb_add(violation, " (not (= (bvmul ((_ sign_extend %u) %s) ((_ sign_extend %u) %s)) ((_ sign_extend %u) %s)))",
+             n, x, n, y, n, r);
+    }
+    break;
+  case OP_SHL:
+  case OP_LSHR:
+  case OP_ASHR:
+    sb_add(violation, " (bvuge %s %s)", y, bv_lit(n, n));
+    if (ins->nuw) {
+      sb_add(violation, " (not (= (bvlshr %s %s) %s))", r, y, x);
+    }
+    if (ins->nsw) {
+      sb_add(violation, " (not (= (bvashr %s %s) %s))", r, y, x);
+    }
+    if (ins->exact) {
+      sb_add(violation, " (not (= (bvshl %s %s) %s))", r, y, x);
+    }
+    break;
+  case OP_OR:
+    if (ins->disjoint) {
+      sb_add(violation, " (not (= (bvand %s %s) %s))", x, y, bv_lit(n, 0));
+    }
+    break;
+  default:
+    break;
+  }
+  return r;
+}
+
+static const char *icmp_lane(const ins_t *ins, const char *x, const char *y, sb_t *violation) {
+  static const struct {
+    const char *pred;
+    const char *fmt;
+  } table[] = {{"eq", "(= %s %s)"},     {"ne", "(not (= %s %s))"}, {"ugt", "(bvugt %s %s)"}, {"uge", "(bvuge %s %s)"},
+               {"ult", "(bvult %s %s)"}, {"ule", "(bvule %s %s)"},  {"sgt", "(bvsgt %s %s)"}, {"sge", "(bvsge %s %s)"},
+               {"slt", "(bvslt %s %s)"}, {"sle", "(bvsle %s %s)"}};
+  const char *cond = NULL;
+  for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+    if (strcmp(ins->pred, table[i].pred) == 0) {
+      cond = fmt_text(table[i].fmt, x, y);
+    }
+  }
+  if (ins->samesign) {
+    uint32_t n = ins->src_ty.bits;
+    sb_add(violation, " (not (= %s %s))", sign_bit(n, x), sign_bit(n, y));
+  }
+  return fmt_text("(ite %s #b1 #b0)", cond);
+}
+
+static const char *cast_lane(const ins_t *ins, const char *x, sb_t *violation) {
+  uint32_t from = ins->src_ty.bits;
+  uint32_t to = ins->ty.bits;
+  if (ins->op == OP_ZEXT) {
+    if (ins->nneg) {
+      sb_add(violation, " (= %s #b1)", sign_bit(from, x));
+    }
+    return fmt_text("((_ zero_extend %u) %s)", to - from, x);
+  }
+  if (ins->op == OP_SEXT) {
+    return fmt_text("((_ sign_extend %u) %s)", to - from, x);
+  }
+  const char *r = fmt_text("((_ extract %u 0) %s)", to - 1, x);
+  if (ins->nuw) {
+    sb_add(violation, " (not (= ((_ extract %u %u) %s) %s))", from - 1, to, x, bv_lit(from - to, 0));
+  }
+  if (ins->nsw) {
+    sb_add(violation, " (not (= ((_ sign_extend %u) %s) %s))", from - to, r, x);
+  }
+  return r;
+}
+
+/* Apply a per-lane operator across all lanes and define the result. */
+static void emit_lanewise(emit_t *em, const ins_t *ins) {
+  ty_t operand_ty = ins->op == OP_ICMP || ins->op == OP_ZEXT || ins->op == OP_SEXT || ins->op == OP_TRUNC ? ins->src_ty
+                                                                                                         : ins->ty;
+  bool unary = ins->op == OP_ZEXT || ins->op == OP_SEXT || ins->op == OP_TRUNC;
+  const char *a = val(em, ins->a, operand_ty, ins->line);
+  const char *b = unary ? NULL : val(em, ins->b, operand_ty, ins->line);
+  sb_t value = {0};
+  sb_t violation = {0};
+  if (ins->ty.lanes > 1) {
+    sb_add(&value, "(concat");
+  }
+  for (uint32_t i = ins->ty.lanes; i > 0; i--) {
+    const char *x = lane(operand_ty, a, i - 1);
+    const char *y = unary ? NULL : lane(operand_ty, b, i - 1);
+    const char *r = ins->op == OP_ICMP ? icmp_lane(ins, x, y, &violation)
+                    : unary            ? cast_lane(ins, x, &violation)
+                                       : binop_lane(ins, x, y, &violation);
+    sb_add(&value, ins->ty.lanes > 1 ? " %s" : "%s", r);
+  }
+  if (ins->ty.lanes > 1) {
+    sb_add(&value, ")");
+  }
+  const char *poison = fmt_text("(or %s %s%s)", poi(em, ins->a), unary ? "false" : poi(em, ins->b), sb_text(&violation));
+  emit_def(em, ins, sb_text(&value), poison);
+}
+
+static void emit_select(emit_t *em, const ins_t *ins) {
+  const char *c = val(em, ins->c, ins->cond_ty, ins->line);
+  const char *a = val(em, ins->a, ins->ty, ins->line);
+  const char *b = val(em, ins->b, ins->ty, ins->line);
+  if (ins->cond_ty.kind == TY_INT) {
+    /* Only the chosen arm's poison propagates. */
+    emit_def(em, ins, fmt_text("(ite (= %s #b1) %s %s)", c, a, b),
+             fmt_text("(or %s (ite (= %s #b1) %s %s))", poi(em, ins->c), c, poi(em, ins->a), poi(em, ins->b)));
+    return;
+  }
+  sb_t value = {0};
+  bool many = ins->ty.lanes > 1;
+  sb_add(&value, many ? "(concat" : "");
+  for (uint32_t i = ins->ty.lanes; i > 0; i--) {
+    sb_add(&value, " (ite (= %s #b1) %s %s)", lane(ins->cond_ty, c, i - 1), lane(ins->ty, a, i - 1),
+           lane(ins->ty, b, i - 1));
+  }
+  sb_add(&value, many ? ")" : "");
+  emit_def(em, ins, sb_text(&value),
+           fmt_text("(or %s %s %s)", poi(em, ins->c), poi(em, ins->a), poi(em, ins->b)));
+}
+
+static void emit_cttz(emit_t *em, const ins_t *ins) {
+  uint32_t n = ins->ty.bits;
+  const char *x = val(em, ins->a, ins->ty, ins->line);
+  sb_t value = {0};
+  for (uint32_t i = 0; i < n; i++) {
+    sb_add(&value, "(ite (= ((_ extract %u %u) %s) #b1) %s ", i, i, x, bv_lit(n, i));
+  }
+  sb_add(&value, "%s", bv_lit(n, n));
+  for (uint32_t i = 0; i < n; i++) {
+    sb_add(&value, ")");
+  }
+  sb_t poison = {0};
+  sb_add(&poison, "(or %s", poi(em, ins->a));
+  if (ins->zero_is_poison) {
+    sb_add(&poison, " (= %s %s)", x, bv_lit(n, 0));
+  }
+  if (ins->arg_range.present) {
+    sb_add(&poison, " %s", range_violation(ins->arg_range, x));
+  }
+  if (ins->result_range.present) {
+    sb_add(&poison, " %s", range_violation(ins->result_range, fmt_text("|%s.%s|", em->side, ins->dst)));
+  }
+  sb_add(&poison, ")");
+  emit_def(em, ins, sb_text(&value), sb_text(&poison));
+}
+
+static const value_t *pointer_operand(const emit_t *em, const ins_t *ins) {
+  const value_t *ptr = lookup(em, ins->a.ref, ins->line);
+  if (ptr->ty.kind != TY_PTR) {
+    unsupported(ins->line, "value '%s' has type %s but is used as ptr", ins->a.ref, ty_name(ptr->ty));
+  }
+  return ptr;
+}
+
+static void emit_load(emit_t *em, const ins_t *ins, const char *reach) {
+  const value_t *ptr = pointer_operand(em, ins);
+  uint32_t size = ty_total_bits(ins->ty) / 8;
+  if (ptr->ptr_offset + size > em->bytes) {
+    /* Reading outside the contract is undefined whenever this block runs. */
+    sb_add(&em->undefined, " %s", reach);
+    emit_def(em, ins, fmt_text("(_ bv0 %u)", ty_total_bits(ins->ty)), "true");
+    return;
+  }
+  sb_t value = {0};
+  if (size > 1) {
+    sb_add(&value, "(concat");
+  }
+  for (uint32_t i = size; i > 0; i--) {
+    sb_add(&value, size > 1 ? " m%llu" : "m%llu", (unsigned long long)(ptr->ptr_offset + i - 1));
+  }
+  if (size > 1) {
+    sb_add(&value, ")");
+  }
+  emit_def(em, ins, sb_text(&value), "false");
+}
+
+static const char *edge_name(const emit_t *em, const char *from, const char *to) {
+  return fmt_text("|%s.edge.%s.%s|", em->side, from, to);
+}
+
+static void emit_phi(emit_t *em, const ins_t *ins, int block) {
+  const fn_t *fn = em->fn;
+  const char *label = fn->blocks[block].label;
+  sb_t value = {0};
+  sb_t poison = {0};
+  int open = 0;
+  int live = 0;
+  for (int i = 0; i < ins->incoming_count; i++) {
+    int pred = find_block(fn, ins->incoming_label[i], ins->line);
+    const ins_t *term = terminator_of(fn, pred);
+    bool is_pred = term->op != OP_RET && (strcmp(term->target_true, label) == 0 ||
+                                          (term->op == OP_CONDBR && strcmp(term->target_false, label) == 0));
+    if (!is_pred) {
+      unsupported(ins->line, "phi names '%%%s', which does not branch here", ins->incoming_label[i]);
+    }
+    if (!em->emitted[pred]) {
+      continue; /* predecessor is unreachable from the entry block */
+    }
+    live++;
+  }
+  int seen = 0;
+  for (int i = 0; i < ins->incoming_count; i++) {
+    int pred = find_block(fn, ins->incoming_label[i], ins->line);
+    if (!em->emitted[pred]) {
+      continue;
+    }
+    const char *v = val(em, ins->incoming[i], ins->ty, ins->line);
+    const char *p = poi(em, ins->incoming[i]);
+    seen++;
+    if (seen < live) {
+      const char *edge = edge_name(em, fn->blocks[pred].label, label);
+      sb_add(&value, "(ite %s %s ", edge, v);
+      sb_add(&poison, "(ite %s %s ", edge, p);
+      open++;
+    } else {
+      sb_add(&value, "%s", v);
+      sb_add(&poison, "%s", p);
+    }
+  }
+  if (live == 0) {
+    unsupported(ins->line, "phi has no reachable predecessor");
+  }
+  for (int i = 0; i < open; i++) {
+    sb_add(&value, ")");
+    sb_add(&poison, ")");
+  }
+  emit_def(em, ins, sb_text(&value), sb_text(&poison));
+}
+
+static void emit_terminator(emit_t *em, const ins_t *ins, int block, const char *reach) {
+  const char *label = em->fn->blocks[block].label;
+  if (ins->op == OP_RET) {
+    const char *v = val(em, ins->a, ins->ty, ins->line);
+    sb_add(&em->ret_value, "(ite %s %s ", reach, v);
+    sb_add(&em->ret_poison, "(ite %s %s ", reach, poi(em, ins->a));
+    em->ret_count++;
+    return;
+  }
+  if (ins->op == OP_BR || strcmp(ins->target_true, ins->target_false) == 0) {
+    sb_add(em->out, "(define-fun %s () Bool %s)\n", edge_name(em, label, ins->target_true), reach);
+  }
+  if (ins->op == OP_BR) {
+    return;
+  }
+  ty_t bool_ty = {TY_INT, 1, 1};
+  const char *c = val(em, ins->c, bool_ty, ins->line);
+  sb_add(&em->undefined, " (and %s %s)", reach, poi(em, ins->c));
+  if (strcmp(ins->target_true, ins->target_false) != 0) {
+    sb_add(em->out, "(define-fun %s () Bool (and %s (= %s #b1)))\n", edge_name(em, label, ins->target_true), reach, c);
+    sb_add(em->out, "(define-fun %s () Bool (and %s (= %s #b0)))\n", edge_name(em, label, ins->target_false), reach, c);
+  }
+}
+
+static void emit_block(emit_t *em, int block, const int *order, int position) {
+  const fn_t *fn = em->fn;
+  const block_t *b = &fn->blocks[block];
+  const char *reach = fmt_text("|%s.reach.%s|", em->side, b->label);
+  sb_t reach_def = {0};
+  sb_add(&reach_def, block == 0 ? "true" : "(or false");
+  for (int k = 0; k < position && block != 0; k++) {
+    const ins_t *term = terminator_of(fn, order[k]);
+    bool branches_here = term->op != OP_RET && (strcmp(term->target_true, b->label) == 0 ||
+                                                (term->op == OP_CONDBR && strcmp(term->target_false, b->label) == 0));
+    if (branches_here) {
+      sb_add(&reach_def, " %s", edge_name(em, fn->blocks[order[k]].label, b->label));
+    }
+  }
+  if (block != 0) {
+    sb_add(&reach_def, ")");
+  }
+  sb_add(em->out, "(define-fun %s () Bool %s)\n", reach, sb_text(&reach_def));
+  em->emitted[block] = true;
+  for (int k = 0; k < b->count; k++) {
+    const ins_t *ins = &fn->ins[b->first + k];
+    switch (ins->op) {
+    case OP_BITCAST:
+      emit_def(em, ins, val(em, ins->a, ins->src_ty, ins->line), poi(em, ins->a));
+      break;
+    case OP_SELECT:
+      emit_select(em, ins);
+      break;
+    case OP_LOAD:
+      emit_load(em, ins, reach);
+      break;
+    case OP_GEP:
+      define_value(em, ins->dst, ins->ty, pointer_operand(em, ins)->ptr_offset + ins->gep_offset, ins->line);
+      break;
+    case OP_PHI:
+      emit_phi(em, ins, block);
+      break;
+    case OP_CTTZ:
+      emit_cttz(em, ins);
+      break;
+    case OP_BR:
+    case OP_CONDBR:
+    case OP_RET:
+      emit_terminator(em, ins, block, reach);
+      break;
+    default:
+      emit_lanewise(em, ins);
+      break;
+    }
+  }
+}
+
+static void emit_function(const fn_t *fn, const char *side, uint32_t bytes, sb_t *out) {
+  emit_t em = {0};
+  em.fn = fn;
+  em.side = side;
+  em.bytes = bytes;
+  em.out = out;
+  em.values = arena_alloc(sizeof(value_t) * (size_t)(fn->ins_count + fn->arg_count + 1));
+  em.emitted = arena_alloc(sizeof(bool) * (size_t)fn->block_count);
+  check_block_shape(fn);
+  if (fn->blocks[0].count == 0) {
+    unsupported(fn->line, "function has no instructions");
+  }
+  for (int i = 0; i < fn->arg_count; i++) {
+    const arg_t *arg = &fn->args[i];
+    define_value(&em, arg->name, arg->ty, 0, fn->line);
+    if (arg->ty.kind == TY_INT) {
+      sb_add(out, "(define-fun |%s.%s| () (_ BitVec %u) |arg.%d|)\n", side, arg->name, arg->ty.bits, i);
+      sb_add(out, "(define-fun |%s.%s.p| () Bool false)\n", side, arg->name);
+    }
+  }
+  dfs_t dfs = {fn, arena_alloc((size_t)fn->block_count), arena_alloc(sizeof(int) * (size_t)fn->block_count), 0};
+  dfs_visit(&dfs, 0);
+  int *order = arena_alloc(sizeof(int) * (size_t)dfs.count);
+  for (int i = 0; i < dfs.count; i++) {
+    order[i] = dfs.postorder[dfs.count - 1 - i];
+  }
+  for (int i = 0; i < dfs.count; i++) {
+    emit_block(&em, order[i], order, i);
+  }
+  /* Control flow is acyclic and every block ends in ret or br, so exactly one ret is reached. */
+  sb_add(&em.ret_value, "%s", bv_lit(fn->ret_ty.bits, 0));
+  sb_add(&em.ret_poison, "true");
+  for (int i = 0; i < em.ret_count; i++) {
+    sb_add(&em.ret_value, ")");
+    sb_add(&em.ret_poison, ")");
+  }
+  sb_add(out, "(define-fun |%s.ret| () (_ BitVec %u) %s)\n", side, fn->ret_ty.bits, sb_text(&em.ret_value));
+  const char *ret = fmt_text("|%s.ret|", side);
+  sb_add(out, "(define-fun |%s.undefined| () Bool (or %s%s%s%s))\n", side, sb_text(&em.ret_poison),
+         fn->ret_range.present ? " " : "", fn->ret_range.present ? range_violation(fn->ret_range, ret) : "",
+         sb_text(&em.undefined));
+}
+
+/* ---------- driver ---------- */
+
+static void check_signatures(const fn_t *a, const fn_t *b) {
+  bool same = ty_eq(a->ret_ty, b->ret_ty) && a->arg_count == b->arg_count;
+  int pointers = 0;
+  for (int i = 0; same && i < a->arg_count; i++) {
+    same = ty_eq(a->args[i].ty, b->args[i].ty);
+    pointers += a->args[i].ty.kind == TY_PTR ? 1 : 0;
+  }
+  if (!same) {
+    fprintf(stderr, "unsupported: signature of '%s' and '%s' differ\n", a->name, b->name);
+    fail_exit();
+  }
+  if (pointers != 1) {
+    fprintf(stderr, "unsupported: functions must take exactly one pointer parameter, found %d\n", pointers);
+    fail_exit();
+  }
+}
+
+static void emit_query(sb_t *out, const char *title, const char *assertion, bool want_model, const fn_t *fn,
+                       uint32_t bytes) {
+  sb_add(out, "(push)\n(echo \"query: %s\")\n(assert %s)\n(check-sat)\n", title, assertion);
+  if (want_model) {
+    sb_add(out, "(get-value (");
+    for (uint32_t i = 0; i < bytes; i++) {
+      sb_add(out, "m%u ", i);
+    }
+    for (int i = 0; i < fn->arg_count; i++) {
+      if (fn->args[i].ty.kind == TY_INT) {
+        sb_add(out, "|arg.%d| ", i);
+      }
+    }
+    sb_add(out, "|A.ret| |B.ret|))\n");
+  }
+  sb_add(out, "(pop)\n");
+}
+
+static int usage(void) {
+  fprintf(stderr, "usage: pequiv emit --a FILE FUNCTION --b FILE FUNCTION --bytes N [--only 1|2|3]\n"
+                  "  Writes an SMT-LIB2 script to stdout. Query 1: A undefined. Query 2: B undefined.\n"
+                  "  Query 3: return values differ. Equal means all three are unsat.\n"
+                  "  --only K emits query K alone and asks the solver for the witness.\n");
+  return 2;
+}
+
+static uint32_t parse_cli_number(const char *text, uint32_t lo, uint32_t hi, const char *what) {
+  if (!all_digits(text) || strlen(text) > 9 || strtoul(text, NULL, 10) < lo || strtoul(text, NULL, 10) > hi) {
+    fprintf(stderr, "unsupported: --%s must be a number in %u..%u\n", what, lo, hi);
+    fail_exit();
+  }
+  return (uint32_t)strtoul(text, NULL, 10);
+}
+
+int main(int argc, char **argv) {
+  const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
+  uint32_t bytes = 0;
+  uint32_t only = 0;
+  if (argc < 2 || strcmp(argv[1], "emit") != 0) {
+    return usage();
+  }
+  for (int i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--a") == 0 && i + 2 < argc) {
+      file_a = argv[i + 1];
+      name_a = argv[i + 2];
+      i += 2;
+    } else if (strcmp(argv[i], "--b") == 0 && i + 2 < argc) {
+      file_b = argv[i + 1];
+      name_b = argv[i + 2];
+      i += 2;
+    } else if (strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) {
+      bytes = parse_cli_number(argv[++i], 1, MAX_CONTRACT_BYTES, "bytes");
+    } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+      only = parse_cli_number(argv[++i], 1, 3, "only");
+    } else {
+      return usage();
+    }
+  }
+  if (file_a == NULL || file_b == NULL || bytes == 0) {
+    return usage();
+  }
+  for (const char *p = name_a; *p != '\0'; p++) {
+    if (!is_word_char(*p)) {
+      return usage();
+    }
+  }
+  for (const char *p = name_b; *p != '\0'; p++) {
+    if (!is_word_char(*p)) {
+      return usage();
+    }
+  }
+  const fn_t *fn_a = parse_module(file_a, name_a);
+  const fn_t *fn_b = parse_module(file_b, name_b);
+  g_file = "(pair)";
+  check_signatures(fn_a, fn_b);
+
+  sb_t out = {0};
+  sb_add(&out, "(set-logic QF_BV)\n");
+  for (uint32_t i = 0; i < bytes; i++) {
+    sb_add(&out, "(declare-const m%u (_ BitVec 8))\n", i);
+  }
+  for (int i = 0; i < fn_a->arg_count; i++) {
+    if (fn_a->args[i].ty.kind == TY_INT) {
+      sb_add(&out, "(declare-const |arg.%d| (_ BitVec %u))\n", i, fn_a->args[i].ty.bits);
+    }
+  }
+  g_file = file_a;
+  emit_function(fn_a, "A", bytes, &out);
+  g_file = file_b;
+  emit_function(fn_b, "B", bytes, &out);
+  if (only == 0 || only == 1) {
+    emit_query(&out, "A undefined", "|A.undefined|", only != 0, fn_a, bytes);
+  }
+  if (only == 0 || only == 2) {
+    emit_query(&out, "B undefined", "|B.undefined|", only != 0, fn_a, bytes);
+  }
+  if (only == 0 || only == 3) {
+    emit_query(&out, "results differ", "(not (= |A.ret| |B.ret|))", only != 0, fn_a, bytes);
+  }
+  bool ok = fwrite(sb_text(&out), 1, out.len, stdout) == out.len && fflush(stdout) == 0;
+  arena_release();
+  if (!ok) {
+    fprintf(stderr, "unsupported: cannot write output\n");
+    return 2;
+  }
+  return 0;
+}
