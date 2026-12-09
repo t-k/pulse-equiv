@@ -280,3 +280,159 @@ let add_word_ok (asg:assignment) (c:circuit) (xs ys:list lit)
   let carry = b2n (lval asg c' co) in
   FStar.Math.Lemmas.lemma_mod_plus (bval asg c' rs) carry (pow2 w);
   FStar.Math.Lemmas.small_mod (bval asg c' rs) (pow2 w)
+
+(* ---- bitwise operations ---- *)
+
+type bop = | BAnd | BOr | BXor
+
+let bop_fn (op:bop) (x y:bool) : bool =
+  match op with
+  | BAnd -> x && y
+  | BOr -> x || y
+  | BXor -> x <> y
+
+let mk_bop (op:bop) (c:circuit) (a b:lit) : circuit & lit =
+  match op with
+  | BAnd -> mk_and c a b
+  | BOr -> mk_or c a b
+  | BXor -> mk_xor c a b
+
+let mk_bop_ok (asg:assignment) (op:bop) (c:circuit) (a b:lit)
+  : Lemma (requires wf c a /\ wf c b)
+          (ensures (let (c', r) = mk_bop op c a b in
+                    ext c c' /\ wf c' r /\ lval asg c' r == bop_fn op (lval asg c a) (lval asg c b))) =
+  match op with
+  | BAnd -> mk_and_ok asg c a b
+  | BOr -> mk_or_ok asg c a b
+  | BXor -> mk_xor_ok asg c a b
+
+let rec bop_bits (op:bop) (c:circuit) (xs ys:list lit) : Tot (circuit & list lit) (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, r) = mk_bop op c x y in
+    let (c2, rs) = bop_bits op c1 xt yt in
+    (c2, r :: rs)
+  | _ -> (c, [])
+
+let rec bop_bits_ok (asg:assignment) (op:bop) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ length xs == length ys)
+          (ensures (let (c', rs) = bop_bits op c xs ys in
+                    ext c c' /\ wfs c' rs /\ length rs == length xs /\
+                    bval asg c' rs ==
+                    PEquiv.Sem.bitwise (bop_fn op) (length xs) (bval asg c xs) (bval asg c ys)))
+          (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, r) = mk_bop op c x y in
+    mk_bop_ok asg op c x y;
+    ext_wfs c c1 xt; ext_wfs c c1 yt;
+    ext_bval asg c c1 xt; ext_bval asg c c1 yt;
+    let (c2, rs) = bop_bits op c1 xt yt in
+    bop_bits_ok asg op c1 xt yt;
+    ext_trans c c1 c2;
+    ext_wf c1 c2 r; ext_lval asg c1 c2 r;
+    assert (bval asg c xs == b2n (lval asg c x) + 2 * bval asg c xt);
+    assert (bval asg c ys == b2n (lval asg c y) + 2 * bval asg c yt)
+  | _ -> ()
+
+(* ---- complement, subtraction, unsigned comparison ---- *)
+
+let rec not_bits (xs:list lit) : list lit =
+  match xs with
+  | [] -> []
+  | x :: tl -> lnot x :: not_bits tl
+
+let rec not_bits_ok (asg:assignment) (c:circuit) (xs:list lit)
+  : Lemma (requires wfs c xs)
+          (ensures wfs c (not_bits xs) /\ length (not_bits xs) == length xs /\
+                   bval asg c (not_bits xs) + bval asg c xs == pow2 (length xs) - 1) =
+  match xs with
+  | [] -> ()
+  | x :: tl -> not_bits_ok asg c tl; lnot_ok asg c x
+
+(* xs - ys as xs + not ys + 1. The carry out is set exactly when xs >= ys. *)
+let sub_word (c:circuit) (xs ys:list lit) : circuit & list lit & lit =
+  add_bits c xs (not_bits ys) (LConst true)
+
+let sub_word_ok (asg:assignment) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ length xs == length ys)
+          (ensures (let (c', rs, co) = sub_word c xs ys in
+                    let w = length xs in
+                    let a = bval asg c xs in
+                    let b = bval asg c ys in
+                    ext c c' /\ wfs c' rs /\ wf c' co /\ length rs == w /\
+                    bval asg c' rs == (a - b) % pow2 w /\
+                    lval asg c' co == (a >= b))) =
+  let (c', rs, co) = sub_word c xs ys in
+  let w = length xs in
+  not_bits_ok asg c ys;
+  add_bits_ok asg c xs (not_bits ys) (LConst true);
+  bval_bound asg c' rs;
+  bval_bound asg c xs;
+  bval_bound asg c ys;
+  let carry = b2n (lval asg c' co) in
+  (* rs + 2^w * carry == a - b + 2^w *)
+  FStar.Math.Lemmas.lemma_mod_plus (bval asg c' rs) (carry - 1) (pow2 w);
+  FStar.Math.Lemmas.small_mod (bval asg c' rs) (pow2 w)
+
+(* ---- equality ---- *)
+
+let rec eq_bits (c:circuit) (xs ys:list lit) : Tot (circuit & lit) (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, d) = mk_xor c x y in
+    let (c2, rest) = eq_bits c1 xt yt in
+    mk_and c2 (lnot d) rest
+  | _ -> (c, LConst true)
+
+let rec eq_bits_ok (asg:assignment) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ length xs == length ys)
+          (ensures (let (c', r) = eq_bits c xs ys in
+                    ext c c' /\ wf c' r /\
+                    lval asg c' r == (bval asg c xs = bval asg c ys)))
+          (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, d) = mk_xor c x y in
+    mk_xor_ok asg c x y;
+    ext_wfs c c1 xt; ext_wfs c c1 yt;
+    ext_bval asg c c1 xt; ext_bval asg c c1 yt;
+    let (c2, rest) = eq_bits c1 xt yt in
+    eq_bits_ok asg c1 xt yt;
+    ext_wf c1 c2 d; ext_lval asg c1 c2 d;
+    lnot_ok asg c2 d;
+    mk_and_ok asg c2 (lnot d) rest;
+    let (c3, _) = mk_and c2 (lnot d) rest in
+    ext_trans c c1 c2; ext_trans c c2 c3;
+    assert (bval asg c xs == b2n (lval asg c x) + 2 * bval asg c xt);
+    assert (bval asg c ys == b2n (lval asg c y) + 2 * bval asg c yt)
+  | _ -> ()
+
+(* ---- selection ---- *)
+
+let rec mux_bits (c:circuit) (s:lit) (xs ys:list lit) : Tot (circuit & list lit) (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, r) = mk_mux c s x y in
+    let (c2, rs) = mux_bits c1 s xt yt in
+    (c2, r :: rs)
+  | _ -> (c, [])
+
+let rec mux_bits_ok (asg:assignment) (c:circuit) (s:lit) (xs ys:list lit)
+  : Lemma (requires wf c s /\ wfs c xs /\ wfs c ys /\ length xs == length ys)
+          (ensures (let (c', rs) = mux_bits c s xs ys in
+                    ext c c' /\ wfs c' rs /\ length rs == length xs /\
+                    bval asg c' rs == (if lval asg c s then bval asg c xs else bval asg c ys)))
+          (decreases xs) =
+  match xs, ys with
+  | x :: xt, y :: yt ->
+    let (c1, r) = mk_mux c s x y in
+    mk_mux_ok asg c s x y;
+    ext_wf c c1 s; ext_lval asg c c1 s;
+    ext_wfs c c1 xt; ext_wfs c c1 yt;
+    ext_bval asg c c1 xt; ext_bval asg c c1 yt;
+    let (c2, rs) = mux_bits c1 s xt yt in
+    mux_bits_ok asg c1 s xt yt;
+    ext_trans c c1 c2;
+    ext_wf c1 c2 r; ext_lval asg c1 c2 r
+  | _ -> ()
