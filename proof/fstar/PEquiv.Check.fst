@@ -14,10 +14,13 @@ open PEquiv.Sym.Value
 open PEquiv.Sym.Mem
 open PEquiv.Sym.Run
 
+let byte_var (i j:nat) : nat = 8 * i + j
+let arg_var (base i j:nat) : nat = base + 64 * i + j
+
 let rec init_mem (n:nat) (c:circuit) (i:nat) : Tot (circuit & smem) (decreases n) =
   if n = 0 then (c, [])
   else
-    let (c1, b) = fresh_bits (fun j -> 8 * i + j) c 8 0 in
+    let (c1, b) = fresh_bits (byte_var i) c 8 0 in
     let (c2, rest) = init_mem (n - 1) c1 (i + 1) in
     (c2, b :: rest)
 
@@ -31,7 +34,7 @@ let rec init_args (base:nat) (c:circuit) (ps:list ty) (i:nat) : Tot (option (cir
   | TInt w :: tl ->
     if w > 64 then None
     else
-      let (c1, bits) = fresh_bits (fun j -> base + 64 * i + j) c w 0 in
+      let (c1, bits) = fresh_bits (arg_var base i) c w 0 in
       (match init_args base c1 tl (i + 1) with
        | None -> None
        | Some (c', e) -> Some (c', (i, SInt ({ bits = bits; poison = LConst false })) :: e))
