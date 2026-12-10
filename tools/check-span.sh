@@ -1,0 +1,40 @@
+#!/bin/bash
+# usage: check-span.sh A.ll FN_A B.ll FN_B CERT.fst
+# Span mode: the functions take (ptr, i64 length); CERT.fst defines `cert`
+# (PEquiv.Span.Thm.cert) with the cut points and their invariants. Builds a
+# native checker from the verified F* development and runs it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FSTAR_HOME="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}"
+SOLVER="${PEQUIV_SOLVER:-cadical}"
+work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-span.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+tag="$(cat "$1" "$3" "$5" | shasum -a 256 | cut -c1-16)$(printf '%s|%s' "$2" "$4" | shasum -a 256 | cut -c1-8)"
+mod="Span$tag"
+{
+  echo "module $mod"
+  echo "open PEquiv.IR"
+  echo "open PEquiv.Span.Inv"
+  echo "let fa : func ="; "$ROOT/build/pequiv" fstar --fn "$1" "$2"
+  echo "let fb : func ="; "$ROOT/build/pequiv" fstar --fn "$3" "$4"
+  cat "$5"
+  echo "let problems (u:unit) = PEquiv.Verdict.Span.problems fa fb cert"
+  echo "let check (proofs:list (list PEquiv.Lrat.step)) : bool = PEquiv.Verdict.Span.check_span fa fb cert proofs"
+} > "$work/$mod.fst"
+cp "$ROOT/tools/span-driver.ml" "$work/"
+cd "$work"
+mkdir cache
+"$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
+  --already_cached 'PEquiv' --cache_checked_modules "$mod.fst" > fstar.log 2>&1 || { cat fstar.log; exit 4; }
+"$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
+  --codegen OCaml --custard_entry "$mod.problems" --custard_entry "$mod.check" -o Kern.ml "$mod.fst" > extract.log 2>&1 || { cat extract.log; exit 4; }
+lower="$(printf '%s' "$mod" | sed 's/^S/s/')"
+grep -q "${lower}_check" Kern.ml || { echo "check-span: the extraction does not contain this pair"; exit 4; }
+sed -i.bak -e "s/${lower}_problems/problems/g; s/${lower}_check/check/g; s/pEquiv_Lrat_step/step/g" Kern.ml
+PATH="/usr/bin:$PATH" OCAMLPATH="$FSTAR_HOME/lib" opam exec --switch pequiv -- \
+  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml span-driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
+limit="${PEQUIV_TIME_LIMIT:-300}"
+rc=0
+perl -e 'alarm shift; exec @ARGV' "$limit" ./checker "$work" "$SOLVER" || rc=$?
+if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
+exit "$rc"
