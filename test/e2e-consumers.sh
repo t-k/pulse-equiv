@@ -329,6 +329,34 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's cron helpers (static in femu_functions.c) against test/specs/fireemu-cron.c.
+# Mutants: next_from forgets to clear the bits below v; the day match needs both fields.
+fe_fn=$fe_native/functions/femu_functions.c
+if [ -f "$fe_fn" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  cron_inc=(--include-dir "$fe_native/functions" --include-dir "$fe_native/functions/generated" --include-dir "$fe_native/base"
+            --include-dir "$fe_native/runtime" --include-dir "$fe_native/io" --include-dir "$fe_native/json" --include-dir "$krml_inc")
+  cron_mut() { # name perl-substitution
+    mkdir -p "$work/scalar/$1"
+    perl -0pe "$2" "$fe_fn" > "$work/scalar/$1/femu_functions.c"
+    if cmp -s "$fe_fn" "$work/scalar/$1/femu_functions.c"; then
+      echo "FAIL cron mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cron-impl.c --target "$arm" --include-dir "$work/scalar/$1" \
+      "${cron_inc[@]}" -o "$work/scalar/$1/cron_impl.arm64.ll"
+  }
+  cron_mut mutant-next-from 's/uint64_t above = \(mask >> v\) << v;/uint64_t above = mask >> v;/'
+  cron_mut mutant-day-both 's/if \(sched->dom_restricted && sched->dow_restricted\) return dom \|\| dow;/if (sched->dom_restricted \&\& sched->dow_restricted) return dom \&\& dow;/'
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cron-impl.c --target "$t" "${cron_inc[@]}" -o "$work/scalar/cron_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cron.c --target "$t" -o "$work/scalar/cron_spec.$tag.ll"
+  done
+else
+  echo "SKIP fireemu-fstar cron helpers: $fe_fn not found"
+  skipped=$((skipped + 1))
+fi
+
 # pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
 # against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
 # Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is

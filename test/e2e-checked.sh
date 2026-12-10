@@ -167,6 +167,22 @@ else
   echo "FAIL: $S/btree_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: cron next_from and the Vixie day match (verification/smt/verify_functions_equiv.smt2,
+# parts 2 and 3).
+if [ -f "$S/cron_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in next_from day_matches; do
+      add "femu cron $f = spec ($tag)" "Equal (checked)" "$S/cron_impl.$tag.ll" "$S/cron_spec.$tag.ll" - "impl_$f" "spec_$f" 0
+    done
+  done
+  add "mutant next-from != spec" "NotEqual (replayed)" "$S/mutant-next-from/cron_impl.arm64.ll" "$S/cron_spec.arm64.ll" - \
+    impl_next_from spec_next_from 0
+  add "mutant day-both != spec" "NotEqual (replayed)" "$S/mutant-day-both/cron_impl.arm64.ll" "$S/cron_spec.arm64.ll" - \
+    impl_day_matches spec_day_matches 0
+else
+  echo "FAIL: $S/cron_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
 if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
