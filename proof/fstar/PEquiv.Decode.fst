@@ -183,6 +183,10 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
     let? poly = nat_ r in let? rt = ty_ (snd poly) in let? a = operand_ fuel (snd rt) in
     let? dt = ty_ (snd a) in let? b = operand_ fuel (snd dt) in let? n = nat_ (snd b) in
     Some (ICrc dst (fst poly) (fst rt) (fst a) (fst dt) (fst b) (fst n), snd n)
+  | 15 ->
+    let? sg = bool_ r in let? rm = bool_ (snd sg) in let? ex = bool_ (snd rm) in
+    let? t = ty_ (snd ex) in let? a = operand_ fuel (snd t) in let? b = operand_ fuel (snd a) in
+    Some (IDiv dst (fst sg) (fst rm) (fst ex) (fst t) (fst a) (fst b), snd b)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

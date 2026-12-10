@@ -1,0 +1,16 @@
+# Generated function pairs for udiv/sdiv/urem/srem on the checked path (test/gen-div-case.py).
+# W: the width of the division. DIVISOR: pow2 = the constant 8, minus1 = the constant -1,
+# var_nz = read and made nonzero (and, for the signed forms, positive), var = read as it is.
+# DIVIDEND: read as it is (input), with the sign bit cleared (nonneg) or with the low 3 bits cleared
+# (aligned: a multiple of 8, so that exact division by 8 leaves no remainder). EXACT: the exact flag
+# (udiv and sdiv only). A pair is equal only if A never returns poison.
+# REL: same = B computes the same thing another way (shift, mask, compare, negation, an equal
+# divisor), off = B has one constant changed.
+OP:       udiv, sdiv, urem, srem
+W:        8, 16, 32, 64
+DIVISOR:  pow2, minus1, var_nz, var
+DIVIDEND: input, nonneg, aligned
+EXACT:    no, yes
+REL:      same, off
+
+IF [OP] in {"urem", "srem"} THEN [EXACT] = "no";

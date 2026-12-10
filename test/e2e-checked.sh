@@ -300,6 +300,23 @@ while IFS=$'\t' read -r fam bits acc data rel; do
   add "$name" "$want" "$out/crc/$name.a.ll" "$out/crc/$name.b.ll" - f f 16
 done < "$ROOT/verification/pict/crc.tsv"
 
+# The PICT pairs of verification/pict/div.tsv: one division against a shift, mask, compare,
+# negation or the same operation on an equal divisor (test/gen-div-case.py), the expected verdict
+# worked out from the row and cross-checked there by running both sides at 8 bits.
+mkdir -p "$out/div"
+while IFS=$'\t' read -r op w divisor dividend exact rel; do
+  [ "$op" = OP ] && continue
+  name="div_${op}_${w}_${divisor}_${dividend}_${exact}_${rel}"
+  want="$(python3 "$ROOT/test/gen-div-case.py" "$op" "$w" "$divisor" "$dividend" "$exact" "$rel" "$out/div/$name.a.ll" "$out/div/$name.b.ll")" \
+    || { echo "FAIL: test/gen-div-case.py could not build $name"; exit 1; }
+  if [ -x "$llvm_as" ]; then
+    for side in a b; do
+      "$llvm_as" "$out/div/$name.$side.ll" -o /dev/null || { echo "FAIL: LLVM rejects $name.$side.ll"; exit 1; }
+    done
+  fi
+  add "$name" "$want" "$out/div/$name.a.ll" "$out/div/$name.b.ll" - f f 16
+done < "$ROOT/verification/pict/div.tsv"
+
 # fireemu: CRC32C, the arm64 instructions against the byte loop (verification/smt/verify_crypto_equiv.smt2,
 # theorem 4), on 1, 8 and 9 bytes.
 if [ -f "$S/crc_hw.arm64.ll" ]; then
@@ -411,6 +428,29 @@ add "a * (b + 1) != a * b (i8)" "NotEqual (replayed)" "$U" "$U" - mul_ab_plus_a 
 add "mul nuw nsw within both ranges = mul" "Equal (checked)" "$U" "$U" - mul_both_small mul_small 0
 add "mul nuw nsw past the signed range != mul" "NotEqual (replayed)" "$U" "$U" - mul_both_over mul_over 0
 add "mul nuw within the unsigned range = mul" "Equal (checked)" "$U" "$U" - mul_nuw_only_over mul_over 0
+
+# udiv/sdiv/urem/srem: powers of two, a constant divisor against its multiply-and-shift (16 bits;
+# at 32 bits the solver does not answer within 300 s), the division identity with two variables,
+# and the undefined and poison cases (a divisor that can be zero, sdiv by -1, exact).
+V="$ROOT/test/fixtures/div.ll"
+add "udiv by 8 = lshr 3" "Equal (checked)" "$V" "$V" - udiv8 lshr3 0
+add "urem by 8 = and 7" "Equal (checked)" "$V" "$V" - urem8 and7 0
+add "sdiv by 2 = add the sign, ashr 1" "Equal (checked)" "$V" "$V" - sdiv2 sdiv2_open 0
+add "sdiv by 2 != ashr 1" "NotEqual (replayed)" "$V" "$V" - sdiv2 ashr1 0
+add "srem by 2 = x - (rounded x & -2)" "Equal (checked)" "$V" "$V" - srem2 srem2_open 0
+add "udiv i16 by 10 = (x * 52429) >> 19" "Equal (checked)" "$V" "$V" - udiv10_16 udiv10_16_magic 0
+add "urem i16 by 10 = x - (x / 10) * 10" "Equal (checked)" "$V" "$V" - urem10_16 urem10_16_open 0
+add "udiv by 10 != multiplier one too small" "NotEqual (replayed)" "$V" "$V" - udiv10 udiv10_magic_off 0
+add "urem = a - (a / b) * b (i8)" "Equal (checked)" "$V" "$V" - urem_ab urem_ab_open 0
+add "srem = a - (a / b) * b (i8)" "Equal (checked)" "$V" "$V" - srem_ab srem_ab_open 0
+add "(-a) / b != -(a / b) at -128 (i8)" "NotEqual (replayed)" "$V" "$V" - sdiv_neg neg_sdiv 0
+add "(-a) / b = -(a / b) without -128 (i8)" "Equal (checked)" "$V" "$V" - sdiv_neg_guarded neg_sdiv_guarded 0
+add "udiv by a value that can be 0 is undefined" "NotEqual (replayed)" "$V" "$V" - udiv_any udiv_any 0
+add "sdiv by -1 != negation (-2^31)" "NotEqual (replayed)" "$V" "$V" - sdiv_m1 neg32 0
+add "sdiv by -1 = negation without -2^31" "Equal (checked)" "$V" "$V" - sdiv_m1_guarded neg32_guarded 0
+add "udiv by -1 = (x == max)" "Equal (checked)" "$V" "$V" - udiv_m1 is_max 0
+add "udiv exact by 4 != lshr 2" "NotEqual (replayed)" "$V" "$V" - udiv_exact4 lshr2 0
+add "sdiv exact by 4 of a multiple of 4 = ashr 2" "Equal (checked)" "$V" "$V" - sdiv_exact4_aligned ashr2_aligned 0
 
 # The PICT pairs of verification/pict/intr3.tsv, as `make test` wrote them to build/test.
 # abs with int-min poison on a read value can be poison, which no equal pair may be.

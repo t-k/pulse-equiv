@@ -232,6 +232,7 @@ typedef enum {
   OP_FSH,  /* llvm.fshl (fsh_left) and llvm.fshr on scalars: a, b, c */
   OP_CMP3, /* llvm.ucmp and llvm.scmp (cmp3_signed): src_ty operands, ty result */
   OP_CRC,  /* llvm.aarch64.crc32[c]{b,h,w,x}, llvm.x86.sse42.crc32.*: a of type ty, b of type src_ty */
+  OP_DIV,  /* udiv, sdiv, urem, srem (div_signed, div_rem; exact) on scalar integers */
   OP_FREEZE,
   OP_BR,
   OP_CONDBR,
@@ -263,6 +264,8 @@ typedef struct {
   bool cmp3_signed;
   uint32_t crc_poly; /* the reflected polynomial */
   uint32_t crc_fed;  /* data bits taken from b, least significant first */
+  bool div_signed;
+  bool div_rem;
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
@@ -694,6 +697,34 @@ static void parse_binop(cur_t *cur, ins_t *ins) {
   ins->ty = parse_type(cur);
   if (ins->ty.kind == TY_PTR) {
     unsupported(cur->line, "arithmetic on a pointer type");
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  expect(cur, ",");
+  ins->b = parse_operand(cur, ins->ty);
+}
+
+/* udiv/sdiv/urem/srem: scalar integers only. Kept apart from the other binary operators because a
+   division can be undefined (PEquiv.IR.IDiv). */
+static bool div_from_name(const char *name, ins_t *ins) {
+  if (strcmp(name, "udiv") != 0 && strcmp(name, "sdiv") != 0 && strcmp(name, "urem") != 0 && strcmp(name, "srem") != 0) {
+    return false;
+  }
+  ins->op = OP_DIV;
+  ins->div_signed = name[0] == 's';
+  ins->div_rem = name[1] == 'r';
+  return true;
+}
+
+static void parse_div(cur_t *cur, ins_t *ins) {
+  if (accept(cur, "exact")) {
+    if (ins->div_rem) {
+      unsupported(cur->line, "flag does not apply to this instruction");
+    }
+    ins->exact = true;
+  }
+  ins->ty = parse_type(cur);
+  if (ins->ty.kind != TY_INT || ins->ty.lanes != 1) {
+    unsupported(cur->line, "division is only supported on scalar integers");
   }
   ins->a = parse_operand(cur, ins->ty);
   expect(cur, ",");
@@ -1219,6 +1250,8 @@ static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
   }
   if (binop_from_name(opcode, &ins->op)) {
     parse_binop(cur, ins);
+  } else if (div_from_name(opcode, ins)) {
+    parse_div(cur, ins);
   } else if (strcmp(opcode, "icmp") == 0) {
     ins->op = OP_ICMP;
     parse_icmp(cur, ins);
@@ -1953,6 +1986,30 @@ static const value_t *pointer_operand(const emit_t *em, const ins_t *ins) {
   return ptr;
 }
 
+/* SMT-LIB's bvudiv/bvurem/bvsdiv/bvsrem truncate toward zero like LLVM. The undefined cases go
+   into the side's undefined disjunction (whenever the block runs): a poison or zero divisor, and
+   for the signed forms -1 with a poison or smallest dividend. exact makes a nonzero remainder
+   poison. */
+static void emit_div(emit_t *em, const ins_t *ins, const char *reach) {
+  uint32_t n = ins->ty.bits;
+  const char *x = val(em, ins->a, ins->ty, ins->line);
+  const char *y = val(em, ins->b, ins->ty, ins->line);
+  const char *zero = bv_lit(n, 0);
+  const char *quot = fmt_text("(%s %s %s)", ins->div_signed ? "bvsdiv" : "bvudiv", x, y);
+  const char *rem = fmt_text("(%s %s %s)", ins->div_signed ? "bvsrem" : "bvurem", x, y);
+  sb_t undefined = {0};
+  sb_add(&undefined, "(or %s (= %s %s)", poi(em, ins->b), y, zero);
+  if (ins->div_signed) {
+    const char *ones = fmt_text("(bvnot %s)", zero);
+    const char *smin = fmt_text("(bvnot (bvlshr %s %s))", ones, bv_lit(n, 1));
+    sb_add(&undefined, " (and (= %s %s) (or %s (= %s %s)))", y, ones, poi(em, ins->a), x, smin);
+  }
+  sb_add(&undefined, ")");
+  sb_add(&em->undefined, " (and %s %s)", reach, sb_text(&undefined));
+  const char *poison = ins->exact ? fmt_text("(or %s (not (= %s %s)))", poi(em, ins->a), rem, zero) : poi(em, ins->a);
+  emit_def(em, ins, ins->div_rem ? rem : quot, poison);
+}
+
 static void emit_load(emit_t *em, const ins_t *ins, const char *reach) {
   const value_t *ptr = pointer_operand(em, ins);
   uint32_t size = ty_total_bits(ins->ty) / 8;
@@ -2159,6 +2216,9 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
     case OP_CRC:
       unsupported(ins->line, "the CRC instructions are only supported by the checked path (pequiv fstar)");
       break;
+    case OP_DIV:
+      emit_div(em, ins, reach);
+      break;
     case OP_FREEZE:
       emit_freeze(em, ins);
       break;
@@ -2353,6 +2413,11 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   case OP_CRC:
     sb_add(d->out, "ICrc %d %u %s %s %s %s %u", dst, ins->crc_poly, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
            dump_ty(ins->src_ty), dump_opnd(d, ins->b, ins->src_ty, ins->line), ins->crc_fed);
+    break;
+  case OP_DIV:
+    sb_add(d->out, "IDiv %d %s %s %s %s %s %s", dst, ins->div_signed ? "true" : "false", ins->div_rem ? "true" : "false",
+           ins->exact ? "true" : "false", dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
+           dump_opnd(d, ins->b, ins->ty, ins->line));
     break;
   default:
     sb_add(d->out, "IBin %d %s %s %s %s %s", dst, binop[ins->op], dump_flags(ins), dump_ty(ins->ty),
@@ -2607,6 +2672,15 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
     tok_ty(out, ins->src_ty);
     tok_opnd(d, ins->b, ins->src_ty, ins->line);
     sb_add(out, " %u", ins->crc_fed);
+    break;
+  case OP_DIV:
+    sb_add(out, " 15 %d", dst);
+    tok_bool(out, ins->div_signed);
+    tok_bool(out, ins->div_rem);
+    tok_bool(out, ins->exact);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_opnd(d, ins->b, ins->ty, ins->line);
     break;
   default:
     /* The binary operations are numbered as in PEquiv.IR.binop (the binop table of dump_body_instr). */

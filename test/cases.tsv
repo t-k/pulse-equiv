@@ -50,7 +50,7 @@ unsupported_poison_literal	test/fixtures/unsupported.ll:uses_poison	test/fixture
 unsupported_align	test/fixtures/unsupported.ll:aligned_load	test/fixtures/unsupported.ll:ok	16	Unsupported	align
 unsupported_param_attr	test/fixtures/unsupported.ll:param_deref	test/fixtures/unsupported.ll:ok	16	Unsupported	dereferenceable
 unsupported_variable_gep	test/fixtures/unsupported.ll:variable_gep	test/fixtures/unsupported.ll:ok	16	Unsupported	getelementptr
-unsupported_udiv	test/fixtures/unsupported.ll:has_udiv	test/fixtures/unsupported.ll:ok	16	Unsupported	udiv
+udiv_unused_zero_divisor	test/fixtures/unsupported.ll:has_udiv	test/fixtures/unsupported.ll:ok	16	UndefinedA	-
 unsupported_load_metadata	test/fixtures/unsupported.ll:load_range_md	test/fixtures/unsupported.ll:ok	16	Unsupported	!range
 unsupported_wide_int	test/fixtures/unsupported.ll:wide_int	test/fixtures/unsupported.ll:ok	16	Unsupported	i256
 unsupported_two_pointers	test/fixtures/unsupported.ll:two_pointers	test/fixtures/unsupported.ll:two_pointers	16	Unsupported	pointer
@@ -153,3 +153,21 @@ crc_smt_path_refused	test/fixtures/crc.ll:buf_cb	test/fixtures/crc.ll:buf_cb	16	
 crc_x86_smt_path_refused	test/fixtures/crc.ll:buf_q	test/fixtures/crc.ll:buf_q	16	Unsupported	the CRC instructions are only supported by the checked path
 crc_bad_data	test/fixtures/unsupported.ll:crc_bad_data	test/fixtures/unsupported.ll:ok	16	Unsupported	the data argument of '@llvm.aarch64.crc32cb' has the wrong type
 crc_bad_result	test/fixtures/unsupported.ll:crc_bad_result	test/fixtures/unsupported.ll:ok	16	Unsupported	call to '@llvm.aarch64.crc32cx' does not match its result type
+div_udiv_shift	test/fixtures/div.ll:buf_udiv8	test/fixtures/div.ll:buf_lshr3	16	OracleEqual	-
+div_sdiv_not_ashr	test/fixtures/div.ll:buf_sdiv2	test/fixtures/div.ll:buf_ashr1	16	NotEqual	-
+div_srem_identity	test/fixtures/div.ll:buf_srem_ab	test/fixtures/div.ll:buf_srem_ab_open	16	OracleEqual	-
+div_zero_divisor	test/fixtures/div.ll:buf_udiv_any	test/fixtures/div.ll:buf_udiv_any	16	UndefinedA	-
+div_sdiv_minus_one	test/fixtures/div.ll:buf_sdiv_m1	test/fixtures/div.ll:buf_neg	16	UndefinedA	-
+div_exact_poison	test/fixtures/div.ll:buf_udiv_exact4	test/fixtures/div.ll:buf_lshr2	16	UndefinedA	-
+div_vector_refused	test/fixtures/unsupported.ll:div_vec	test/fixtures/unsupported.ll:ok	16	Unsupported	division is only supported on scalar integers
+div_urem_exact_refused	test/fixtures/unsupported.ll:urem_exact	test/fixtures/unsupported.ll:ok	16	Unsupported	flag does not apply to this instruction
+div_read_udiv	test/fixtures/div.ll:buf_udiv	test/fixtures/div.ll:buf_udiv	16	UndefinedA	-
+div_read_sdiv	test/fixtures/div.ll:buf_sdiv	test/fixtures/div.ll:buf_sdiv	16	UndefinedA	-
+div_read_urem	test/fixtures/div.ll:buf_urem	test/fixtures/div.ll:buf_urem	16	UndefinedA	-
+div_read_srem	test/fixtures/div.ll:buf_srem	test/fixtures/div.ll:buf_srem	16	UndefinedA	-
+div_read_udiv_exact	test/fixtures/div.ll:buf_udiv_exact	test/fixtures/div.ll:buf_udiv_exact	16	UndefinedA	-
+div_read_sdiv_exact	test/fixtures/div.ll:buf_sdiv_exact	test/fixtures/div.ll:buf_sdiv_exact	16	UndefinedA	-
+div_read_sdiv16	test/fixtures/div.ll:buf_sdiv16	test/fixtures/div.ll:buf_sdiv16	16	UndefinedA	-
+div_read_srem16	test/fixtures/div.ll:buf_srem16	test/fixtures/div.ll:buf_srem16	16	UndefinedA	-
+div_read_sdiv_m1_i8	test/fixtures/div.ll:buf_sdiv_m1_i8	test/fixtures/div.ll:buf_sdiv_m1_i8	16	UndefinedA	-
+div_read_srem_m1_i8	test/fixtures/div.ll:buf_srem_m1_i8	test/fixtures/div.ll:buf_srem_m1_i8	16	UndefinedA	-

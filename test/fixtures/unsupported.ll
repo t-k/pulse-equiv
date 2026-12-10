@@ -54,10 +54,24 @@ define i32 @variable_gep(ptr %0) {
   ret i32 5
 }
 
+; the result is not used, but a zero divisor is undefined behaviour all the same
 define i32 @has_udiv(ptr %0) {
   %2 = load i32, ptr %0, align 1
   %3 = udiv i32 5, %2
   ret i32 5
+}
+
+define i32 @div_vec(ptr %0) {
+  %2 = load <2 x i32>, ptr %0, align 1
+  %3 = udiv <2 x i32> %2, <i32 3, i32 5>
+  %4 = extractelement <2 x i32> %3, i64 0
+  ret i32 %4
+}
+
+define i32 @urem_exact(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = urem exact i32 %2, 4
+  ret i32 %3
 }
 
 define i32 @load_range_md(ptr %0) {

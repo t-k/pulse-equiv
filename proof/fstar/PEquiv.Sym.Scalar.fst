@@ -431,6 +431,74 @@ let shl_nsw_arith (w:pos) (a b:nat)
    end)
 #pop-options
 
+(* ---- lshr exact, ashr exact: poison when a set bit is shifted out ---- *)
+
+(* Holds when xs has a set bit below position ys: shifting right and back does not restore it. *)
+let shr_lost (c:circuit) (xs ys:list lit) : circuit & lit =
+  let (c1, q) = lshr_var c xs ys 0 in
+  let (c2, back) = shl_var c1 q ys 0 in
+  let (c3, same) = eq_bits c2 back xs in
+  (c3, lnot same)
+
+let shr_lost_arith (w:nat) (a:nat) (b:nat)
+  : Lemma (requires a < pow2 w)
+          (ensures ((a / pow2 b) * pow2 b) % pow2 w == (a / pow2 b) * pow2 b /\
+                   (((a / pow2 b) * pow2 b == a) <==> (a % pow2 b == 0))) =
+  M.euclidean_division_definition a (pow2 b);
+  M.small_mod ((a / pow2 b) * pow2 b) (pow2 w)
+
+let shr_lost_ok (asg:assignment) (c:circuit) (xs ys:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys)
+          (ensures (let (c', l) = shr_lost c xs ys in
+                    ext c c' /\ wf c' l /\
+                    lval asg c' l == (bval asg c xs % pow2 (bval asg c ys) <> 0))) =
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  assert_norm (pow2 0 == 1);
+  lshr_var_ok asg c xs ys 0;
+  let (c1, q) = lshr_var c xs ys 0 in
+  ext_wfs c c1 xs; ext_bval asg c c1 xs;
+  ext_wfs c c1 ys; ext_bval asg c c1 ys;
+  shl_var_ok asg c1 q ys 0;
+  let (c2, back) = shl_var c1 q ys 0 in
+  ext_trans c c1 c2;
+  ext_wfs c1 c2 xs; ext_bval asg c1 c2 xs;
+  eq_bits_ok asg c2 back xs;
+  let (c3, same) = eq_bits c2 back xs in
+  ext_trans c c2 c3;
+  lnot_ok asg c3 same;
+  bval_bound asg c xs;
+  shr_lost_arith (length xs) a b
+
+(* The shift without the flag, on an operand that is also poison where a set bit is lost. *)
+let sbin_shr_exact (arith:bool) (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let (c1, lost) = shr_lost c xs ys in
+  let (c2, pin') = mk_or c1 pin lost in
+  if arith then sbin_ashr c2 pin' xs ys else sbin_lshr c2 pin' xs ys
+
+#push-options "--z3rlimit 80"
+let sbin_shr_exact_ok (asg:assignment) (arith:bool) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w /\ fl.exact)
+          (ensures op_spec asg (if arith then AShr else LShr) fl w c pin xs ys (sbin_shr_exact arith c pin xs ys)) =
+  shr_lost_ok asg c xs ys;
+  let (c1, lost) = shr_lost c xs ys in
+  ext_wf c c1 pin; ext_lval asg c c1 pin;
+  mk_or_ok asg c1 pin lost;
+  let (c2, pin') = mk_or c1 pin lost in
+  ext_trans c c1 c2;
+  ext_wfs c c2 xs; ext_wfs c c2 ys; ext_bval asg c c2 xs; ext_bval asg c c2 ys;
+  let nf = { fl with exact = false } in
+  if arith then begin
+    sbin_ashr_ok asg nf w c2 pin' xs ys;
+    let (c3, _) = sbin_ashr c2 pin' xs ys in
+    ext_trans c c2 c3
+  end else begin
+    sbin_lshr_ok asg nf w c2 pin' xs ys;
+    let (c3, _) = sbin_lshr c2 pin' xs ys in
+    ext_trans c c2 c3
+  end
+#pop-options
+
 (* The literal that holds when the shift lost information (for amounts below the width). *)
 let shl_lost (signed:bool) (c:circuit) (xs ys rs:list lit) : circuit & lit =
   let (c1, back) = if signed then sbin_ashr c (LConst false) rs ys else sbin_lshr c (LConst false) rs ys in
@@ -833,8 +901,8 @@ let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : opt
   | Or -> Some (sbin_or fl c pin xs ys)
   | Xor -> Some (sbin_xor c pin xs ys)
   | Shl -> if fl.nuw || fl.nsw then Some (sbin_shl_fl fl c pin xs ys) else Some (sbin_shl c pin xs ys)
-  | LShr -> if fl.exact then None else Some (sbin_lshr c pin xs ys)
-  | AShr -> if fl.exact then None else Some (sbin_ashr c pin xs ys)
+  | LShr -> if fl.exact then Some (sbin_shr_exact false c pin xs ys) else Some (sbin_lshr c pin xs ys)
+  | AShr -> if fl.exact then Some (sbin_shr_exact true c pin xs ys) else Some (sbin_ashr c pin xs ys)
   | Mul -> Some (sbin_mul fl c pin xs ys)
   | UMax | UMin | SMax | SMin -> Some (sbin_minmax op c pin xs ys)
   | UAddSat -> Some (sbin_uaddsat c pin xs ys)
@@ -866,8 +934,8 @@ let sbin_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (x y:ssca
    | Or -> sbin_or_ok asg fl w c0 pin xs ys
    | Xor -> sbin_xor_ok asg fl w c0 pin xs ys
    | Shl -> if fl.nuw || fl.nsw then sbin_shl_fl_ok asg fl w c0 pin xs ys else sbin_shl_ok asg fl w c0 pin xs ys
-   | LShr -> if fl.exact then () else sbin_lshr_ok asg fl w c0 pin xs ys
-   | AShr -> if fl.exact then () else sbin_ashr_ok asg fl w c0 pin xs ys
+   | LShr -> if fl.exact then sbin_shr_exact_ok asg false fl w c0 pin xs ys else sbin_lshr_ok asg fl w c0 pin xs ys
+   | AShr -> if fl.exact then sbin_shr_exact_ok asg true fl w c0 pin xs ys else sbin_ashr_ok asg fl w c0 pin xs ys
    | Mul -> sbin_mul_ok asg fl w c0 pin xs ys
    | UMax | UMin | SMax | SMin -> sbin_minmax_ok asg op fl w c0 pin xs ys
    | UAddSat -> sbin_uaddsat_ok asg fl w c0 pin xs ys
@@ -877,3 +945,8 @@ let sbin_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (x y:ssca
   match sbin_core op fl c0 pin xs ys with
   | None -> ()
   | Some (c', _) -> ext_trans c c0 c'
+
+(* Every operator is built with every combination of flags: refusing one would be sound, but the
+   checked path would then refuse every function that uses it. *)
+let sbin_some (op:binop) (fl:flags) (c:circuit) (x y:sscalar)
+  : Lemma (Some? (sbin op fl c x y)) = ()

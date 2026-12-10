@@ -72,6 +72,9 @@ type instr =
   (* A CRC instruction (ARMv8 CRC32[C]{B,H,W,X}, x86 SSE4.2 CRC32): the low n bits of b, of type dt,
      go into the low 32 bits of a, of type rt, with the reflected polynomial poly. *)
   | ICrc : dst:nat -> poly:nat -> rt:ty -> a:operand -> dt:ty -> b:operand -> n:nat -> instr
+  (* udiv (signed false, rem false), sdiv, urem, srem on scalars; exact applies to udiv and sdiv.
+     Kept apart from IBin because a division can be undefined, which no IBin operator is. *)
+  | IDiv : dst:nat -> signed:bool -> rem:bool -> exact:bool -> t:ty -> a:operand -> b:operand -> instr
 
 type phi = {
   phi_dst : nat;

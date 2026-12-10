@@ -1,0 +1,12 @@
+OP	W	DIVISOR	DIVIDEND	EXACT	REL
+udiv	8	pow2	input	no	same
+sdiv	32	minus1	input	no	same
+srem	32	minus1	nonneg	no	same
+udiv	64	var_nz	input	no	same
+sdiv	64	var_nz	input	yes	same
+urem	32	var	input	no	same
+udiv	8	minus1	nonneg	yes	same
+sdiv	32	pow2	input	no	same
+srem	16	pow2	input	no	off
+sdiv	64	pow2	aligned	yes	same
+udiv	32	pow2	aligned	yes	same

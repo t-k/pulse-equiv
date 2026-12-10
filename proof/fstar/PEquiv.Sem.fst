@@ -140,6 +140,35 @@ let rec crc_feed (poly:nat) (c:nat) (d:nat) (n:nat) : Tot nat (decreases n) =
 
 let crc_scalar (poly:nat) (n:nat) (a b:nat) : nat = crc_feed poly (a % pow2 32) (b % pow2 n) n
 
+(* Division truncating toward zero: the magnitude of the quotient is the quotient of the
+   magnitudes. On nonnegative operands it is the usual quotient. *)
+let tdiv (x:int) (y:int{y <> 0}) : int =
+  let q = abs x / abs y in
+  if (x < 0) = (y < 0) then q else - q (* tmt:ignore[infix-cmp-boundary] equivalent: q is 0 when x is 0, and y is never 0 *)
+
+(* udiv/sdiv/urem/srem on one lane (LangRef). A poison or zero divisor is immediate UB, and so is
+   a signed division or remainder by -1 of a dividend that is poison or the smallest value (the
+   quotient would not fit). Otherwise a poison dividend gives poison, exact makes a quotient with
+   a nonzero remainder poison, and the remainder has the sign of the dividend. *)
+let div_scalar (signed rem exact:bool) (w:pos) (a b:sval) : res sval =
+  match b with
+  | None -> Bad EUB
+  | Some bv ->
+    let y = if signed then to_signed w bv else wrap w bv in
+    if y = 0 then Bad EUB
+    else if signed && y = -1 && (match a with | None -> true | Some av -> to_signed w av = - pow2 (w - 1))
+    then Bad EUB
+    else
+      (match a with
+       | None -> Ok None
+       | Some av ->
+         let x = if signed then to_signed w av else wrap w av in
+         let q = tdiv x y in
+         let r = x - y * q in
+         if rem then Ok (Some (wrap w r))
+         else if exact && r <> 0 then Ok None
+         else Ok (Some (wrap w q)))
+
 let un_width_ok (op:unop) (w:pos) : bool =
   match op with
   | Bswap -> w % 16 = 0
@@ -536,6 +565,17 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
           | Bad err, _ -> Bad err
           | _, Bad err -> Bad err
           | _ -> Bad EStuck)
+     | _ -> Bad EStuck)
+  | IDiv dst signed rem exact t a b ->
+    (match t with
+     | TInt w ->
+       (match eval_operand e t a, eval_operand e t b with
+        | Ok (VInt x), Ok (VInt y) ->
+          let? r = div_scalar signed rem exact w x y in
+          Ok ((dst, VInt r) :: e, k)
+        | Bad err, _ -> Bad err
+        | _, Bad err -> Bad err
+        | _ -> Bad EStuck)
      | _ -> Bad EStuck)
 
 let rec exec_body (m:memory) (orc:oracle) (e:env) (k:nat) (is:list instr) : Tot (res (env & nat)) (decreases is) =

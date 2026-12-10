@@ -169,6 +169,11 @@ def main():
         os.remove(os.path.join(WORK, old))
     rng = random.Random(20261209)
     targets = corpus()
+    # DIFF_ONLY=<substring of the file path> narrows the run while working on one feature; the
+    # random inputs then differ from a full run's, which draws from one generator in corpus order.
+    only = os.environ.get("DIFF_ONLY")
+    if only:
+        targets = [target for target in targets if only in target[0]]
     prepared, skipped, defined, total, never_defined = [], 0, 0, 0, []
     for index, target in enumerate(targets):
         item = prepare(index, target, rng)

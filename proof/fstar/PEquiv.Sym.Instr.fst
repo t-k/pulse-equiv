@@ -19,6 +19,7 @@ open PEquiv.Sym.Lanes
 open PEquiv.Sym.Ptr
 open PEquiv.Sym.Intr
 open PEquiv.Sym.Crc
+open PEquiv.Sym.Div
 module S = PEquiv.Sem
 
 type sres =
@@ -366,6 +367,13 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
         | None -> None
         | Some (c', r) -> Some (SOk c' ((dst, SInt r) :: e) k (LConst true)))
      | _ -> None)
+  | IDiv dst signed rem exact t a b ->
+    (* The path continues only where the division is defined. *)
+    (match t, seval_operand e t a, seval_operand e t b with
+     | TInt _, Some (SInt x), Some (SInt y) ->
+       let (c', r, g) = sdiv signed rem exact c x y in
+       Some (SOk c' ((dst, SInt r) :: e) k g)
+     | _ -> None)
   | _ -> None     (* load, bitcast, freeze: handled in PEquiv.Sym.Mem *)
 
 let sres_spec (asg:assignment) (m:S.memory) (orc:S.oracle) (c:circuit) (e:senv) (k:nat) (i:instr)
@@ -547,6 +555,20 @@ let sexec_crc_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:c
      | Some (c', _) -> ext_senv asg c c' e)
   | _ -> ()
 
+let sexec_div_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                 (dst:nat) (signed rem exact:bool) (t:ty) (a b:operand)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (IDiv dst signed rem exact t a b)
+                             (sexec_instr sz c e k (IDiv dst signed rem exact t a b))) =
+  seval_operand_ok asg c e t a;
+  seval_operand_ok asg c e t b;
+  match t, seval_operand e t a, seval_operand e t b with
+  | TInt w, Some (SInt x), Some (SInt y) ->
+    sdiv_ok asg signed rem exact w c x y;
+    let (c', _, _) = sdiv signed rem exact c x y in
+    ext_senv asg c c' e
+  | _ -> ()
+
 let sexec_select_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                     (dst:nat) (ct:ty) (cnd:operand) (t:ty) (a b:operand)
   : Lemma (requires senv_ok c e)
@@ -639,4 +661,5 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
   | IFsh dst left t a b z -> sexec_fsh_ok asg m orc sz c e k dst left t a b z
   | ICmp3 dst signed from a b into -> sexec_cmp3_ok asg m orc sz c e k dst signed from a b into
   | ICrc dst poly rt a dt b n -> sexec_crc_ok asg m orc sz c e k dst poly rt a dt b n
+  | IDiv dst signed rem exact t a b -> sexec_div_ok asg m orc sz c e k dst signed rem exact t a b
   | _ -> ()
