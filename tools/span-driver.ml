@@ -14,25 +14,55 @@ let write_dimacs path (f : Z.t list list) =
   close_out oc;
   (nvars, List.length f)
 
+(* Reads an LRAT proof and keeps only the steps the empty clause depends on,
+   walking the hints backwards from it. The result is still a proof in the
+   same order; the verified checker accepts or rejects it on its own, so the
+   trimming is not trusted. *)
 let parse_lrat path =
   let ic = open_in path in
-  let steps = ref [] in
+  let rows = ref [] in
+  let ints toks =
+    let rec split acc = function
+      | "0" :: tl -> (Array.of_list (List.rev acc), tl)
+      | x :: tl -> split (int_of_string x :: acc) tl
+      | [] -> (Array.of_list (List.rev acc), []) in
+    split [] toks in
   (try
      while true do
        let toks = List.filter (fun s -> s <> "") (String.split_on_char ' ' (input_line ic)) in
        match toks with
        | _ :: "d" :: _ | [] -> ()
        | id :: rest ->
-         let rec split acc = function
-           | "0" :: tl -> (List.rev acc, tl)
-           | x :: tl -> split (Z.of_string x :: acc) tl
-           | [] -> (List.rev acc, []) in
-         let (lits, rest) = split [] rest in
-         let (hints, _) = split [] rest in
-         steps := { Kern.id = Z.of_string id; lits; hints } :: !steps
+         let (lits, rest) = ints rest in
+         let (hints, _) = ints rest in
+         rows := (int_of_string id, lits, hints) :: !rows
      done
    with End_of_file -> close_in ic);
-  List.rev !steps
+  let rows = Array.of_list (List.rev !rows) in
+  let n = Array.length rows in
+  let last = let rec go i = if i >= n then n - 1 else (let (_, l, _) = rows.(i) in if l = [||] then i else go (i + 1)) in go 0 in
+  let index = Hashtbl.create (2 * n + 1) in
+  Array.iteri (fun i (id, _, _) -> Hashtbl.replace index id i) rows;
+  let keep = Array.make n false in
+  if last >= 0 then keep.(last) <- true;
+  for i = last downto 0 do
+    if keep.(i) then
+      let (_, _, hints) = rows.(i) in
+      Array.iter (fun h -> match Hashtbl.find_opt index h with
+                           | Some j when j < i -> keep.(j) <- true
+                           | _ -> ()) hints
+  done;
+  let z a = Array.to_list (Array.map Z.of_int a) in
+  let out = ref [] and kept = ref 0 in
+  for i = last downto 0 do
+    if keep.(i) then begin
+      let (id, lits, hints) = rows.(i) in
+      incr kept;
+      out := { Kern.id = Z.of_int id; lits = z lits; hints = z hints } :: !out
+    end
+  done;
+  Printf.printf "  proof: %d steps, %d kept\n%!" n !kept;
+  !out
 
 let parse_model path =
   let ic = open_in path in

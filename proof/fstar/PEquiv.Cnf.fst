@@ -137,13 +137,50 @@ let rec circ_cnf_ok (asg:assignment) (c full:circuit) (f:cnf)
     gate_cnf_ok vs (length tl) g asg below (circ_cnf tl f)
 #pop-options
 
+(* The same two functions with the length passed down, so that the checker
+   runs in linear time; to_cnf uses these. *)
+let wf_n (n:nat) (l:lit) : bool =
+  match l with
+  | LConst _ -> true
+  | LNode id _ -> id < n
+
+let gate_wf_n (n:nat) (gt:gate) : bool =
+  match gt with
+  | GIn _ -> true
+  | GAnd a b -> wf_n n a && wf_n n b
+  | GXor a b -> wf_n n a && wf_n n b
+
+let rec circ_wf_n (c:circuit) (n:nat{n == length c}) : bool =
+  match c with
+  | [] -> true
+  | g :: tl -> gate_wf_n (n - 1) g && circ_wf_n tl (n - 1)
+
+let rec circ_cnf_n (c:circuit) (n:nat{n == length c}) (f:cnf) : cnf =
+  match c with
+  | [] -> f
+  | g :: tl -> gate_cnf (n - 1) g (circ_cnf_n tl (n - 1) f)
+
+let rec circ_wf_n_eq (c:circuit)
+  : Lemma (ensures circ_wf_n c (length c) == circ_wf c) (decreases c) =
+  match c with
+  | [] -> ()
+  | _ :: tl -> circ_wf_n_eq tl
+
+let rec circ_cnf_n_eq (c:circuit) (f:cnf)
+  : Lemma (ensures circ_cnf_n c (length c) f == circ_cnf c f) (decreases c) =
+  match c with
+  | [] -> ()
+  | _ :: tl -> circ_cnf_n_eq tl f
+
 let to_cnf (c:circuit) (out:lit) : option cnf =
-  if circ_wf c && wf c out then Some (circ_cnf c (add [out] [])) else None
+  let n = length c in
+  if circ_wf_n c n && wf_n n out then Some (circ_cnf_n c n (add [out] [])) else None
 
 let to_cnf_point (c:circuit) (out:lit) (asg:assignment)
   : Lemma (requires (match to_cnf c out with | Some f -> cnf_unsat f | None -> False))
           (ensures lval asg c out == false) =
   let vs = eval asg c in
+  circ_wf_n_eq c; circ_cnf_n_eq c (add [out] []);
   circ_cnf_ok asg c c (add [out] []);
   add_ok vs [out] []
 
