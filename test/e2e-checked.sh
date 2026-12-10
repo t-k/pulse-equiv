@@ -48,7 +48,15 @@ if [ -f "$S/tx_agg.arm64.ll" ]; then
   add "mutant sat-limit != spec" "NotEqual (replayed)" "$S/mutant-sat-limit/tx_agg.arm64.ll" "$S/tx_agg_spec.arm64.ll" - \
     FemuTxAggSpec_tx_i64_saturating_add spec_sat_add 0
   add "lying solver, sat-limit" "Unknown (the proof was rejected)" "$S/mutant-sat-limit/tx_agg.arm64.ll" "$S/tx_agg_spec.arm64.ll" \
-    "$ROOT/test/fake-solver-unsat.sh" FemuTxAggSpec_tx_i64_saturating_add spec_sat_add 0
+    "$ROOT/test/fake-solver-unsat.sh" FemuTxAggSpec_tx_i64_saturating_add spec_sat_add 0  # checked_add through its out-parameter; the specs compute in i128.
+  for tag in arm64 x86_64; do
+    add "tx_i64_checked_add fits = spec ($tag)" "Equal (checked)" "$S/tx_agg_impl.$tag.ll" "$S/tx_agg_spec.$tag.ll" - \
+      impl_checked_add_fits spec_add_fits 0
+    add "tx_i64_checked_add out = spec ($tag)" "Equal (checked)" "$S/tx_agg_impl.$tag.ll" "$S/tx_agg_spec.$tag.ll" - \
+      impl_checked_add_out spec_checked_add_out 0
+  done
+  add "mutant fits-boundary != spec" "NotEqual (replayed)" "$S/mutant-fits-boundary/tx_agg_impl.arm64.ll" "$S/tx_agg_spec.arm64.ll" - \
+    impl_checked_add_fits spec_add_fits 0
 fi
 
 # Vector reductions against scalar folds written by hand (4 bytes).

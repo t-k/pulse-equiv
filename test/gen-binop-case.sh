@@ -16,6 +16,7 @@ case "$shape" in
   i8) ty=i8; const=3 ;;
   i32) ty=i32; const=3 ;;
   i64) ty=i64; const=3 ;;
+  i128) ty=i128; const=3 ;;
   v16i8) ty='<16 x i8>'; const='splat (i8 3)'; lanes=16 ;;
   v8i16) ty='<8 x i16>'; const='splat (i16 3)'; lanes=8 ;;
   *) echo "unknown shape $shape" >&2; exit 2 ;;
@@ -67,6 +68,7 @@ emit() { # $1 = mutated|same
     i8) echo '  %o = zext i8 %m to i32' ;;
     i32) echo '  %o = or i32 %m, 0' ;;
     i64) echo '  %o = trunc i64 %m to i32' ;;
+    i128) echo '  %o = trunc i128 %m to i32' ;;
     *)
       echo "  %nz = icmp ne $ty %m, zeroinitializer"
       echo "  %bits = bitcast <$lanes x i1> %nz to i$lanes"

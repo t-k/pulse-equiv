@@ -23,6 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Constants of up to 128 bits (clang's __int128 extension). */
+typedef unsigned __int128 u128;
+
 enum {
   MAX_FILE_BYTES = 4 * 1024 * 1024,
   MAX_TOKENS = 4096,
@@ -31,7 +34,7 @@ enum {
   MAX_ARGS = 8,
   MAX_PHI_INCOMING = 256,
   MAX_SWITCH_CASES = 256,
-  MAX_SCALAR_BITS = 64,
+  MAX_SCALAR_BITS = 128,
   MAX_LANES = 64,
   MAX_CONTRACT_BYTES = 4096
 };
@@ -185,7 +188,7 @@ static const char *ty_name(ty_t ty) {
 typedef struct {
   const char *ref; /* SSA name including '%', or NULL for a constant */
   const char *lit; /* SMT literal when ref == NULL */
-  const uint64_t *lane_value; /* numeric lanes of a constant, lane 0 first */
+  const u128 *lane_value; /* numeric lanes of a constant, lane 0 first */
   uint32_t lane_count;
 } opnd_t;
 
@@ -230,8 +233,8 @@ typedef enum {
 typedef struct {
   bool present;
   uint32_t bits;
-  uint64_t lo;
-  uint64_t hi;
+  u128 lo;
+  u128 hi;
 } range_t;
 
 typedef struct {
@@ -258,7 +261,7 @@ typedef struct {
   const char *target_false;
   int case_count;
   const char **case_value; /* SMT literals */
-  uint64_t *case_number;
+  u128 *case_number;
   const char **case_label;
 } ins_t;
 
@@ -430,12 +433,24 @@ static uint32_t parse_small(cur_t *cur, const char *what) {
   return (uint32_t)strtoul(text, NULL, 10);
 }
 
-static uint64_t mask_bits(uint32_t bits) {
-  return bits == 64 ? UINT64_MAX : ((UINT64_C(1) << bits) - 1);
+static u128 mask_bits(uint32_t bits) {
+  return bits >= 128 ? ~(u128)0 : (((u128)1 << bits) - 1);
+}
+
+/* Decimal text of a 128-bit value (no printf conversion exists for it). */
+static const char *u128_text(u128 value) {
+  char buf[40];
+  int pos = (int)sizeof(buf) - 1;
+  buf[pos] = '\0';
+  do {
+    buf[--pos] = (char)('0' + (int)(value % 10));
+    value /= 10;
+  } while (value != 0);
+  return fmt_text("%s", buf + pos);
 }
 
 /* Parse an integer constant of the given width and reduce it modulo 2^bits. */
-static uint64_t parse_int_const(cur_t *cur, uint32_t bits) {
+static u128 parse_int_const(cur_t *cur, uint32_t bits) {
   const char *text = next_tok(cur);
   if (strcmp(text, "true") == 0 || strcmp(text, "false") == 0) {
     if (bits != 1) {
@@ -445,25 +460,30 @@ static uint64_t parse_int_const(cur_t *cur, uint32_t bits) {
   }
   bool negative = text[0] == '-';
   const char *digits = negative ? text + 1 : text;
-  if (!all_digits(digits) || strlen(digits) > 20) {
+  if (!all_digits(digits) || strlen(digits) > 39) {
     unsupported(cur->line, "expected an integer constant but found '%s'", text);
   }
-  uint64_t value = 0;
+  u128 value = 0;
   for (const char *p = digits; *p != '\0'; p++) {
-    uint64_t digit = (uint64_t)(*p - '0');
-    if (value > (UINT64_MAX - digit) / 10) {
-      unsupported(cur->line, "integer constant '%s' does not fit in 64 bits", text);
+    u128 digit = (u128)(*p - '0');
+    if (value > (~(u128)0 - digit) / 10) {
+      unsupported(cur->line, "integer constant '%s' does not fit in i%u", text, bits);
     }
     value = value * 10 + digit;
   }
+  /* The constant must fit the type, as an unsigned or a negative signed value. */
+  bool fits = negative ? value <= ((u128)1 << (bits - 1)) : value <= mask_bits(bits);
+  if (!fits) {
+    unsupported(cur->line, "integer constant '%s' does not fit in i%u", text, bits);
+  }
   if (negative) {
-    value = (uint64_t)0 - value;
+    value = (u128)0 - value;
   }
   return value & mask_bits(bits);
 }
 
-static const char *bv_lit(uint32_t bits, uint64_t value) {
-  return fmt_text("(_ bv%llu %u)", (unsigned long long)(value & mask_bits(bits)), bits);
+static const char *bv_lit(uint32_t bits, u128 value) {
+  return fmt_text("(_ bv%s %u)", u128_text(value & mask_bits(bits)), bits);
 }
 
 static ty_t parse_int_type(cur_t *cur) {
@@ -515,7 +535,7 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
     unsupported(cur->line, "pointer operand must be a value, found '%s'", text);
   }
   if (ty.kind == TY_INT) {
-    uint64_t *value = arena_alloc(sizeof(uint64_t));
+    u128 *value = arena_alloc(sizeof(u128));
     *value = parse_int_const(cur, ty.bits);
     opnd.lit = bv_lit(ty.bits, *value);
     opnd.lane_value = value;
@@ -524,7 +544,7 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
   }
   ty_t lane_ty = {TY_INT, 1, ty.bits};
   const char **lanes = arena_alloc(sizeof(char *) * ty.lanes);
-  uint64_t *lane_value = arena_alloc(sizeof(uint64_t) * ty.lanes);
+  u128 *lane_value = arena_alloc(sizeof(u128) * ty.lanes);
   opnd.lane_value = lane_value;
   opnd.lane_count = ty.lanes;
   if (accept(cur, "zeroinitializer")) {
@@ -536,7 +556,7 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
     if (!ty_eq(parse_int_type(cur), lane_ty)) {
       unsupported(cur->line, "splat lane type does not match %s", ty_name(ty));
     }
-    uint64_t value = parse_int_const(cur, ty.bits);
+    u128 value = parse_int_const(cur, ty.bits);
     const char *lit = bv_lit(ty.bits, value);
     expect(cur, ")");
     for (uint32_t i = 0; i < ty.lanes; i++) {
@@ -799,11 +819,11 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   if (peek(cur)[0] == '-') {
     unsupported(cur->line, "getelementptr index must be a non-negative constant");
   }
-  uint64_t index = parse_int_const(cur, index_ty.bits);
+  u128 index = parse_int_const(cur, index_ty.bits);
   if (index > MAX_CONTRACT_BYTES) {
     unsupported(cur->line, "getelementptr index is too large");
   }
-  ins->gep_offset = index * (elem.bits / 8);
+  ins->gep_offset = (uint64_t)index * (elem.bits / 8);
   ins->ty = ptr_ty;
 }
 
@@ -975,7 +995,7 @@ static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t re
     expect(cur, "[");
     ins->case_value = arena_alloc(sizeof(char *) * MAX_SWITCH_CASES);
     ins->case_label = arena_alloc(sizeof(char *) * MAX_SWITCH_CASES);
-    ins->case_number = arena_alloc(sizeof(uint64_t) * MAX_SWITCH_CASES);
+    ins->case_number = arena_alloc(sizeof(u128) * MAX_SWITCH_CASES);
     return;
   }
   if (strcmp(peek(cur), "label") == 0) {
@@ -1206,7 +1226,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       if (!ty_eq(parse_int_type(&cur), open_switch->cond_ty)) {
         unsupported(line, "switch case type differs from the condition type");
       }
-      uint64_t case_number = parse_int_const(&cur, open_switch->cond_ty.bits);
+      u128 case_number = parse_int_const(&cur, open_switch->cond_ty.bits);
       open_switch->case_number[open_switch->case_count] = case_number;
       open_switch->case_value[open_switch->case_count] = bv_lit(open_switch->cond_ty.bits, case_number);
       expect(&cur, ",");
@@ -1965,12 +1985,12 @@ static const char *dump_opnd(const dump_t *d, opnd_t opnd, ty_t ty, int line) {
     return fmt_text("(OReg %d)", dump_reg(d, opnd.ref, line));
   }
   if (ty.kind == TY_INT) {
-    return fmt_text("(OInt %llu)", (unsigned long long)opnd.lane_value[0]);
+    return fmt_text("(OInt %s)", u128_text(opnd.lane_value[0]));
   }
   sb_t sb = {0};
   sb_add(&sb, "(OVec [");
   for (uint32_t i = 0; i < opnd.lane_count; i++) {
-    sb_add(&sb, i == 0 ? "%llu" : "; %llu", (unsigned long long)opnd.lane_value[i]);
+    sb_add(&sb, i == 0 ? "%s" : "; %s", u128_text(opnd.lane_value[i]));
   }
   sb_add(&sb, "])");
   return sb_text(&sb);
@@ -1980,7 +2000,7 @@ static const char *dump_range(range_t range) {
   if (!range.present) {
     return "None";
   }
-  return fmt_text("(Some (%llu, %llu))", (unsigned long long)range.lo, (unsigned long long)range.hi);
+  return fmt_text("(Some (%s, %s))", u128_text(range.lo), u128_text(range.hi));
 }
 
 static const char *dump_flags(const ins_t *ins) {
@@ -2064,7 +2084,7 @@ static void dump_terminator(const dump_t *d, const ins_t *ins) {
     sb_add(d->out, "TSwitch %u %s %d [", ins->cond_ty.bits, dump_opnd(d, ins->c, ins->cond_ty, ins->line),
            find_block(fn, ins->target_true, ins->line));
     for (int i = 0; i < ins->case_count; i++) {
-      sb_add(d->out, "%s(%llu, %d)", i == 0 ? "" : "; ", (unsigned long long)ins->case_number[i],
+      sb_add(d->out, "%s(%s, %d)", i == 0 ? "" : "; ", u128_text(ins->case_number[i]),
              find_block(fn, ins->case_label[i], ins->line));
     }
     sb_add(d->out, "]");

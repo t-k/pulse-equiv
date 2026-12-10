@@ -135,13 +135,26 @@ if [ -f "$txagg" ]; then
     echo "FAIL mutant sat-limit: substitution did not change the source"
     fail=$((fail + 1))
   fi
+  # checked_add reports an overflow one step early (a sum of exactly INT64_MAX).
+  mkdir -p "$work/scalar/mutant-fits-boundary"
+  perl -0pe 's/if \(a > 9223372036854775807LL - b\)/if (a >= 9223372036854775807LL - b)/' "$txagg" > "$work/scalar/mutant-fits-boundary/FemuTxAggSpec.c"
+  if cmp -s "$txagg" "$work/scalar/mutant-fits-boundary/FemuTxAggSpec.c"; then
+    echo "FAIL mutant fits-boundary: substitution did not change the source"
+    fail=$((fail + 1))
+  fi
+  gen="$(dirname "$txagg")"
   for t in "$arm" "$x86"; do
     tag=${t%%-*}
     scripts/emit-fn-ir.sh --source "$txagg" --target "$t" --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/tx_agg.$tag.ll"
+    # The wrappers include the extracted source, so the out-parameter disappears at -O2.
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-agg-impl.c --target "$t" --include-dir "$gen" \
+      --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/tx_agg_impl.$tag.ll"
     scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-agg.c --target "$t" -o "$work/scalar/tx_agg_spec.$tag.ll"
   done
   scripts/emit-fn-ir.sh --source "$work/scalar/mutant-sat-limit/FemuTxAggSpec.c" --target "$arm" \
-    --include-dir "$(dirname "$txagg")" --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/mutant-sat-limit/tx_agg.arm64.ll"
+    --include-dir "$gen" --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/mutant-sat-limit/tx_agg.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-agg-impl.c --target "$arm" --include-dir "$work/scalar/mutant-fits-boundary" \
+    --include-dir "$gen" --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/mutant-fits-boundary/tx_agg_impl.arm64.ll"
 else
   echo "SKIP fireemu-fstar scalar specs: $txagg not found"
   skipped=$((skipped + 1))

@@ -71,7 +71,7 @@ define i32 @has_freeze(ptr %0) {
 }
 
 define i32 @wide_int(ptr %0) {
-  %2 = load i128, ptr %0, align 1
+  %2 = load i256, ptr %0, align 1
   ret i32 5
 }
 
@@ -155,9 +155,9 @@ b:
   ret i32 6
 }
 
-define i32 @int_65(ptr %0) {
+define i32 @int_129(ptr %0) {
   %2 = load i8, ptr %0, align 1
-  %3 = zext i8 %2 to i65
+  %3 = zext i8 %2 to i129
   ret i32 5
 }
 

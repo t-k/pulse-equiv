@@ -15,3 +15,5 @@ uadd_sat	v16i8	none	input	straight	same
 usub_sat	i8	none	input	diamond	same
 sadd_sat	i64	none	input	straight	same
 ssub_sat	i64	none	const	straight	mutated
+add	i128	nsw	input	straight	same
+sadd_sat	i128	none	const	diamond	mutated

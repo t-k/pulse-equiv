@@ -52,7 +52,7 @@ unsupported_param_attr	test/fixtures/unsupported.ll:param_deref	test/fixtures/un
 unsupported_variable_gep	test/fixtures/unsupported.ll:variable_gep	test/fixtures/unsupported.ll:ok	16	Unsupported	getelementptr
 unsupported_udiv	test/fixtures/unsupported.ll:has_udiv	test/fixtures/unsupported.ll:ok	16	Unsupported	udiv
 unsupported_load_metadata	test/fixtures/unsupported.ll:load_range_md	test/fixtures/unsupported.ll:ok	16	Unsupported	!range
-unsupported_wide_int	test/fixtures/unsupported.ll:wide_int	test/fixtures/unsupported.ll:ok	16	Unsupported	i128
+unsupported_wide_int	test/fixtures/unsupported.ll:wide_int	test/fixtures/unsupported.ll:ok	16	Unsupported	i256
 unsupported_two_pointers	test/fixtures/unsupported.ll:two_pointers	test/fixtures/unsupported.ll:two_pointers	16	Unsupported	pointer
 unsupported_unreachable	test/fixtures/unsupported.ll:ends_unreachable	test/fixtures/unsupported.ll:ok	16	Unsupported	unreachable
 unsupported_in_b	test/fixtures/unsupported.ll:ok	test/fixtures/unsupported.ll:has_store	16	Unsupported	store
@@ -84,10 +84,10 @@ malformed_missing_terminator	test/fixtures/unsupported.ll:missing_terminator	tes
 malformed_duplicate_label	test/fixtures/unsupported.ll:duplicate_label	test/fixtures/unsupported.ll:ok	16	Unsupported	duplicate
 malformed_duplicate_value	test/fixtures/unsupported.ll:duplicate_value	test/fixtures/unsupported.ll:ok	16	Unsupported	twice
 malformed_duplicate_case	test/fixtures/unsupported.ll:duplicate_case	test/fixtures/unsupported.ll:ok	16	Unsupported	duplicate
-malformed_int_65	test/fixtures/unsupported.ll:int_65	test/fixtures/unsupported.ll:ok	16	Unsupported	i65
+malformed_int_129	test/fixtures/unsupported.ll:int_129	test/fixtures/unsupported.ll:ok	16	Unsupported	i129
 malformed_lanes_65	test/fixtures/unsupported.ll:lanes_65	test/fixtures/unsupported.ll:ok	16	Unsupported	65
 malformed_lanes_0	test/fixtures/unsupported.ll:lanes_0	test/fixtures/unsupported.ll:ok	16	Unsupported	lane
-malformed_const_too_big	test/fixtures/unsupported.ll:const_too_big	test/fixtures/unsupported.ll:ok	16	Unsupported	64
+malformed_const_too_big	test/fixtures/unsupported.ll:const_too_big	test/fixtures/unsupported.ll:ok	16	Unsupported	does not fit in i64
 malformed_phi_from_stranger	test/fixtures/unsupported.ll:phi_from_stranger	test/fixtures/unsupported.ll:ok	16	Unsupported	branch
 malformed_zext_same_width	test/fixtures/unsupported.ll:zext_same_width	test/fixtures/unsupported.ll:ok	16	Unsupported	incompatible
 malformed_trunc_same_width	test/fixtures/unsupported.ll:trunc_same_width	test/fixtures/unsupported.ll:ok	16	Unsupported	incompatible
@@ -128,3 +128,11 @@ unsupported_reduce_width	test/fixtures/unsupported.ll:reduce_wider_result	test/f
 unsupported_gep_variable	test/fixtures/unsupported.ll:gep_variable	test/fixtures/unsupported.ll:gep_variable	16	Unsupported	only supported by the checked path
 unsupported_gep_nuw_only	test/fixtures/unsupported.ll:gep_nuw_only	test/fixtures/unsupported.ll:ok	16	Unsupported	nuw without inbounds
 fastcc_body_accepted	test/fixtures/unsupported.ll:fast_five	test/fixtures/unsupported.ll:ok	16	OracleEqual	-
+const_edge_i8_255	test/fixtures/wide.ll:add_255	test/fixtures/wide.ll:sub_1	16	OracleEqual	-
+const_edge_i8_neg128	test/fixtures/wide.ll:add_neg128	test/fixtures/wide.ll:xor_128	16	OracleEqual	-
+const_edge_i128_top	test/fixtures/wide.ll:add_top128	test/fixtures/wide.ll:xor_top128	16	OracleEqual	-
+const_edge_i128_top_off	test/fixtures/wide.ll:add_top128	test/fixtures/wide.ll:xor_top127	16	NotEqual	-
+const_edge_i128_max	test/fixtures/wide.ll:and_max128	test/fixtures/wide.ll:and_neg1_128	16	OracleEqual	-
+malformed_const_i8_256	test/fixtures/wide.ll:const_i8_256	test/fixtures/wide.ll:add_255	16	Unsupported	does not fit in i8
+malformed_const_i8_neg129	test/fixtures/wide.ll:const_i8_neg129	test/fixtures/wide.ll:add_255	16	Unsupported	does not fit in i8
+malformed_const_i128_2pow128	test/fixtures/wide.ll:const_i128_2pow128	test/fixtures/wide.ll:and_max128	16	Unsupported	does not fit in i128

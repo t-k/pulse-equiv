@@ -33,7 +33,7 @@ The contract is: the single pointer parameter addresses `--bytes N` readable, in
 
 ## Accepted IR
 
-- Types: `i1`..`i64`, fixed vectors of up to 64 lanes, `ptr` (one parameter, constant offsets only).
+- Types: `i1`..`i128`, fixed vectors of up to 64 lanes, `ptr` (one parameter, constant offsets only). A constant must fit its type (as an unsigned or a negative signed value); LLVM would truncate a larger one, the translator refuses it. Span mode keeps live registers of at most 64 bits.
 - Instructions: `add sub mul and or xor shl lshr ashr`, `icmp`, `zext sext trunc bitcast`, `select`, `load` (align 1), `getelementptr` (constant index), `phi`, `freeze`, `llvm.cttz` on scalars, `llvm.{umax,umin,smax,smin}` and `llvm.{uadd,usub,sadd,ssub}.sat` on scalars and integer vectors, `llvm.vector.reduce.{add,and,or,xor,umax,umin,smax,smin}` on integer vectors, `br`, `switch`, `ret`. The checked path (`pequiv fstar`, `tools/check-pair.sh`) also takes functions with integer parameters only, which range over every value of their width; `scripts/emit-fn-ir.sh` compiles a C file for that, and `test/specs/` holds C specifications that replace hand-written SMT formulas (the saturating add of fireemu-fstar against its 128-bit definition is in `test/e2e-checked.sh`).
 - Poison: `nuw nsw exact disjoint nneg samesign`, oversized shifts, `cttz` with zero-is-poison, and `range` on returns, call results and call arguments are all tracked. A poison value is fine as long as it is not observed (an unselected `select` arm, for example).
 - Control flow must be acyclic. clang unrolls the fixed 16-iteration scalar loops at `-O2`.
