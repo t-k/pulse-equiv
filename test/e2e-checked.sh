@@ -253,6 +253,28 @@ else
 fi
 
 # fireemu: CEL four-valued operators and their laws (verification/smt/verify_re2_cel_equiv.smt2, part 3).
+# fireemu-fstar's CEL division guards against test/specs/fireemu-cel-div.c (test/e2e-consumers.sh).
+if [ -f "$S/celdiv_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in div_ok div rem neg_ok neg; do
+      add "femu cel $f = spec ($tag)" "Equal (checked)" "$S/celdiv_impl.$tag.ll" "$S/celdiv_spec.$tag.ll" - "impl_$f" "spec_$f" 0
+    done
+  done
+  add "mutant celdiv-any-minus1 != spec (div_ok)" "NotEqual (replayed)" "$S/mutant-celdiv-any-minus1/celdiv_impl.arm64.ll" "$S/celdiv_spec.arm64.ll" - \
+    impl_div_ok spec_div_ok 0
+  add "mutant celdiv-any-minus1 != spec (div)" "NotEqual (replayed)" "$S/mutant-celdiv-any-minus1/celdiv_impl.arm64.ll" "$S/celdiv_spec.arm64.ll" - \
+    impl_div spec_div 0
+  add "mutant celdiv-no-min != spec (div, undefined)" "NotEqual (replayed)" "$S/mutant-celdiv-no-min/celdiv_impl.arm64.ll" "$S/celdiv_spec.arm64.ll" - \
+    impl_div spec_div 0
+  add "mutant celdiv-no-min != spec (rem, undefined)" "NotEqual (replayed)" "$S/mutant-celdiv-no-min/celdiv_impl.arm64.ll" "$S/celdiv_spec.arm64.ll" - \
+    impl_rem spec_rem 0
+  add "mutant celdiv-neg != spec (neg_ok)" "NotEqual (replayed)" "$S/mutant-celdiv-neg/celdiv_impl.arm64.ll" "$S/celdiv_spec.arm64.ll" - \
+    impl_neg_ok spec_neg_ok 0
+  add "mutant celdiv-neg != spec (neg)" "NotEqual (replayed)" "$S/mutant-celdiv-neg/celdiv_impl.arm64.ll" "$S/celdiv_spec.arm64.ll" - \
+    impl_neg spec_neg 0
+else
+  echo "FAIL: $S/celdiv_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
 if [ -f "$S/cel_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
     for f in or4 and4 not4 laws; do
@@ -451,6 +473,18 @@ add "sdiv by -1 = negation without -2^31" "Equal (checked)" "$V" "$V" - sdiv_m1_
 add "udiv by -1 = (x == max)" "Equal (checked)" "$V" "$V" - udiv_m1 is_max 0
 add "udiv exact by 4 != lshr 2" "NotEqual (replayed)" "$V" "$V" - udiv_exact4 lshr2 0
 add "sdiv exact by 4 of a multiple of 4 = ashr 2" "Equal (checked)" "$V" "$V" - sdiv_exact4_aligned ashr2_aligned 0
+# Structural hashing: both sides share the divider. Run with CaDiCaL's default configuration
+# alone, which answered neither pair within 120 s before the circuits were hashed.
+add "two copies of a 64-bit remainder of magnitudes" "Equal (checked)" "$V" "$V" cadical rem64_abs rem64_abs_copy 0
+add "srem = remainder of magnitudes with the sign of a (i64)" "Equal (checked)" "$V" "$V" cadical srem64_guarded rem64_abs 0
+# Range attributes on call results: poison outside the range.
+add "abs with a range that always holds = abs" "Equal (checked)" "$V" "$V" - abs8_range_all abs8 0
+add "abs = abs with a range that always holds" "Equal (checked)" "$V" "$V" - abs8 abs8_range_all 0
+add "abs with range [0, 100) is poison at 100" "NotEqual (replayed)" "$V" "$V" - abs8_range_100 abs8 0
+add "abs != abs with range [0, 100)" "NotEqual (replayed)" "$V" "$V" - abs8 abs8_range_100 0
+add "range [0, 100) holds on inputs below 100" "Equal (checked)" "$V" "$V" - abs8_small abs8_small_range_100 0
+add "umax(x, 250) with the wrapping range [250, 3)" "Equal (checked)" "$V" "$V" - umax250 umax250_range_wrap 0
+add "umax(x, 250) with the range [250, 255) misses 255" "NotEqual (replayed)" "$V" "$V" - umax250 umax250_range_short 0
 
 # The PICT pairs of verification/pict/intr3.tsv, as `make test` wrote them to build/test.
 # abs with int-min poison on a read value can be poison, which no equal pair may be.
@@ -467,7 +501,7 @@ run_one() {
   IFS=$'\t' read -r name want a b solver fa fb bytes < <(sed -n "${n}p" "$list")
   local got t0
   t0=$(perl -MTime::HiRes=time -e 'printf "%.2f", time')
-  [ "$solver" = - ] && solver=cadical; PEQUIV_SOLVER="$solver" "$ROOT/tools/check-pair.sh" "$a" "$fa" "$b" "$fb" "$bytes" 4000 > "$out/$n.log" 2>&1
+  [ "$solver" = - ] && solver="${PEQUIV_SOLVER:-}"; PEQUIV_SOLVER="$solver" "$ROOT/tools/check-pair.sh" "$a" "$fa" "$b" "$fb" "$bytes" 4000 > "$out/$n.log" 2>&1
   echo "exit status $?" >> "$out/$n.log"
   perl -MTime::HiRes=time -e 'printf "%.2f\t%s\n", time - $ARGV[0], $ARGV[1]' "$t0" "$name" > "$out/$n.time"
   got="$(grep '^verdict:' "$out/$n.log" | sed 's/^verdict: //')"

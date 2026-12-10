@@ -128,8 +128,8 @@ let rec shl_var_ok (asg:assignment) (c:circuit) (xs ss:list lit) (k:nat)
     let sb = b2n (lval asg c s) in
     let t = bval asg c st in
     M.small_mod v m;
-    (if lval asg c s then assert (pow2 k * sb == pow2 k)
-     else begin assert (pow2 k * sb == 0); assert_norm (pow2 0 == 1) end);
+    (if lval asg c s then (assert (sb == 1); M.mul_one_right_is_same (pow2 k))
+     else begin assert (sb == 0); M.mul_zero_right_is_zero (pow2 k); assert_norm (pow2 0 == 1) end);
     assert (bval asg c1 xs1 == (v * pow2 (pow2 k * sb)) % m);
     M.pow2_double_mult k;
     shl_compose v (pow2 k * sb) (pow2 (k + 1) * t) m;

@@ -24,12 +24,20 @@ if [ -n "$stale" ]; then
   echo "check-pair: $CHECKER is older than $stale; run make build/pair-checker" >&2
   exit 4
 fi
-SOLVER="${PEQUIV_SOLVER:-cadical}"
 # CaDiCaL 3 prints only part of the model unless asked for every literal (--modelalllits), and
 # the witness of a NotEqual verdict is read from that model (test/fixtures/witness-model.ll).
-solver_cmd=${SOLVER%% *}
-if [ "$(basename "$solver_cmd")" = cadical ] && "$solver_cmd" --help 2>/dev/null | grep -q -- --modelalllits; then
-  SOLVER="$SOLVER --modelalllits=true"
+all_lits=""
+if cadical --help 2>/dev/null | grep -q -- --modelalllits; then all_lits=" --modelalllits=true"; fi
+if [ -n "${PEQUIV_SOLVER:-}" ]; then
+  SOLVER="$PEQUIV_SOLVER"
+  solver_cmd=${SOLVER%% *}
+  if [ "$(basename "$solver_cmd")" = cadical ]; then SOLVER="$SOLVER$all_lits"; fi
+else
+  # CaDiCaL's default configuration, joined by its --unsat configuration when it has not answered
+  # after PEQUIV_PORTFOLIO_DELAY seconds (tools/solver-portfolio.pl).
+  delay="${PEQUIV_PORTFOLIO_DELAY:-60}"
+  case "$delay" in ''|*[!0-9]*) echo "check-pair: PEQUIV_PORTFOLIO_DELAY must be a number of seconds" >&2; exit 4 ;; esac
+  SOLVER="$ROOT/tools/solver-portfolio.pl $delay 'cadical$all_lits' 'cadical --unsat$all_lits' --"
 fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
 # /bin/bash 3.2 exits 0 when `set -eu` stops at an unset variable and an EXIT trap runs, and

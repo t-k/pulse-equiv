@@ -423,6 +423,40 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's checked integer division, remainder and negation in CEL (femu_cel.h's
+# femu_cel_i64_div_safe and femu_cel_i64_neg_safe, as femu_cel.c uses them) against
+# test/specs/fireemu-cel-div.c, which says when Rust's checked_div/rem/neg fail through the
+# magnitudes of the operands. Replaces verify_re2_cel_equiv.smt2 part 4. Mutants of the header:
+# the division guard without its b == -1 conjunct, without the smallest-dividend check (the
+# division is then undefined), and the negation guard off by one.
+fe_celh=$fe_native/cel/femu_cel.h
+if [ -f "$fe_celh" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  celdiv_inc=(--include-dir "$fe_native/cel" --include-dir "$fe_native/base" --include-dir "$fe_native/io"
+              --include-dir "$fe_native/codec" --include-dir "$fe_native/re2" --include-dir "$fe_native/runtime"
+              --include-dir "$krml_inc")
+  celdiv_mut() { # name perl-substitution
+    mkdir -p "$work/scalar/$1"
+    perl -0pe "$2" "$fe_celh" > "$work/scalar/$1/femu_cel.h"
+    if cmp -s "$fe_celh" "$work/scalar/$1/femu_cel.h"; then
+      echo "FAIL CEL division mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cel-div-impl.c --target "$arm" --include-dir "$work/scalar/$1" \
+      "${celdiv_inc[@]}" -o "$work/scalar/$1/celdiv_impl.arm64.ll"
+  }
+  celdiv_mut mutant-celdiv-any-minus1 's/if \(a == \(-9223372036854775807LL - 1LL\) && b == -1LL\) \{/if (a == (-9223372036854775807LL - 1LL)) {/'
+  celdiv_mut mutant-celdiv-no-min 's/if \(a == \(-9223372036854775807LL - 1LL\) && b == -1LL\) \{\n    return false;\n  \}\n//'
+  celdiv_mut mutant-celdiv-neg 's/return a != \(-9223372036854775807LL - 1LL\);/return a != -9223372036854775807LL;/'
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cel-div-impl.c --target "$t" "${celdiv_inc[@]}" -o "$work/scalar/celdiv_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cel-div.c --target "$t" -o "$work/scalar/celdiv_spec.$tag.ll"
+  done
+else
+  echo "SKIP fireemu-fstar CEL division: $fe_celh not found"
+  skipped=$((skipped + 1))
+fi
+
 # fireemu-fstar's femu_crc32c_update: the shipped arm64 build (__crc32cd, __crc32cb) against the
 # shipped byte loop (-DFEMU_SCALAR_SCANS), on 1, 8 and 9 bytes (test/specs/fireemu-crc.c). Mutants:
 # the byte loop's polynomial off by one bit, and the 8-byte step through the IEEE instruction.

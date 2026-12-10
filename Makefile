@@ -19,6 +19,7 @@ build/pequiv-asan: src/pequiv.c
 test: build/pequiv
 	PEQUIV=build/pequiv test/run-tests.sh
 	test/shell-abort.sh
+	test/solver-portfolio.sh
 
 # The same suite against the ASan+UBSan build.
 test-asan: build/pequiv-asan
@@ -34,7 +35,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.Lemmas Sem.Shift Circuit Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Decode Verdict.Tokens
+FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Decode Verdict.Tokens
 
 FSTAR_CACHE = build/fstar-cache
 FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))

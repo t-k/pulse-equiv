@@ -8,6 +8,7 @@
 module PEquiv.Circuit
 
 open FStar.List.Tot
+open PEquiv.Trie
 
 type lit =
   | LConst : bool -> lit
@@ -18,15 +19,120 @@ type gate =
   | GAnd : lit -> lit -> gate
   | GXor : lit -> lit -> gate
 
+(* The gate with id `id` (the number of gates below it), and the gates below it. *)
+let rec gate_at (gs:list gate) (id:nat{id < length gs}) : Tot gate (decreases gs) =
+  match gs with
+  | g :: tl -> if id = length tl then g else gate_at tl id
+
+let rec below (gs:list gate) (id:nat{id < length gs}) : Tot (list gate) (decreases gs) =
+  match gs with
+  | _ :: tl -> if id = length tl then tl else below tl id
+
+let wf_g (gs:list gate) (l:lit) : bool =
+  match l with
+  | LConst _ -> true
+  | LNode id _ -> id < length gs
+
+(* A literal as a number: node id twice, plus one when negated. The gate tables are keyed by the
+   numbers of a gate's inputs. *)
+let enc (l:lit) : nat =
+  match l with
+  | LConst _ -> 0
+  | LNode id neg -> 2 * id + (if neg then 1 else 0)
+
+(* An entry (ka, kb) -> id of a gate table: the gate with that id is an AND (is_and) or a XOR of
+   the nodes numbered ka and kb, both below it. *)
+let entry (is_and:bool) (gs:list gate) (ka kb id:nat) : bool =
+  id < length gs &&
+  (match gate_at gs id with
+   | GAnd a b -> is_and && LNode? a && LNode? b && enc a = ka && enc b = kb &&
+                 wf_g (below gs id) a && wf_g (below gs id) b
+   | GXor a b -> not is_and && LNode? a && LNode? b && enc a = ka && enc b = kb &&
+                 wf_g (below gs id) a && wf_g (below gs id) b
+   | GIn _ -> false)
+
+let tab_ok (is_and:bool) (t:trie2 nat) (gs:list gate) : prop =
+  forall (ka kb:nat). {:pattern (find2 t ka kb)}
+    (match find2 t ka kb with | None -> True | Some id -> entry is_and gs ka kb id == true)
+
 (* Newest gate first. The id of a gate is the number of gates below it. The
    number of gates is kept next to the list, so that adding a gate takes
    constant time in the extracted checker (computing the length of the list
-   for every new gate made building a circuit quadratic). *)
-type circuit = { gates : list gate; size : n:nat{n == length gates} }
+   for every new gate made building a circuit quadratic).
 
-let empty : circuit = { gates = []; size = 0 }
+   The AND and XOR gates are also kept in tables keyed by their inputs (structural hashing): a
+   gate asked for twice is built once. Two sides that compute the same thing the same way then
+   share their nodes, and the solver has nothing to prove about that part. Without it, CaDiCaL
+   did not show two copies of one 64-bit urem equal within 120 s (Kissat took 0.5 s). *)
+type circuit = {
+  gates : list gate;
+  size : n:nat{n == length gates};
+  ands : t:trie2 nat{tab_ok true t gates};
+  xors : t:trie2 nat{tab_ok false t gates}
+}
 
-let push (c:circuit) (g:gate) : circuit = { gates = g :: c.gates; size = c.size + 1 }
+let tab_empty (is_and:bool) : Lemma (tab_ok is_and Leaf []) = ()
+
+let empty : circuit = tab_empty true; tab_empty false; { gates = []; size = 0; ands = Leaf; xors = Leaf }
+
+let entry_push (is_and:bool) (gs:list gate) (g:gate) (ka kb id:nat)
+  : Lemma (requires entry is_and gs ka kb id) (ensures entry is_and (g :: gs) ka kb id) = ()
+
+let tab_push (is_and:bool) (t:trie2 nat) (gs:list gate) (g:gate)
+  : Lemma (requires tab_ok is_and t gs) (ensures tab_ok is_and t (g :: gs)) =
+  let aux (ka kb:nat)
+    : Lemma (match find2 t ka kb with | None -> True | Some id -> entry is_and (g :: gs) ka kb id == true) =
+    match find2 t ka kb with
+    | None -> ()
+    | Some id -> entry_push is_and gs g ka kb id
+  in
+  FStar.Classical.forall_intro_2 aux
+
+(* A gate that goes into no table (an input). *)
+let push (c:circuit) (g:gate) : circuit =
+  tab_push true c.ands c.gates g; tab_push false c.xors c.gates g;
+  { gates = g :: c.gates; size = c.size + 1; ands = c.ands; xors = c.xors }
+
+let tab_insert (is_and:bool) (t:trie2 nat) (gs:list gate) (a b:lit)
+  : Lemma (requires tab_ok is_and t gs /\ LNode? a /\ LNode? b /\ wf_g gs a /\ wf_g gs b)
+          (ensures (let g = if is_and then GAnd a b else GXor a b in
+                    tab_ok is_and (insert2 t (enc a) (enc b) (length gs)) (g :: gs))) =
+  let g = if is_and then GAnd a b else GXor a b in
+  let t' = insert2 t (enc a) (enc b) (length gs) in
+  let aux (ka kb:nat)
+    : Lemma (match find2 t' ka kb with | None -> True | Some id -> entry is_and (g :: gs) ka kb id == true) =
+    find2_insert2 t (enc a) (enc b) (length gs) ka kb;
+    if ka = enc a && kb = enc b then ()
+    else match find2 t ka kb with
+         | None -> ()
+         | Some id -> entry_push is_and gs g ka kb id
+  in
+  FStar.Classical.forall_intro_2 aux
+
+(* A node below n. Asking wf_g of c.gates instead counts the gates, which made building a
+   circuit quadratic (3.4 s instead of 0.16 s for 34,000 gates). *)
+let node_below (n:nat) (l:lit) : bool =
+  match l with
+  | LConst _ -> false
+  | LNode id _ -> id < n
+
+(* An AND or XOR gate, entered in its table when its inputs are nodes below it. *)
+let push_gate (is_and:bool) (c:circuit) (a b:lit) : circuit =
+  let g = if is_and then GAnd a b else GXor a b in
+  let keep = node_below c.size a && node_below c.size b in
+  if is_and then begin
+    tab_push false c.xors c.gates g;
+    if keep then (tab_insert true c.ands c.gates a b;
+                  { gates = g :: c.gates; size = c.size + 1; ands = insert2 c.ands (enc a) (enc b) c.size; xors = c.xors })
+    else (tab_push true c.ands c.gates g;
+          { gates = g :: c.gates; size = c.size + 1; ands = c.ands; xors = c.xors })
+  end else begin
+    tab_push true c.ands c.gates g;
+    if keep then (tab_insert false c.xors c.gates a b;
+                  { gates = g :: c.gates; size = c.size + 1; ands = c.ands; xors = insert2 c.xors (enc a) (enc b) c.size })
+    else (tab_push false c.xors c.gates g;
+          { gates = g :: c.gates; size = c.size + 1; ands = c.ands; xors = c.xors })
+  end
 
 type assignment = nat -> bool
 
@@ -65,11 +171,6 @@ let rec eval_g_length (asg:assignment) (gs:list gate)
 let eval_length (asg:assignment) (c:circuit)
   : Lemma (length (eval asg c) == c.size) [SMTPat (eval asg c)] =
   eval_g_length asg c.gates
-
-let wf_g (gs:list gate) (l:lit) : bool =
-  match l with
-  | LConst _ -> true
-  | LNode id _ -> id < length gs
 
 let wf (c:circuit) (l:lit) : bool =
   match l with
@@ -114,6 +215,62 @@ let ext_lval (asg:assignment) (c c':circuit) (l:lit)
   : Lemma (requires ext c c' /\ wf c l) (ensures lval asg c' l == lval asg c l) =
   ext_g_lval asg c.gates c'.gates l
 
+(* ---- a gate found in a table ---- *)
+
+let rec below_length (gs:list gate) (id:nat{id < length gs})
+  : Lemma (ensures length (below gs id) == id) (decreases gs) =
+  match gs with
+  | _ :: tl -> if id = length tl then () else below_length tl id
+
+let rec below_ext (gs:list gate) (id:nat{id < length gs})
+  : Lemma (ensures ext_g (below gs id) gs) (decreases gs) =
+  match gs with
+  | _ :: tl -> if id = length tl then () else (below_ext tl id; ext_g_trans (below tl id) tl gs)
+
+(* A node has the value of its gate, computed from the gates below it. *)
+let rec node_at (asg:assignment) (gs:list gate) (id:nat{id < length gs})
+  : Lemma (ensures node_val (eval_g asg gs) id == gate_val asg (eval_g asg (below gs id)) (gate_at gs id))
+          (decreases gs) =
+  match gs with
+  | _ :: tl -> if id = length tl then () else node_at asg tl id
+
+let enc_inj (a b:lit)
+  : Lemma (requires LNode? a /\ LNode? b /\ enc a = enc b) (ensures a == b) = ()
+
+(* The value of an inner literal of the gate `id`, read at the gate and in the whole circuit. *)
+let inner_val (asg:assignment) (gs:list gate) (id:nat{id < length gs}) (a:lit)
+  : Lemma (requires wf_g (below gs id) a)
+          (ensures lit_val (eval_g asg (below gs id)) a == lit_val (eval_g asg gs) a) =
+  below_ext gs id;
+  ext_g_lval asg (below gs id) gs a
+
+(* A table hit for the inputs x and y (as numbers): the node is the gate of x and y. *)
+let hit_ok (asg:assignment) (is_and:bool) (c:circuit) (x y:lit) (id:nat)
+  : Lemma (requires LNode? x /\ LNode? y /\
+                    find2 (if is_and then c.ands else c.xors) (enc x) (enc y) == Some id)
+          (ensures id < c.size /\
+                   node_val (eval asg c) id ==
+                   (if is_and then lval asg c x && lval asg c y else lval asg c x <> lval asg c y)) =
+  let gs = c.gates in
+  assert (entry is_and gs (enc x) (enc y) id);
+  node_at asg gs id;
+  match gate_at gs id with
+  | GAnd a b | GXor a b ->
+    enc_inj a x; enc_inj b y;
+    inner_val asg gs id a; inner_val asg gs id b
+
+let order (a b:lit) : lit & lit = if enc a <= enc b then (a, b) else (b, a)
+
+let plain (l:lit) : lit =
+  match l with
+  | LConst b -> LConst b
+  | LNode id _ -> LNode id false
+
+let neg_of (l:lit) : bool =
+  match l with
+  | LConst _ -> false
+  | LNode _ n -> n
+
 (* ---- single gates, with constant folding ---- *)
 
 let lnot (l:lit) : lit =
@@ -133,8 +290,14 @@ let mk_and (c:circuit) (a b:lit) : circuit & lit =
   | _ ->
     if a = b then (c, a)
     else if a = lnot b then (c, LConst false)
-    else (push c (GAnd a b), LNode c.size false)
+    else
+      let (x, y) = order a b in
+      match find2 c.ands (enc x) (enc y) with
+      | Some id -> (c, LNode id false)
+      | None -> (push_gate true c x y, LNode c.size false)
 
+(* A XOR is kept on the plain nodes, and the negations go to its result: a xor (not b) is the
+   same node as a xor b, negated. *)
 let mk_xor (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> (c, (if x then lnot b else b))
@@ -142,7 +305,12 @@ let mk_xor (c:circuit) (a b:lit) : circuit & lit =
   | _ ->
     if a = b then (c, LConst false)
     else if a = lnot b then (c, LConst true)
-    else (push c (GXor a b), LNode c.size false)
+    else
+      let n = neg_of a <> neg_of b in
+      let (x, y) = order (plain a) (plain b) in
+      match find2 c.xors (enc x) (enc y) with
+      | Some id -> (c, LNode id n)
+      | None -> (push_gate false c x y, LNode c.size n)
 
 let mk_or (c:circuit) (a b:lit) : circuit & lit =
   let (c', r) = mk_and c (lnot a) (lnot b) in
@@ -170,12 +338,30 @@ let mk_in_ok (asg:assignment) (c:circuit) (v:nat)
 let mk_and_ok (asg:assignment) (c:circuit) (a b:lit)
   : Lemma (requires wf c a /\ wf c b)
           (ensures (let (c', r) = mk_and c a b in
-                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a && lval asg c b))) = ()
+                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a && lval asg c b))) =
+  match a, b with
+  | LConst _, _ | _, LConst _ -> ()
+  | _ ->
+    if a = b || a = lnot b then ()
+    else
+      let (x, y) = order a b in
+      match find2 c.ands (enc x) (enc y) with
+      | Some id -> hit_ok asg true c x y id
+      | None -> ()
 
 let mk_xor_ok (asg:assignment) (c:circuit) (a b:lit)
   : Lemma (requires wf c a /\ wf c b)
           (ensures (let (c', r) = mk_xor c a b in
-                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a <> lval asg c b))) = ()
+                    ext c c' /\ wf c' r /\ lval asg c' r == (lval asg c a <> lval asg c b))) =
+  match a, b with
+  | LConst _, _ | _, LConst _ -> ()
+  | _ ->
+    if a = b || a = lnot b then ()
+    else
+      let (x, y) = order (plain a) (plain b) in
+      match find2 c.xors (enc x) (enc y) with
+      | Some id -> hit_ok asg false c x y id
+      | None -> ()
 
 let mk_or_ok (asg:assignment) (c:circuit) (a b:lit)
   : Lemma (requires wf c a /\ wf c b)
@@ -362,6 +548,8 @@ let mk_bop_ok (asg:assignment) (op:bop) (c:circuit) (a b:lit)
   | BOr -> mk_or_ok asg c a b
   | BXor -> mk_xor_ok asg c a b
 
+let split2 (b t:nat) : Lemma (requires b < 2) (ensures (b + 2 * t) % 2 == b /\ (b + 2 * t) / 2 == t) = ()
+
 let rec bop_bits (op:bop) (c:circuit) (xs ys:list lit) : Tot (circuit & list lit) (decreases xs) =
   match xs, ys with
   | x :: xt, y :: yt ->
@@ -388,7 +576,12 @@ let rec bop_bits_ok (asg:assignment) (op:bop) (c:circuit) (xs ys:list lit)
     ext_trans c c1 c2;
     ext_wf c1 c2 r; ext_lval asg c1 c2 r;
     assert (bval asg c xs == b2n (lval asg c x) + 2 * bval asg c xt);
-    assert (bval asg c ys == b2n (lval asg c y) + 2 * bval asg c yt)
+    assert (bval asg c ys == b2n (lval asg c y) + 2 * bval asg c yt);
+    split2 (b2n (lval asg c x)) (bval asg c xt);
+    split2 (b2n (lval asg c y)) (bval asg c yt);
+    assert (PEquiv.Sem.bitwise (bop_fn op) (length xs) (bval asg c xs) (bval asg c ys) ==
+            b2n (bop_fn op (lval asg c x) (lval asg c y)) +
+            2 * PEquiv.Sem.bitwise (bop_fn op) (length xt) (bval asg c xt) (bval asg c yt))
   | _ -> ()
 
 (* ---- complement, subtraction, unsigned comparison ---- *)

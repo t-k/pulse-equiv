@@ -899,6 +899,26 @@ static const char *const reduce_names[] = {"add", "and", "or", "xor", "umax", "u
 static const char *const reduce_fstar[] = {"RAdd", "RAnd", "ROr", "RXor", "RUMax", "RUMin", "RSMax", "RSMin"};
 #define REDUCE_OPS ((int)(sizeof reduce_names / sizeof reduce_names[0]))
 
+/* A range attribute on the result of an intrinsic other than cttz: the result is poison outside
+   the range. It becomes its own step after the call (range_after_call), on scalars only. */
+static void check_call_range(cur_t *cur, const ins_t *ins, const char *callee) {
+  if (!ins->result_range.present) {
+    return;
+  }
+  if (ins->ty.kind != TY_INT || ins->ty.lanes != 1) {
+    unsupported(cur->line, "range attribute on '%s' is only supported on a scalar result", callee);
+  }
+  if (ins->result_range.bits != ins->ty.bits) {
+    unsupported(cur->line, "range attribute width does not match the call type");
+  }
+}
+
+/* True when the instruction is followed by its own range step (PEquiv.IR.IRange): a call with a
+   result range, other than cttz, which carries its ranges itself. */
+static bool range_after_call(const ins_t *ins) {
+  return ins->result_range.present && ins->op != OP_CTTZ;
+}
+
 /* `name` is the callee after "@llvm.vector.reduce.". The result is the lane type. */
 static void parse_reduce(cur_t *cur, ins_t *ins, const char *name) {
   if (ins->result_range.present) {
@@ -949,9 +969,7 @@ static bool parse_intrinsic_binop(cur_t *cur, ins_t *ins, const char *callee) {
     if (strcmp(callee, fmt_text("@llvm.%s.%s", intrinsic_binops[i].name, type_suffix(ins->ty))) != 0) {
       continue;
     }
-    if (ins->result_range.present) {
-      unsupported(cur->line, "range attribute on '%s' is not supported", callee);
-    }
+    check_call_range(cur, ins, callee);
     expect(cur, "(");
     opnd_t args[2];
     for (int k = 0; k < 2; k++) {
@@ -992,9 +1010,7 @@ static bool parse_intrinsic_unop(cur_t *cur, ins_t *ins, const char *callee) {
   if (op < 0) {
     return false;
   }
-  if (ins->result_range.present) {
-    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
-  }
+  check_call_range(cur, ins, callee);
   if (op == 0 && ins->ty.bits % 16 != 0) {
     unsupported(cur->line, "llvm.bswap needs a multiple of 16 bits");
   }
@@ -1026,9 +1042,7 @@ static bool parse_intrinsic_fsh(cur_t *cur, ins_t *ins, const char *callee) {
   if (ins->ty.kind != TY_INT || strcmp(callee + 11, type_suffix(ins->ty)) != 0) {
     unsupported(cur->line, "call to '%s' is not supported (funnel shifts are modelled on scalars only)", callee);
   }
-  if (ins->result_range.present) {
-    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
-  }
+  check_call_range(cur, ins, callee);
   expect(cur, "(");
   opnd_t args[3];
   for (int k = 0; k < 3; k++) {
@@ -1063,9 +1077,7 @@ static bool parse_intrinsic_cmp3(cur_t *cur, ins_t *ins, const char *callee) {
   if (ins->ty.bits < 2) {
     unsupported(cur->line, "the result of '%s' needs at least 2 bits", callee);
   }
-  if (ins->result_range.present) {
-    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
-  }
+  check_call_range(cur, ins, callee);
   expect(cur, "(");
   ty_t src = parse_type(cur);
   if (src.kind != TY_INT || strcmp(callee + 11, fmt_text("i%u.i%u", ins->ty.bits, src.bits)) != 0) {
@@ -1116,9 +1128,7 @@ static bool parse_intrinsic_crc(cur_t *cur, ins_t *ins, const char *callee) {
   if (ins->ty.kind != TY_INT || ins->ty.bits != table[k].crc_bits) {
     unsupported(cur->line, "call to '%s' does not match its result type", callee);
   }
-  if (ins->result_range.present) {
-    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
-  }
+  check_call_range(cur, ins, callee);
   ty_t data = {TY_INT, 1, table[k].data_bits};
   expect(cur, "(");
   if (!ty_eq(parse_type(cur), ins->ty)) {
@@ -2154,6 +2164,8 @@ static void emit_terminator(emit_t *em, const ins_t *ins, int block, const char 
   }
 }
 
+static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reach);
+
 static void emit_block(emit_t *em, int block, const int *order, int position) {
   const fn_t *fn = em->fn;
   const block_t *b = &fn->blocks[block];
@@ -2173,6 +2185,25 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
   em->emitted[block] = true;
   for (int k = 0; k < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
+    if (!range_after_call(ins)) {
+      emit_instr(em, ins, block, reach);
+      continue;
+    }
+    /* The call under a second name, then the result: poison outside the range. '#' cannot occur
+       in an LLVM local name the parser accepts. */
+    ins_t inner = *ins;
+    inner.dst = fmt_text("%s#call", ins->dst);
+    inner.result_range.present = false;
+    emit_instr(em, &inner, block, reach);
+    opnd_t ref = {0};
+    ref.ref = inner.dst;
+    const char *value = val(em, ref, ins->ty, ins->line);
+    emit_def(em, ins, value, fmt_text("(or %s %s)", poi(em, ref), range_violation(ins->result_range, value)));
+  }
+}
+
+static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reach) {
+  {
     if (ins->op == OP_ICMP && ins->src_ty.kind == TY_PTR) {
       unsupported(ins->line, "icmp on pointers is only supported by the checked path (pequiv fstar)");
     }
@@ -2241,7 +2272,8 @@ static void emit_function(const fn_t *fn, const char *side, uint32_t bytes, sb_t
   em.side = side;
   em.bytes = bytes;
   em.out = out;
-  em.values = arena_alloc(sizeof(value_t) * (size_t)(fn->ins_count + fn->arg_count + 1));
+  /* Each instruction defines at most two names (a call with a range also names the call). */
+  em.values = arena_alloc(sizeof(value_t) * (size_t)(2 * fn->ins_count + fn->arg_count + 1));
   em.emitted = arena_alloc(sizeof(bool) * (size_t)fn->block_count);
   check_block_shape(fn);
   if (fn->blocks[0].count == 0) {
@@ -2473,6 +2505,10 @@ static void dump_block(const dump_t *d, int block) {
     }
     sb_add(d->out, "%s\n      ", k == phi_count ? "" : ";");
     dump_body_instr(d, ins);
+    if (range_after_call(ins)) {
+      int dst = dump_reg(d, ins->dst, ins->line);
+      sb_add(d->out, ";\n      IRange %d %s (OReg %d) %s", dst, dump_ty(ins->ty), dst, dump_range(ins->result_range));
+    }
   }
   sb_add(d->out, "];\n    term = ");
   dump_terminator(d, &fn->ins[b->first + b->count - 1]);
@@ -2734,13 +2770,24 @@ static void tok_block(const dump_t *d, int block) {
       tok_opnd(d, ins->incoming[i], ins->ty, ins->line);
     }
   }
-  sb_add(d->out, " %d", b->count - 1 - phi_count);
+  int body = 0;
+  for (int k = phi_count; k + 1 < b->count; k++) {
+    body += range_after_call(&fn->ins[b->first + k]) ? 2 : 1;
+  }
+  sb_add(d->out, " %d", body);
   for (int k = phi_count; k + 1 < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
     if (ins->op == OP_PHI) {
       unsupported(ins->line, "phi after a non-phi instruction");
     }
     tok_body_instr(d, ins);
+    if (range_after_call(ins)) {
+      int dst = dump_reg(d, ins->dst, ins->line);
+      sb_add(d->out, " 16 %d", dst);
+      tok_ty(d->out, ins->ty);
+      sb_add(d->out, " 0 %d", dst);
+      tok_range(d->out, ins->result_range);
+    }
   }
   tok_terminator(d, &fn->ins[b->first + b->count - 1]);
 }

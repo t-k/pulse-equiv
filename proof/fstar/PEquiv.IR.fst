@@ -75,6 +75,10 @@ type instr =
   (* udiv (signed false, rem false), sdiv, urem, srem on scalars; exact applies to udiv and sdiv.
      Kept apart from IBin because a division can be undefined, which no IBin operator is. *)
   | IDiv : dst:nat -> signed:bool -> rem:bool -> exact:bool -> t:ty -> a:operand -> b:operand -> instr
+  (* The range attribute on the result of a call (other than cttz, which carries its own): the
+     lanes of a outside r are poison. The translator writes it right after the call, with the
+     call's register as both dst and a. *)
+  | IRange : dst:nat -> t:ty -> a:operand -> r:range -> instr
 
 type phi = {
   phi_dst : nat;

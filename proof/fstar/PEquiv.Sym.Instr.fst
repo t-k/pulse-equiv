@@ -94,6 +94,17 @@ let scttz_spec (asg:assignment) (zip:bool) (ar rr:range) (w:pos)
   in
   FStar.Classical.forall_intro_2 (fun c0 -> FStar.Classical.move_requires (aux c0))
 
+let srange_spec (asg:assignment) (r:range) (w:pos)
+  : Lemma (f1_spec asg w w (srange r) (S.range_scalar w r)) =
+  let aux (c0:circuit) (x:sscalar)
+    : Lemma (requires sc_wf c0 w x)
+            (ensures (let (c1, y) = srange r c0 x in
+                      ext c0 c1 /\ sc_wf c1 w y /\
+                      sc_val asg c1 y == S.lift1 (S.range_scalar w r) (sc_val asg c0 x))) =
+    srange_ok asg r w c0 x
+  in
+  FStar.Classical.forall_intro_2 (fun c0 -> FStar.Classical.move_requires (aux c0))
+
 (* ---- reductions ---- *)
 
 (* One step of llvm.vector.reduce: the bitwise and additive forms are the
@@ -327,6 +338,14 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
          let (c', rs) = smap1 (scttz zip ar rr) c (slanes va) in
          bind_result c' e k dst (srebuild t rs)
      | None -> None)
+  | IRange dst t a r ->
+    (match seval_operand e t a with
+     | Some va ->
+       if t = TPtr then None
+       else
+         let (c', rs) = smap1 (srange r) c (slanes va) in
+         bind_result c' e k dst (srebuild t rs)
+     | None -> None)
   | IReduce dst op t a ->
     (match t, seval_operand e t a with
      | TVec _ _, Some va ->
@@ -463,6 +482,26 @@ let sexec_cast_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:
       smap1_ok asg wf wt (scast op fl wt) (S.cast_scalar op fl wf wt) c (slanes va);
       let (c', rs) = smap1 (scast op fl wt) c (slanes va) in
       srebuild_ok asg c' into wt rs;
+      ext_senv asg c c' e
+    end
+  | None -> ()
+
+let sexec_range_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                   (dst:nat) (t:ty) (a:operand) (r:range)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (IRange dst t a r)
+                             (sexec_instr sz c e k (IRange dst t a r))) =
+  seval_operand_ok asg c e t a;
+  match seval_operand e t a with
+  | Some va ->
+    if t = TPtr then ()
+    else begin
+      let w = lane_width t in
+      slanes_ok asg c t va;
+      srange_spec asg r w;
+      smap1_ok asg w w (srange r) (S.range_scalar w r) c (slanes va);
+      let (c', rs) = smap1 (srange r) c (slanes va) in
+      srebuild_ok asg c' t w rs;
       ext_senv asg c c' e
     end
   | None -> ()
@@ -656,6 +695,7 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
   | IGep dst inbounds p off -> sexec_gep_ok asg m orc sz c e k dst inbounds p off
   | IGepV dst inbounds nuw p it idx -> sexec_gepv_ok asg m orc sz c e k dst inbounds nuw p it idx
   | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc sz c e k dst t a zip ar rr
+  | IRange dst t a r -> sexec_range_ok asg m orc sz c e k dst t a r
   | IReduce dst op t a -> sexec_reduce_ok asg m orc sz c e k dst op t a
   | IUn dst op t a -> sexec_un_ok asg m orc sz c e k dst op t a
   | IFsh dst left t a b z -> sexec_fsh_ok asg m orc sz c e k dst left t a b z

@@ -144,7 +144,7 @@ unsupported_ptr_icmp_signed	test/fixtures/unsupported.ll:ptr_icmp_signed	test/fi
 unsupported_ptr_icmp_samesign	test/fixtures/unsupported.ll:ptr_icmp_samesign	test/fixtures/unsupported.ll:ok	16	Unsupported	signed or samesign icmp on pointers
 unsupported_ptr_phi_unchecked	test/fixtures/unsupported.ll:ptr_phi	test/fixtures/unsupported.ll:ok	16	Unsupported	a phi of pointers is only supported by the checked path
 unsupported_bswap_i8	test/fixtures/unsupported.ll:bswap_i8	test/fixtures/unsupported.ll:ok	16	Unsupported	llvm.bswap needs a multiple of 16 bits
-unsupported_ctpop_range	test/fixtures/unsupported.ll:ctpop_range	test/fixtures/unsupported.ll:ok	16	Unsupported	range attribute on '@llvm.ctpop.i32' is not supported
+unsupported_ctpop_range	test/fixtures/unsupported.ll:ctpop_range	test/fixtures/unsupported.ll:ok	16	Unsupported	range attribute on '@llvm.ctpop.v4i32' is only supported on a scalar result
 unsupported_fshl_vector	test/fixtures/unsupported.ll:fshl_vector	test/fixtures/unsupported.ll:ok	16	Unsupported	funnel shifts are modelled on scalars only
 unsupported_ucmp_i1	test/fixtures/unsupported.ll:ucmp_i1	test/fixtures/unsupported.ll:ok	16	Unsupported	needs at least 2 bits
 unsupported_ucmp_suffix	test/fixtures/unsupported.ll:ucmp_wrong_suffix	test/fixtures/unsupported.ll:ok	16	Unsupported	does not match its argument and result types
@@ -171,3 +171,6 @@ div_read_sdiv16	test/fixtures/div.ll:buf_sdiv16	test/fixtures/div.ll:buf_sdiv16	
 div_read_srem16	test/fixtures/div.ll:buf_srem16	test/fixtures/div.ll:buf_srem16	16	UndefinedA	-
 div_read_sdiv_m1_i8	test/fixtures/div.ll:buf_sdiv_m1_i8	test/fixtures/div.ll:buf_sdiv_m1_i8	16	UndefinedA	-
 div_read_srem_m1_i8	test/fixtures/div.ll:buf_srem_m1_i8	test/fixtures/div.ll:buf_srem_m1_i8	16	UndefinedA	-
+call_range_violated	test/fixtures/div.ll:buf_abs8_range_100	test/fixtures/div.ll:buf_abs8	16	UndefinedA	-
+call_range_respected	test/fixtures/div.ll:buf_abs8_range_all	test/fixtures/div.ll:buf_abs8	16	OracleEqual	-
+call_range_poison_in_b	test/fixtures/div.ll:buf_abs8	test/fixtures/div.ll:buf_abs8_range_100	16	UndefinedB	-

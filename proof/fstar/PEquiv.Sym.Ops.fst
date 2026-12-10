@@ -193,6 +193,24 @@ let range_viol_ok (asg:assignment) (r:range) (w:pos) (c:circuit) (xs:list lit)
     lnot_ok asg c2 inside;
     ext_trans c c1 c2
 
+(* The range attribute of a call result on one lane: poison outside the range. *)
+let srange (r:range) (c:circuit) (x:sscalar) : circuit & sscalar =
+  let (c1, bad) = range_viol r c x.bits in
+  finish c1 x.poison bad x.bits
+
+let srange_ok (asg:assignment) (r:range) (w:pos) (c:circuit) (x:sscalar)
+  : Lemma (requires sc_wf c w x)
+          (ensures (let (c', y) = srange r c x in
+                    ext c c' /\ sc_wf c' w y /\
+                    sc_val asg c' y == S.lift1 (S.range_scalar w r) (sc_val asg c x))) =
+  range_viol_ok asg r w c x.bits;
+  let (c1, bad) = range_viol r c x.bits in
+  ext_wf c c1 x.poison; ext_lval asg c c1 x.poison;
+  ext_wfs c c1 x.bits; ext_bval asg c c1 x.bits;
+  finish_ok asg c1 w x.poison bad x.bits;
+  let (c2, _) = finish c1 x.poison bad x.bits in
+  ext_trans c c1 c2
+
 (* ---- cttz ---- *)
 
 let scttz (zero_is_poison:bool) (arg_range res_range:range) (c:circuit) (x:sscalar) : circuit & sscalar =

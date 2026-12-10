@@ -2148,3 +2148,14 @@ let _ = assert_norm (run (f_poison (TBr 7)) [] orc0 2 a255 == Stuck)
 let f_ranged : func = { f_load with ret_range = Some (0, 8) }
 let _ = assert_norm (run f_ranged [5; 6] orc0 1 ptr0 == Ret (VInt (Some 7)))
 let _ = assert_norm (run f_ranged [5; 7] orc0 1 ptr0 == Ret (VInt None))
+
+(* The range attribute of a call result: a wrapping range keeps the values from lo up through the
+   top and from 0 below hi; everything else is poison, and poison stays poison. *)
+let _ = assert_norm (range_scalar 64 (Some (0, 9223372036854775809)) 9223372036854775808 == Some 9223372036854775808)
+let _ = assert_norm (range_scalar 64 (Some (0, 9223372036854775809)) 9223372036854775809 == None)
+let _ = assert_norm (range_scalar 8 (Some (250, 3)) 255 == Some 255)
+let _ = assert_norm (range_scalar 8 (Some (250, 3)) 2 == Some 2)
+let _ = assert_norm (range_scalar 8 (Some (250, 3)) 3 == None)
+let _ = assert_norm (range_scalar 8 (Some (250, 3)) 249 == None)
+let _ = assert_norm (range_scalar 8 None 77 == Some 77)
+let _ = assert_norm (lift1 (range_scalar 8 (Some (0, 3))) None == None)

@@ -187,6 +187,9 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
     let? sg = bool_ r in let? rm = bool_ (snd sg) in let? ex = bool_ (snd rm) in
     let? t = ty_ (snd ex) in let? a = operand_ fuel (snd t) in let? b = operand_ fuel (snd a) in
     Some (IDiv dst (fst sg) (fst rm) (fst ex) (fst t) (fst a) (fst b), snd b)
+  | 16 ->
+    let? t = ty_ r in let? a = operand_ fuel (snd t) in let? rg = range_ (snd a) in
+    Some (IRange dst (fst t) (fst a) (fst rg), snd rg)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

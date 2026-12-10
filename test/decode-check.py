@@ -69,7 +69,8 @@ let forms : func = {
         IFsh 16 false (TInt 8) (OReg 0) (OReg 3) (OInt 3);
         ICmp3 17 true (TInt 8) (OReg 0) (OReg 3) (TInt 2);
         ICrc 19 2197175160 (TInt 32) (OReg 0) (TInt 8) (OReg 3) 8;
-        IDiv 20 true false true (TInt 8) (OReg 0) (OInt 3)];
+        IDiv 20 true false true (TInt 8) (OReg 0) (OInt 3);
+        IRange 21 (TInt 8) (OReg 0) (Some (1, 9))];
       term = TSwitch 8 (OReg 0) 1 [(2, 1); (5, 2)] };
     { phis = [{ phi_dst = 18; phi_ty = TInt 8; phi_in = [(0, OReg 3); (0, OInt 9)] }];
       body = [];
@@ -82,7 +83,7 @@ let forms_tokens : list nat = [
   1; 1; 5;
   4;
   0;
-  17;
+  18;
   0; 3; 2; 1; 1; 1; 1; 1; 1; 0; 8; 0; 0; 1; 7;
   1; 4; 9; 0; 0; 0; 0; 0; 0; 0; 8; 0; 3; 3;
   2; 5; 2; 1; 0; 0; 0; 0; 0; 0; 8; 0; 3; 0; 4;
@@ -100,6 +101,7 @@ let forms_tokens : list nat = [
   13; 17; 1; 0; 8; 0; 0; 0; 3; 0; 2;
   14; 19; 2197175160; 0; 32; 0; 0; 0; 8; 0; 3; 8;
   15; 20; 1; 0; 1; 0; 8; 0; 0; 1; 3;
+  16; 21; 0; 8; 0; 0; 1; 1; 9;
   3; 8; 0; 0; 1; 2; 2; 1; 5; 2;
   1; 18; 0; 8; 2; 0; 0; 3; 0; 1; 9;
   0;
@@ -127,7 +129,8 @@ let _ = assert_norm (D.operand_ 1 [4] = None)
 let _ = assert_norm (D.operand_ 1 [3] = Some (OPoison, []))
 let _ = assert_norm (D.operand_ 1 [2; 2; 5] = None)
 let _ = assert_norm (D.range_ [2] = None)
-let _ = assert_norm (D.instr_ 5 [16; 0] = None)
+let _ = assert_norm (D.instr_ 5 [17; 0] = None)
+let _ = assert_norm (D.instr_ 5 [16; 0; 0; 8; 0; 0; 2] = None)
 let _ = assert_norm (D.instr_ 5 [15; 0; 1; 0; 2; 0; 8; 0; 0; 1; 3] = None)
 let _ = assert_norm (D.instr_ 5 [14; 0; 7; 0; 32; 0; 0; 0; 8; 0; 3] = None)
 let _ = assert_norm (D.terminator_ 5 [4] = None)

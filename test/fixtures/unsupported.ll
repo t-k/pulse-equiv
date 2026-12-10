@@ -339,10 +339,12 @@ define i32 @bswap_i8(ptr %0) {
   ret i32 %4
 }
 
+; A range attribute is taken on scalar call results only.
 define i32 @ctpop_range(ptr %0) {
-  %2 = load i32, ptr %0, align 1
-  %3 = call range(i32 0, 33) i32 @llvm.ctpop.i32(i32 %2)
-  ret i32 %3
+  %2 = load <4 x i32>, ptr %0, align 1
+  %3 = call range(i32 0, 33) <4 x i32> @llvm.ctpop.v4i32(<4 x i32> %2)
+  %4 = extractelement <4 x i32> %3, i64 0
+  ret i32 %4
 }
 
 define i32 @fshl_vector(ptr %0) {
@@ -382,3 +384,5 @@ define i64 @crc_bad_result(i64 %0, i64 %1) {
   %3 = call i64 @llvm.aarch64.crc32cx(i64 %0, i64 %1)
   ret i64 %3
 }
+
+declare <4 x i32> @llvm.ctpop.v4i32(<4 x i32>)

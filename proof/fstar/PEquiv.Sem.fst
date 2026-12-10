@@ -207,6 +207,9 @@ let in_range (w:pos) (r:range) (x:nat) : bool =
   | None -> true
   | Some (lo, hi) -> wrap w (x - lo) < wrap w (hi - lo)
 
+let range_scalar (w:pos) (r:range) (a:nat) : sval =
+  if in_range w r a then Some a else None
+
 let cttz_scalar (w:pos) (zero_is_poison:bool) (arg_range res_range:range) (a:nat) : sval =
   if (a % pow2 w = 0 && zero_is_poison) || not (in_range w arg_range a) then None
   else
@@ -510,6 +513,11 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let? (w, xs) = lanes_res t va in
     let? r = rebuild t (map (lift1 (cttz_scalar w zero_is_poison arg_range res_range)) xs) in
     Ok ((dst, r) :: e, k)
+  | IRange dst t a r ->
+    let? va = eval_operand e t a in
+    let? (w, xs) = lanes_res t va in
+    let? v = rebuild t (map (lift1 (range_scalar w r)) xs) in
+    Ok ((dst, v) :: e, k)
   | IFreeze dst t a ->
     let? va = eval_operand e t a in
     let? (w, xs) = lanes_res t va in

@@ -415,3 +415,138 @@ define i32 @buf_srem_m1_i8(ptr %0) {
   %z = sext i8 %r to i32
   ret i32 %z
 }
+
+; ---- the same divider on both sides (structural hashing) ----
+; Two copies of one function, and srem against the remainder of the absolute values (as clang
+; writes a specification that computes with magnitudes, range attributes included). Without
+; structural hashing CaDiCaL answered neither within 120 s; with it, both sides share the divider.
+
+declare i64 @llvm.abs.i64(i64, i1)
+declare i8 @llvm.abs.i8(i8, i1)
+
+define i64 @srem64_guarded(i64 %a, i64 %b) {
+  %z = icmp eq i64 %b, 0
+  br i1 %z, label %out, label %t
+t:
+  %m = icmp eq i64 %a, -9223372036854775808
+  %n = icmp eq i64 %b, -1
+  %mn = and i1 %m, %n
+  br i1 %mn, label %out, label %d
+d:
+  %r = srem i64 %a, %b
+  br label %out
+out:
+  %v = phi i64 [ 0, %0 ], [ 0, %t ], [ %r, %d ]
+  ret i64 %v
+}
+
+define i64 @rem64_abs(i64 %a, i64 %b) {
+  %z = icmp eq i64 %b, 0
+  br i1 %z, label %out, label %d
+d:
+  %x = call range(i64 0, -9223372036854775807) i64 @llvm.abs.i64(i64 %a, i1 false)
+  %y = call range(i64 0, -9223372036854775807) i64 @llvm.abs.i64(i64 %b, i1 false)
+  %r = urem i64 %x, %y
+  %s = icmp slt i64 %a, 0
+  %ng = sub i64 0, %r
+  %res = select i1 %s, i64 %ng, i64 %r
+  br label %out
+out:
+  %v = phi i64 [ 0, %0 ], [ %res, %d ]
+  ret i64 %v
+}
+
+define i64 @rem64_abs_copy(i64 %a, i64 %b) {
+  %z = icmp eq i64 %b, 0
+  br i1 %z, label %out, label %d
+d:
+  %x = call range(i64 0, -9223372036854775807) i64 @llvm.abs.i64(i64 %a, i1 false)
+  %y = call range(i64 0, -9223372036854775807) i64 @llvm.abs.i64(i64 %b, i1 false)
+  %r = urem i64 %x, %y
+  %s = icmp slt i64 %a, 0
+  %ng = sub i64 0, %r
+  %res = select i1 %s, i64 %ng, i64 %r
+  br label %out
+out:
+  %v = phi i64 [ 0, %0 ], [ %res, %d ]
+  ret i64 %v
+}
+
+; ---- range attributes on call results ----
+; abs(x, false) lies in [0, 128] as an unsigned i8; range(0, -127) is [0, 129) and holds always.
+
+define i8 @abs8(i8 %x) {
+  %r = call i8 @llvm.abs.i8(i8 %x, i1 false)
+  ret i8 %r
+}
+
+define i8 @abs8_range_all(i8 %x) {
+  %r = call range(i8 0, -127) i8 @llvm.abs.i8(i8 %x, i1 false)
+  ret i8 %r
+}
+
+; [0, 100): poison for |x| >= 100.
+define i8 @abs8_range_100(i8 %x) {
+  %r = call range(i8 0, 100) i8 @llvm.abs.i8(i8 %x, i1 false)
+  ret i8 %r
+}
+
+; The same with the input kept below 100 in magnitude: the range holds again.
+define i8 @abs8_small(i8 %x) {
+  %lo = icmp sgt i8 %x, -100
+  %hi = icmp slt i8 %x, 100
+  %in = and i1 %lo, %hi
+  %c = select i1 %in, i8 %x, i8 0
+  %r = call i8 @llvm.abs.i8(i8 %c, i1 false)
+  ret i8 %r
+}
+
+define i8 @abs8_small_range_100(i8 %x) {
+  %lo = icmp sgt i8 %x, -100
+  %hi = icmp slt i8 %x, 100
+  %in = and i1 %lo, %hi
+  %c = select i1 %in, i8 %x, i8 0
+  %r = call range(i8 0, 100) i8 @llvm.abs.i8(i8 %c, i1 false)
+  ret i8 %r
+}
+
+; A wrapping range [250, 3): 250..255 and 0..2. umax(x, 250) always lies in it.
+declare i8 @llvm.umax.i8(i8, i8)
+
+define i8 @umax250(i8 %x) {
+  %r = call i8 @llvm.umax.i8(i8 %x, i8 250)
+  ret i8 %r
+}
+
+define i8 @umax250_range_wrap(i8 %x) {
+  %r = call range(i8 -6, 3) i8 @llvm.umax.i8(i8 %x, i8 250)
+  ret i8 %r
+}
+
+; [250, 255) leaves out 255, which umax(255, 250) is.
+define i8 @umax250_range_short(i8 %x) {
+  %r = call range(i8 -6, -1) i8 @llvm.umax.i8(i8 %x, i8 250)
+  ret i8 %r
+}
+
+; For the SMT path: the same on a read byte.
+define i32 @buf_abs8_range_100(ptr %0) {
+  %a = load i8, ptr %0, align 1
+  %r = call range(i8 0, 100) i8 @llvm.abs.i8(i8 %a, i1 false)
+  %z = zext i8 %r to i32
+  ret i32 %z
+}
+
+define i32 @buf_abs8(ptr %0) {
+  %a = load i8, ptr %0, align 1
+  %r = call i8 @llvm.abs.i8(i8 %a, i1 false)
+  %z = zext i8 %r to i32
+  ret i32 %z
+}
+
+define i32 @buf_abs8_range_all(ptr %0) {
+  %a = load i8, ptr %0, align 1
+  %r = call range(i8 0, -127) i8 @llvm.abs.i8(i8 %a, i1 false)
+  %z = zext i8 %r to i32
+  ret i32 %z
+}
