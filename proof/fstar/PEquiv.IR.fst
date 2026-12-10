@@ -50,6 +50,9 @@ type instr =
   | ILoad : dst:nat -> t:ty -> p:operand -> instr
   (* Constant non-negative byte offset from a pointer. *)
   | IGep : dst:nat -> inbounds:bool -> p:operand -> off:nat -> instr
+  (* Byte offset given by an integer operand of type it, read as signed
+     (getelementptr i8 with a variable index). *)
+  | IGepV : dst:nat -> inbounds:bool -> nuw:bool -> p:operand -> it:ty -> idx:operand -> instr
   | ICttz : dst:nat -> t:ty -> a:operand -> zero_is_poison:bool -> arg_range:range -> res_range:range -> instr
   | IFreeze : dst:nat -> t:ty -> a:operand -> instr
   (* Folds the lanes of a vector of type t into one scalar of the lane width. *)

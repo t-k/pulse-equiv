@@ -1,6 +1,4 @@
-(* The miter of two symbolic runs and the theorem that gives a verdict its
-   meaning: if no assignment makes the miter literal true, the two functions
-   are equivalent in the sense of PEquiv.Equiv. *)
+(* The miter built from the merging executor, and its soundness theorem. *)
 module PEquiv.Miter
 
 open FStar.List.Tot
@@ -10,365 +8,210 @@ open PEquiv.Circuit.Word
 open PEquiv.Sym.Scalar
 open PEquiv.Sym.Value
 open PEquiv.Sym.Mem
-open PEquiv.Sym.Run
-open PEquiv.Check
+open PEquiv.Sym.Front
+open PEquiv.Inputs
 module S = PEquiv.Sem
 module E = PEquiv.Equiv
-module M = FStar.Math.Lemmas
+module L = PEquiv.Sem.Lemmas
 
-(* ---- from a tree to "did not return a defined value" and the value ---- *)
-
-let good (o:S.outcome) : bool =
-  match o with
-  | S.Ret (S.VInt (Some _)) -> true
-  | _ -> false
-
-let ret_num (o:S.outcome) : nat =
-  match o with
-  | S.Ret (S.VInt (Some x)) -> x
-  | _ -> 0
-
-let good_eq (a b:S.outcome)
-  : Lemma (requires good a /\ good b /\ ret_num a == ret_num b) (ensures a == b) =
-  match a, b with
-  | S.Ret (S.VInt (Some _)), S.Ret (S.VInt (Some _)) -> ()
-
-let rec tree_fail (c:circuit) (t:stree) : Tot (circuit & lit) (decreases t) =
-  match t with
-  | TRetS x -> (c, x.poison)
-  | TUB | TTimeout -> (c, LConst true)
-  | TIte l a b ->
-    let (c1, fa) = tree_fail c a in
-    let (c2, fb) = tree_fail c1 b in
-    mk_mux c2 l fa fb
-
-let rec tree_fail_ok (asg:assignment) (c:circuit) (t:stree)
-  : Lemma (requires tree_ok c t)
-          (ensures (let (c', r) = tree_fail c t in
-                    ext c c' /\ wf c' r /\ lval asg c' r == not (good (tree_val asg c t))))
-          (decreases t) =
-  match t with
-  | TRetS _ | TUB | TTimeout -> ()
-  | TIte l a b ->
-    tree_fail_ok asg c a;
-    let (c1, fa) = tree_fail c a in
-    ext_tree asg c c1 b;
-    tree_fail_ok asg c1 b;
-    let (c2, fb) = tree_fail c1 b in
-    ext_wf c1 c2 fa; ext_lval asg c1 c2 fa;
-    ext_trans c c1 c2;
-    ext_wf c c2 l; ext_lval asg c c2 l;
-    mk_mux_ok asg c2 l fa fb;
-    let (c3, _) = mk_mux c2 l fa fb in
-    ext_trans c c2 c3
-
-let rec tree_bits (w:nat) (c:circuit) (t:stree) : Tot (option (circuit & list lit)) (decreases t) =
-  match t with
-  | TRetS x -> if length x.bits = w then Some (c, x.bits) else None
-  | TUB | TTimeout -> Some (c, zeros w)
-  | TIte l a b ->
-    match tree_bits w c a with
-    | None -> None
-    | Some (c1, xa) ->
-      match tree_bits w c1 b with
+(* Whether some leaf returns a defined value, and that value. *)
+let rec leaves_fold (w:nat) (c:circuit) (ls:list leaf)
+  : Tot (option (circuit & lit & list lit)) (decreases ls) =
+  match ls with
+  | [] -> Some (c, LConst false, zeros w)
+  | (g, x) :: tl ->
+    if length x.bits <> w then None
+    else
+      match leaves_fold w c tl with
       | None -> None
-      | Some (c2, xb) -> Some (mux_bits c2 l xa xb)
+      | Some (c1, any, bits) ->
+        let (c2, here) = mk_and c1 g (lnot x.poison) in
+        let (c3, bits') = mux_bits c2 here x.bits bits in
+        let (c4, any') = mk_or c3 here any in
+        Some (c4, any', bits')
 
-let rec tree_bits_ok (asg:assignment) (w:nat) (c:circuit) (t:stree)
-  : Lemma (requires tree_ok c t)
-          (ensures (match tree_bits w c t with
+#push-options "--z3rlimit 150"
+let rec leaves_fold_ok (asg:assignment) (x:ctx) (w:nat) (c:circuit) (ls:list leaf)
+  : Lemma (requires leaves_ok asg x c ls)
+          (ensures (match leaves_fold w c ls with
                     | None -> True
-                    | Some (c', bs) ->
-                      ext c c' /\ wfs c' bs /\ length bs == w /\
-                      (good (tree_val asg c t) ==> bval asg c' bs == ret_num (tree_val asg c t))))
-          (decreases t) =
-  match t with
-  | TRetS _ -> ()
-  | TUB | TTimeout -> zeros_ok asg c w
-  | TIte l a b ->
-    tree_bits_ok asg w c a;
-    match tree_bits w c a with
-    | None -> ()
-    | Some (c1, xa) ->
-      ext_tree asg c c1 b;
-      tree_bits_ok asg w c1 b;
-      match tree_bits w c1 b with
+                    | Some (c', any, bits) ->
+                      ext c c' /\ wf c' any /\ wfs c' bits /\ length bits == w /\
+                      (lval asg c' any ==>
+                         L.reaches x.f x.m x.orc x.args (S.Ret (S.VInt (Some (bval asg c' bits)))))))
+          (decreases ls) =
+  match ls with
+  | [] -> zeros_ok asg c w
+  | (g, sx) :: tl ->
+    if length sx.bits <> w then ()
+    else begin
+      leaves_fold_ok asg x w c tl;
+      match leaves_fold w c tl with
       | None -> ()
-      | Some (c2, xb) ->
-        ext_wfs c1 c2 xa; ext_bval asg c1 c2 xa;
-        ext_trans c c1 c2;
-        ext_wf c c2 l; ext_lval asg c c2 l;
-        mux_bits_ok asg c2 l xa xb;
-        let (c3, _) = mux_bits c2 l xa xb in
-        ext_trans c c2 c3
-
-let rec leaf_width (t:stree) : option nat =
-  match t with
-  | TRetS x -> Some (length x.bits)
-  | TUB | TTimeout -> None
-  | TIte _ a b -> (match leaf_width a with | Some w -> Some w | None -> leaf_width b)
-
-(* True when either side fails to return a defined value or the values differ. *)
-let differ (c:circuit) (ta tb:stree) : option (circuit & lit) =
-  let w = (match leaf_width ta with | Some w -> w | None -> 0) in
-  let (c1, bada) = tree_fail c ta in
-  let (c2, badb) = tree_fail c1 tb in
-  match tree_bits w c2 ta with
-  | None -> None
-  | Some (c3, xa) ->
-    match tree_bits w c3 tb with
-    | None -> None
-    | Some (c4, xb) ->
-      let (c5, same) = eq_bits c4 xa xb in
-      let (c6, bad) = mk_or c5 bada badb in
-      Some (mk_or c6 bad (lnot same))
-
-#push-options "--z3rlimit 80"
-let differ_ok (asg:assignment) (c:circuit) (ta tb:stree)
-  : Lemma (requires tree_ok c ta /\ tree_ok c tb)
-          (ensures (match differ c ta tb with
-                    | None -> True
-                    | Some (c', bad) ->
-                      wf c' bad /\
-                      (lval asg c' bad == false ==>
-                         good (tree_val asg c ta) /\ tree_val asg c ta == tree_val asg c tb))) =
-  let w = (match leaf_width ta with | Some w -> w | None -> 0) in
-  tree_fail_ok asg c ta;
-  let (c1, bada) = tree_fail c ta in
-  ext_tree asg c c1 tb; ext_tree asg c c1 ta;
-  tree_fail_ok asg c1 tb;
-  let (c2, badb) = tree_fail c1 tb in
-  ext_tree asg c1 c2 ta; ext_tree asg c1 c2 tb;
-  ext_wf c1 c2 bada; ext_lval asg c1 c2 bada;
-  tree_bits_ok asg w c2 ta;
-  match tree_bits w c2 ta with
-  | None -> ()
-  | Some (c3, xa) ->
-    ext_tree asg c2 c3 tb;
-    tree_bits_ok asg w c3 tb;
-    match tree_bits w c3 tb with
-    | None -> ()
-    | Some (c4, xb) ->
-      ext_wfs c3 c4 xa; ext_bval asg c3 c4 xa;
-      eq_bits_ok asg c4 xa xb;
-      let (c5, same) = eq_bits c4 xa xb in
-      ext_trans c2 c3 c4; ext_trans c2 c4 c5;
-      ext_wf c2 c5 bada; ext_lval asg c2 c5 bada;
-      ext_wf c2 c5 badb; ext_lval asg c2 c5 badb;
-      mk_or_ok asg c5 bada badb;
-      let (c6, bad) = mk_or c5 bada badb in
-      ext_wf c5 c6 same; ext_lval asg c5 c6 same;
-      lnot_ok asg c6 same;
-      mk_or_ok asg c6 bad (lnot same);
-      let (c7, r) = mk_or c6 bad (lnot same) in
-      let va = tree_val asg c ta in
-      let vb = tree_val asg c tb in
-      assert (lval asg c6 bad == (not (good va) || not (good vb)));
-      assert (lval asg c6 same == (bval asg c4 xa = bval asg c4 xb));
-      assert (good va ==> bval asg c4 xa == ret_num va);
-      assert (good vb ==> bval asg c4 xb == ret_num vb);
-      if not (lval asg c7 r) then good_eq va vb
+      | Some (c1, any, bits) ->
+        ext_wf c c1 g; ext_lval asg c c1 g;
+        ext_sc_ok asg c c1 sx;
+        lnot_ok asg c1 sx.poison;
+        mk_and_ok asg c1 g (lnot sx.poison);
+        let (c2, here) = mk_and c1 g (lnot sx.poison) in
+        ext_wfs c1 c2 sx.bits; ext_bval asg c1 c2 sx.bits;
+        ext_wfs c1 c2 bits; ext_bval asg c1 c2 bits;
+        mux_bits_ok asg c2 here sx.bits bits;
+        let (c3, bits') = mux_bits c2 here sx.bits bits in
+        ext_trans c1 c2 c3;
+        ext_wf c2 c3 here; ext_lval asg c2 c3 here;
+        ext_wf c1 c3 any; ext_lval asg c1 c3 any;
+        mk_or_ok asg c3 here any;
+        let (c4, _) = mk_or c3 here any in
+        ext_trans c c1 c3; ext_trans c c3 c4;
+        ext_wfs c3 c4 bits'; ext_bval asg c3 c4 bits';
+        assert (lval asg c2 here ==> sc_val asg c sx == Some (bval asg c2 sx.bits))
+    end
 #pop-options
 
-let miter (n:nat) (fa fb:func) (fuel:nat) : option (circuit & lit) =
+let side (num:nat) (n:nat) (sm:smem) (e:senv) (f:func) (budget:nat) (c:circuit)
+  : option (circuit & list leaf) =
+  match nth f.blocks 0 with
+  | None -> None
+  | Some b0 ->
+    if Cons? b0.phis then None
+    else
+      let base = 8 * n + 64 * length f.params in
+      srunm (freeze_var base num) n sm f budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] []
+
+let side_ok (asg:assignment) (x:ctx) (num:nat) (n:nat) (sm:smem) (e:senv) (budget:nat) (c:circuit)
+  : Lemma (requires senv_ok c e /\ senv_val asg c e == S.bind_args 0 x.args /\
+                    mworld asg x (freeze_var (8 * n + 64 * length x.f.params) num) n sm c)
+          (ensures (match side num n sm e x.f budget c with
+                    | None -> True
+                    | Some (c', ls) -> ext c c' /\ leaves_ok asg x c' ls)) =
+  match nth x.f.blocks 0 with
+  | None -> ()
+  | Some b0 ->
+    if Cons? b0.phis then ()
+    else begin
+      let ev = S.bind_args 0 x.args in
+      let aux (fuel:nat)
+        : Lemma (L.finished (L.brun x.f x.m x.orc fuel 0 ev 0) ==>
+                 L.reaches x.f x.m x.orc x.args (L.brun x.f x.m x.orc fuel 0 ev 0)) =
+        L.run_from_unfold x.f x.m x.orc (fuel + 1) None 0 ev 0;
+        assert (S.run x.f x.m x.orc (fuel + 1) x.args == L.brun x.f x.m x.orc fuel 0 ev 0) in
+      Classical.forall_intro aux;
+      let base = 8 * n + 64 * length x.f.params in
+      srunm_ok asg x (freeze_var base num) n sm budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] []
+    end
+
+let first_width (ls:list leaf) : nat =
+  match ls with
+  | (_, x) :: _ -> length x.bits
+  | [] -> 0
+
+let differ_m (c:circuit) (la lb:list leaf) : option (circuit & lit) =
+  let w = first_width la in
+  match leaves_fold w c la with
+  | None -> None
+  | Some (c1, anya, bitsa) ->
+    match leaves_fold w c1 lb with
+    | None -> None
+    | Some (c2, anyb, bitsb) ->
+      let (c3, same) = eq_bits c2 bitsa bitsb in
+      let (c4, both) = mk_and c3 anya anyb in
+      let (c5, good) = mk_and c4 both same in
+      Some (c5, lnot good)
+
+let miter (n:nat) (fa fb:func) (budget:nat) : option (circuit & lit) =
   if fa.params <> fb.params then None
   else
     let (c0, sm) = init_mem n [] 0 in
     match init_args (8 * n) c0 fa.params 0 with
     | None -> None
     | Some (c1, e) ->
-      match sym_side 0 n sm e fa fuel c1 with
+      match side 0 n sm e fa budget c1 with
       | None -> None
-      | Some (c2, ta) ->
-        match sym_side 1 n sm e fb fuel c2 with
+      | Some (c2, la) ->
+        match side 1 n sm e fb budget c2 with
         | None -> None
-        | Some (c3, tb) -> differ c3 ta tb
+        | Some (c3, lb) -> differ_m c3 la lb
 
-(* ---- the assignment that stands for a concrete world ---- *)
+(* Both runs reach the same defined value, so one amount of fuel shows it. *)
+let join (fa fb:func) (m:S.memory) (oa ob:S.oracle) (args:list S.value) (v:nat)
+  : Lemma (requires L.reaches fa m oa args (S.Ret (S.VInt (Some v))) /\
+                    L.reaches fb m ob args (S.Ret (S.VInt (Some v))))
+          (ensures exists (fuel:nat).
+                     E.defined (S.run fa m oa fuel args) /\
+                     S.run fa m oa fuel args == S.run fb m ob fuel args) =
+  let goal = (exists (fuel:nat).
+                E.defined (S.run fa m oa fuel args) /\
+                S.run fa m oa fuel args == S.run fb m ob fuel args) in
+  let o = S.Ret (S.VInt (Some v)) in
+  Classical.exists_elim goal #nat #(fun fuela -> S.run fa m oa fuela args == o) ()
+    (fun (fuela:nat{S.run fa m oa fuela args == o}) ->
+       Classical.exists_elim goal #nat #(fun fuelb -> S.run fb m ob fuelb args == o) ()
+         (fun (fuelb:nat{S.run fb m ob fuelb args == o}) ->
+            let fuel = fuela + fuelb in
+            L.run_from_le fa m oa fuela fuel None 0 (S.bind_args 0 args) 0;
+            L.run_from_le fb m ob fuelb fuel None 0 (S.bind_args 0 args) 0;
+            assert (S.run fa m oa fuel args == o);
+            assert (S.run fb m ob fuel args == o)))
 
-let bit_of (x:nat) (j:nat) : bool = (x / pow2 j) % 2 = 1
-
-let rec asg_word_bits (asg:assignment) (fv:nat -> nat) (x:nat) (w:nat) (j:nat)
-  : Lemma (requires forall (i:nat). j <= i /\ i < j + w ==> asg (fv i) == bit_of x i)
-          (ensures asg_word asg fv w j == (x / pow2 j) % pow2 w)
-          (decreases w) =
-  if w = 0 then ()
-  else begin
-    asg_word_bits asg fv x (w - 1) (j + 1);
-    let y = x / pow2 j in
-    M.pow2_double_mult j;
-    M.pow2_double_mult (w - 1);
-    M.division_multiplication_lemma x (pow2 j) 2;
-    assert (x / pow2 (j + 1) == y / 2);
-    mod_double (pow2 (w - 1)) y;
-    assert (y % pow2 w == y % 2 + 2 * ((y / 2) % pow2 (w - 1)));
-    assert (asg (fv j) == bit_of x j);
-    assert (b2n (asg (fv j)) == y % 2);
-    assert (asg_word asg fv w j == b2n (asg (fv j)) + 2 * asg_word asg fv (w - 1) (j + 1))
-  end
-
-let nth0 (m:list nat) (i:nat) : nat =
-  match nth m i with
-  | Some x -> x
-  | None -> 0
-
-let arg_num (args:list S.value) (i:nat) : nat =
-  match nth args i with
-  | Some (S.VInt (Some x)) -> x
-  | _ -> 0
-
-let input_asg (n nargs:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle) : assignment =
-  fun v ->
-    if v < 8 * n then bit_of (nth0 m (v / 8)) (v % 8)
-    else if v < 8 * n + 64 * nargs then bit_of (arg_num args ((v - 8 * n) / 64)) ((v - 8 * n) % 64)
-    else
-      let t = v - 8 * n - 64 * nargs in
-      bit_of ((if t % 2 = 0 then oa else ob) ((t / 2) / 64)) ((t / 2) % 64)
-
-let rec mem_of (f:nat -> nat) (i n:nat) : Tot (list nat) (decreases n) =
-  if n = 0 then [] else f i :: mem_of f (i + 1) (n - 1)
-
-let rec mem_of_nth (m:list nat) (f:nat -> nat) (i:nat)
-  : Lemma (requires forall (k:nat). k < length m ==> f (i + k) == nth0 m k)
-          (ensures mem_of f i (length m) == m)
-          (decreases m) =
-  match m with
-  | [] -> ()
-  | _ :: tl ->
-    assert (f (i + 0) == nth0 m 0);
-    let aux (k:nat) : Lemma (k < length tl ==> f (i + 1 + k) == nth0 tl k) =
-      if k < length tl then begin
-        assert (nth0 m (k + 1) == nth0 tl k);
-        assert (f (i + (k + 1)) == nth0 m (k + 1))
-      end in
-    Classical.forall_intro aux;
-    mem_of_nth tl f (i + 1)
-
-let rec nth0_byte (m:list nat) (k:nat)
-  : Lemma (requires E.bytes_ok m) (ensures nth0 m k < 256) (decreases m) =
-  match m with
-  | [] -> ()
-  | _ :: tl -> if k = 0 then () else nth0_byte tl (k - 1)
-
-let rec init_mem_ok (asg:assignment) (f:nat -> nat) (c:circuit) (n i:nat)
-  : Lemma (requires (forall (k j:nat). i <= k /\ k < i + n /\ j < 8 ==> asg (byte_var k j) == bit_of (f k) j) /\
-                    (forall (k:nat). f k < 256))
-          (ensures (let (c', sm) = init_mem n c i in
-                    ext c c' /\ smem_ok c' sm /\ length sm == n /\
-                    smem_val asg c' sm == mem_of f i n))
-          (decreases n) =
-  if n = 0 then ()
-  else begin
-    let (c1, b) = fresh_bits (byte_var i) c 8 0 in
-    fresh_bits_ok asg (byte_var i) c 8 0;
-    asg_word_bits asg (byte_var i) (f i) 8 0;
-    assert_norm (pow2 8 == 256);
-    assert_norm (pow2 0 == 1);
-    M.small_mod (f i) 256;
-    init_mem_ok asg f c1 (n - 1) (i + 1);
-    let (c2, _) = init_mem (n - 1) c1 (i + 1) in
-    ext_trans c c1 c2;
-    ext_wfs c1 c2 b; ext_bval asg c1 c2 b
-  end
-
-#push-options "--z3rlimit 80"
-let rec init_args_ok (asg:assignment) (base nargs:nat) (num:nat -> nat) (c:circuit)
-                     (ps:list ty) (i:nat) (args:list S.value)
-  : Lemma (requires E.args_ok ps args /\ i + length ps <= nargs /\
-                    (forall (k j:nat). k < nargs /\ j < 64 ==> asg (arg_var base k j) == bit_of (num k) j) /\
-                    (forall (k:nat). k < length args ==>
-                       (match nth args k with
-                        | Some (S.VInt (Some x)) -> num (i + k) == x
-                        | _ -> True)))
-          (ensures (match init_args base c ps i with
+#push-options "--z3rlimit 150"
+let differ_m_ok (asg:assignment) (xa xb:ctx) (c:circuit) (la lb:list leaf)
+  : Lemma (requires leaves_ok asg xa c la /\ leaves_ok asg xb c lb /\
+                    xa.m == xb.m /\ xa.args == xb.args)
+          (ensures (match differ_m c la lb with
                     | None -> True
-                    | Some (c', e) ->
-                      ext c c' /\ senv_ok c' e /\ senv_val asg c' e == S.bind_args i args))
-          (decreases ps) =
-  match ps, args with
-  | [], [] -> ()
-  | p :: tl, a :: atl ->
-    let shift (k:nat)
-      : Lemma (k < length atl ==>
-                 (match nth atl k with
-                  | Some (S.VInt (Some x)) -> num (i + 1 + k) == x
-                  | _ -> True)) =
-      if k < length atl then begin
-        assert (nth args (k + 1) == nth atl k);
-        assert (i + (k + 1) == i + 1 + k)
-      end in
-    Classical.forall_intro shift;
-    (match p with
-     | TPtr -> init_args_ok asg base nargs num c tl (i + 1) atl
-     | TInt w ->
-       if w > 64 then ()
-       else begin
-         let (c1, bits) = fresh_bits (arg_var base i) c w 0 in
-         fresh_bits_ok asg (arg_var base i) c w 0;
-         asg_word_bits asg (arg_var base i) (num i) w 0;
-         assert_norm (pow2 0 == 1);
-         assert (nth args 0 == Some a);
-         assert (i + 0 == i);
-         M.small_mod (num i) (pow2 w);
-         init_args_ok asg base nargs num c1 tl (i + 1) atl;
-         match init_args base c1 tl (i + 1) with
-         | None -> ()
-         | Some (c', _) ->
-           ext_trans c c1 c';
-           ext_wfs c1 c' bits; ext_bval asg c1 c' bits
-       end
-     | _ -> ())
-  | _ -> ()
+                    | Some (c', bad) ->
+                      wf c' bad /\
+                      (lval asg c' bad == false ==>
+                         (exists (fuel:nat).
+                            E.defined (S.run xa.f xa.m xa.orc fuel xa.args) /\
+                            S.run xa.f xa.m xa.orc fuel xa.args == S.run xb.f xb.m xb.orc fuel xb.args)))) =
+  let w = first_width la in
+  leaves_fold_ok asg xa w c la;
+  match leaves_fold w c la with
+  | None -> ()
+  | Some (c1, anya, bitsa) ->
+    leaves_ext asg xb c c1 lb;
+    leaves_fold_ok asg xb w c1 lb;
+    match leaves_fold w c1 lb with
+    | None -> ()
+    | Some (c2, anyb, bitsb) ->
+      ext_wfs c1 c2 bitsa; ext_bval asg c1 c2 bitsa;
+      ext_wf c1 c2 anya; ext_lval asg c1 c2 anya;
+      eq_bits_ok asg c2 bitsa bitsb;
+      let (c3, same) = eq_bits c2 bitsa bitsb in
+      ext_wf c2 c3 anya; ext_lval asg c2 c3 anya;
+      ext_wf c2 c3 anyb; ext_lval asg c2 c3 anyb;
+      mk_and_ok asg c3 anya anyb;
+      let (c4, both) = mk_and c3 anya anyb in
+      ext_wf c3 c4 same; ext_lval asg c3 c4 same;
+      mk_and_ok asg c4 both same;
+      let (c5, good) = mk_and c4 both same in
+      lnot_ok asg c5 good;
+      if lval asg c5 good then begin
+        let v = bval asg c2 bitsa in
+        assert (lval asg c1 anya /\ lval asg c2 anyb);
+        assert (bval asg c1 bitsa == v /\ bval asg c2 bitsb == v);
+        join xa.f xb.f xa.m xa.orc xb.orc xa.args v
+      end
 #pop-options
-
-let side_orc (side:nat) (oa ob:S.oracle) : S.oracle = if side = 0 then oa else ob
-
-let orc_word (n nargs:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle) (side:nat{side < 2}) (k w:nat)
-  : Lemma (requires w <= max_freeze_width)
-          (ensures asg_word (input_asg n nargs m args oa ob) (freeze_var (8 * n + 64 * nargs) side k) w 0 ==
-                   S.wrap w (side_orc side oa ob k)) =
-  let asg = input_asg n nargs m args oa ob in
-  let base = 8 * n + 64 * nargs in
-  let fv = freeze_var base side k in
-  let x = side_orc side oa ob k in
-  let aux (j:nat) : Lemma (j < w ==> asg (fv j) == bit_of x j) =
-    if j < w then begin
-      let t = 2 * (64 * k + j) + side in
-      assert (fv j == base + t);
-      assert (t % 2 == side);
-      assert (t / 2 == 64 * k + j);
-      assert ((64 * k + j) / 64 == k);
-      assert ((64 * k + j) % 64 == j)
-    end in
-  Classical.forall_intro aux;
-  asg_word_bits asg fv x w 0;
-  assert_norm (pow2 0 == 1)
-
-let orc_agrees_input (n nargs:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle) (side:nat{side < 2})
-  : Lemma (orc_agrees (input_asg n nargs m args oa ob) (freeze_var (8 * n + 64 * nargs) side) (side_orc side oa ob)) =
-  Classical.forall_intro_2 (Classical.move_requires_2 (orc_word n nargs m args oa ob side))
-
-(* ---- the theorem ---- *)
 
 let unsat (r:option (circuit & lit)) : prop =
   match r with
   | None -> False
   | Some (c, bad) -> forall (asg:assignment). lval asg c bad == false
 
-let rec args_len (ps:list ty) (args:list S.value)
-  : Lemma (requires E.args_ok ps args) (ensures length ps == length args) =
-  match ps, args with
-  | _ :: pt, _ :: at -> args_len pt at
-  | _ -> ()
-
 #push-options "--z3rlimit 200 --fuel 1 --ifuel 1"
-let miter_point (n:nat) (fa fb:func) (fuel:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle)
-  : Lemma (requires unsat (miter n fa fb fuel) /\ length m = n /\ E.bytes_ok m /\ E.args_ok fa.params args)
-          (ensures E.defined (S.run fa m oa fuel args) /\
-                   S.run fa m oa fuel args == S.run fb m ob fuel args) =
+let miter_point (n:nat) (fa fb:func) (budget:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle)
+  : Lemma (requires unsat (miter n fa fb budget) /\ length m = n /\ E.bytes_ok m /\ E.args_ok fa.params args)
+          (ensures exists (fuel:nat).
+                     E.defined (S.run fa m oa fuel args) /\
+                     S.run fa m oa fuel args == S.run fb m ob fuel args) =
   let nargs = length fa.params in
   let base = 8 * n + 64 * nargs in
   let asg = input_asg n nargs m args oa ob in
+  let xa = { f = fa; m = m; orc = oa; args = args } in
+  let xb = { f = fb; m = m; orc = ob; args = args } in
   args_len fa.params args;
   Classical.forall_intro (Classical.move_requires (nth0_byte m));
   let bytes (k j:nat) : Lemma (k < n /\ j < 8 ==> asg (byte_var k j) == bit_of (nth0 m k) j) =
@@ -391,20 +234,20 @@ let miter_point (n:nat) (fa fb:func) (fuel:nat) (m:S.memory) (args:list S.value)
   | Some (c1, e) ->
     ext_smem asg c0 c1 sm;
     orc_agrees_input n nargs m args oa ob 0;
-    srun_ok asg m oa (freeze_var base 0) n sm fa fuel None 0 c1 e 0;
-    (match sym_side 0 n sm e fa fuel c1 with
-     | Some (c2, ta) ->
+    side_ok asg xa 0 n sm e budget c1;
+    (match side 0 n sm e fa budget c1 with
+     | Some (c2, la) ->
        ext_senv asg c1 c2 e; ext_smem asg c1 c2 sm;
        orc_agrees_input n nargs m args oa ob 1;
-       srun_ok asg m ob (freeze_var base 1) n sm fb fuel None 0 c2 e 0;
-       (match sym_side 1 n sm e fb fuel c2 with
-        | Some (c3, tb) ->
-          ext_tree asg c2 c3 ta;
-          differ_ok asg c3 ta tb))
+       side_ok asg xb 1 n sm e budget c2;
+       (match side 1 n sm e fb budget c2 with
+        | Some (c3, lb) ->
+          leaves_ext asg xa c2 c3 la;
+          differ_m_ok asg xa xb c3 la lb))
 #pop-options
 
-let miter_sound (n:nat) (fa fb:func) (fuel:nat)
-  : Lemma (requires unsat (miter n fa fb fuel))
+let miter_sound (n:nat) (fa fb:func) (budget:nat)
+  : Lemma (requires unsat (miter n fa fb budget))
           (ensures E.equivalent fa fb n) =
   let aux (m:S.memory) (args:list S.value) (oa ob:S.oracle)
     : Lemma ((length m = n /\ E.bytes_ok m /\ E.args_ok fa.params args) ==>
@@ -412,5 +255,5 @@ let miter_sound (n:nat) (fa fb:func) (fuel:nat)
                 E.defined (S.run fa m oa fuel args) /\
                 S.run fa m oa fuel args == S.run fb m ob fuel args)) =
     if length m = n && E.bytes_ok m && E.args_ok fa.params args
-    then miter_point n fa fb fuel m args oa ob in
+    then miter_point n fa fb budget m args oa ob in
   Classical.forall_intro_4 aux

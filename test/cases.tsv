@@ -125,3 +125,6 @@ unsupported_reduce_mul	test/fixtures/unsupported.ll:reduce_mul	test/fixtures/uns
 unsupported_reduce_suffix	test/fixtures/unsupported.ll:reduce_wrong_suffix	test/fixtures/unsupported.ll:ok	16	Unsupported	reduce.umax.v8i8
 unsupported_reduce_range	test/fixtures/unsupported.ll:reduce_ranged	test/fixtures/unsupported.ll:ok	16	Unsupported	range attribute on a vector reduction
 unsupported_reduce_width	test/fixtures/unsupported.ll:reduce_wider_result	test/fixtures/unsupported.ll:ok	16	Unsupported	must map <N x iW> to iW
+unsupported_gep_variable	test/fixtures/unsupported.ll:gep_variable	test/fixtures/unsupported.ll:gep_variable	16	Unsupported	only supported by the checked path
+unsupported_gep_nuw_only	test/fixtures/unsupported.ll:gep_nuw_only	test/fixtures/unsupported.ll:ok	16	Unsupported	nuw without inbounds
+fastcc_body_accepted	test/fixtures/unsupported.ll:fast_five	test/fixtures/unsupported.ll:ok	16	OracleEqual	-

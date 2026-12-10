@@ -249,3 +249,24 @@ define i32 @reduce_wider_result(ptr %0) {
   %4 = zext i16 %3 to i32
   ret i32 %4
 }
+
+; A variable GEP index is only modelled by the checked path.
+define i32 @gep_variable(ptr %0, i64 %1) {
+  %3 = getelementptr inbounds nuw i8, ptr %0, i64 %1
+  %4 = load i8, ptr %3, align 1
+  %5 = zext i8 %4 to i32
+  ret i32 %5
+}
+
+; nuw without inbounds depends on the buffer's address.
+define i32 @gep_nuw_only(ptr %0) {
+  %2 = getelementptr nuw i8, ptr %0, i64 1
+  %3 = load i8, ptr %2, align 1
+  %4 = zext i8 %3 to i32
+  ret i32 %4
+}
+
+; A fastcc internal function is analysed like any other body.
+define internal fastcc i32 @fast_five(ptr %0) unnamed_addr {
+  ret i32 5
+}

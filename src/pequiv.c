@@ -239,6 +239,7 @@ typedef struct {
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
+  bool gep_var; /* variable index (operand b, type src_ty), element type i8 */
   bool inbounds;
   int incoming_count;
   opnd_t *incoming;
@@ -754,9 +755,16 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "inbounds")) {
       ins->inbounds = true;
-    } else if (!accept(cur, "nuw") && !accept(cur, "nusw")) {
+    } else if (accept(cur, "nuw")) {
+      ins->nuw = true;
+    } else if (!accept(cur, "nusw")) {
       break;
     }
+  }
+  /* nuw promises that the unsigned address sum does not wrap; without inbounds
+     that depends on the address of the buffer, which the model does not fix. */
+  if (ins->nuw && !ins->inbounds) {
+    unsupported(cur->line, "getelementptr nuw without inbounds is not supported");
   }
   ty_t elem = parse_type(cur);
   if (elem.kind != TY_INT || elem.bits % 8 != 0) {
@@ -768,7 +776,17 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   ins->a = parse_operand(cur, ptr_ty);
   expect(cur, ",");
   ty_t index_ty = parse_int_type(cur);
-  if (peek(cur)[0] == '%' || peek(cur)[0] == '-') {
+  if (peek(cur)[0] == '%') {
+    if (elem.bits != 8) {
+      unsupported(cur->line, "a variable getelementptr index needs element type i8");
+    }
+    ins->gep_var = true;
+    ins->src_ty = index_ty;
+    ins->b = parse_operand(cur, index_ty);
+    ins->ty = ptr_ty;
+    return;
+  }
+  if (peek(cur)[0] == '-') {
     unsupported(cur->line, "getelementptr index must be a non-negative constant");
   }
   uint64_t index = parse_int_const(cur, index_ty.bits);
@@ -973,7 +991,7 @@ static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
 static void parse_define(cur_t *cur, fn_t *fn) {
   static const char *const harmless[] = {"noundef",   "zeroext", "signext", "dso_local",
                                          "internal",  "hidden",  "private", "local_unnamed_addr",
-                                         "unnamed_addr"};
+                                         "unnamed_addr", "fastcc"};
   static const char *const harmless_param[] = {"noundef", "readonly", "nonnull", "noalias",
                                                "nocapture", "zeroext", "signext"};
   expect(cur, "define");
@@ -1068,6 +1086,16 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       end++;
     }
     line++;
+    /* Outside the function body only `target datalayout` and `define` lines
+       matter; other top-level lines (global constants, attributes, metadata)
+       are skipped unread, so a large table elsewhere in the module does not
+       stop the parse. */
+    size_t width = end - start;
+    if (!in_body && !(width >= 6 && strncmp(text + start, "target", 6) == 0) &&
+        !(width >= 6 && strncmp(text + start, "define", 6) == 0)) {
+      start = end + 1;
+      continue;
+    }
     cur_t cur = tokenize(text + start, end - start, line);
     start = end + 1;
     if (cur.count == 0) {
@@ -1722,6 +1750,9 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
       emit_load(em, ins, reach);
       break;
     case OP_GEP:
+      if (ins->gep_var) {
+        unsupported(ins->line, "a variable getelementptr index is only supported by the checked path (pequiv fstar)");
+      }
       define_value(em, ins->dst, ins->ty, pointer_operand(em, ins)->ptr_offset + ins->gep_offset, ins->line);
       break;
     case OP_PHI:
@@ -1888,8 +1919,13 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
     sb_add(d->out, "ILoad %d %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ptr_ty, ins->line));
     break;
   case OP_GEP:
-    sb_add(d->out, "IGep %d %s %s %llu", dst, ins->inbounds ? "true" : "false", dump_opnd(d, ins->a, ptr_ty, ins->line),
-           (unsigned long long)ins->gep_offset);
+    if (ins->gep_var) {
+      sb_add(d->out, "IGepV %d %s %s %s %s %s", dst, ins->inbounds ? "true" : "false", ins->nuw ? "true" : "false",
+             dump_opnd(d, ins->a, ptr_ty, ins->line), dump_ty(ins->src_ty), dump_opnd(d, ins->b, ins->src_ty, ins->line));
+    } else {
+      sb_add(d->out, "IGep %d %s %s %llu", dst, ins->inbounds ? "true" : "false", dump_opnd(d, ins->a, ptr_ty, ins->line),
+             (unsigned long long)ins->gep_offset);
+    }
     break;
   case OP_CTTZ:
     sb_add(d->out, "ICttz %d %s %s %s %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),

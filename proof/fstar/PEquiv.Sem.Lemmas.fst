@@ -59,6 +59,9 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | IGep dst _ p _ ->
     eval_mono e' e TPtr p;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | IGepV dst _ _ p it idx ->
+    eval_mono e' e TPtr p; eval_mono e' e it idx;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
   | ICttz dst t a _ _ _ ->
     eval_mono e' e t a;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())

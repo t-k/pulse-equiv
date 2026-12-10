@@ -6,12 +6,12 @@ open PEquiv.IR
 open PEquiv.Circuit
 open PEquiv.Cnf
 open PEquiv.Lrat
-open PEquiv.MiterM
+open PEquiv.Miter
 module E = PEquiv.Equiv
 
 (* The clauses whose unsatisfiability is to be shown. `fuel` bounds the number of blocks executed per function, after merging. *)
 let cnf_of (n:nat) (fa fb:func) (fuel:nat) : option cnf =
-  match miterm n fa fb fuel with
+  match miter n fa fb fuel with
   | None -> None
   | Some (c, bad) -> to_cnf c bad
 
@@ -27,7 +27,7 @@ let rec in_gates (c:circuit) : list (nat & nat) =
 
 (* What the driver needs: the clauses and the input gates. *)
 let problem (n:nat) (fa fb:func) (fuel:nat) : option (cnf & list (nat & nat)) =
-  match miterm n fa fb fuel with
+  match miter n fa fb fuel with
   | None -> None
   | Some (c, bad) ->
     (match to_cnf c bad with
@@ -44,10 +44,10 @@ let check (n:nat) (fa fb:func) (fuel:nat) (proof:list step) : bool =
    freeze, both return the same fully defined value. *)
 let check_sound (n:nat) (fa fb:func) (fuel:nat) (proof:list step)
   : Lemma (requires check n fa fb fuel proof) (ensures E.equivalent fa fb n) =
-  match miterm n fa fb fuel with
+  match miter n fa fb fuel with
   | Some (c, bad) ->
     (match to_cnf c bad with
      | Some f ->
        lrat_sound f proof;
        to_cnf_sound c bad;
-       miterm_sound n fa fb fuel)
+       miter_sound n fa fb fuel)

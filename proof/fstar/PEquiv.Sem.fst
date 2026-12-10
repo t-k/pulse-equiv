@@ -273,6 +273,16 @@ let load (m:memory) (t:ty) (p:value) : res value =
 
 (* ---- instructions ---- *)
 
+(* The result of moving a pointer from offset o to offset r, or poison. A
+   pointer lives in [0, 2^64). With inbounds, the base and the result must lie
+   within the buffer or one past its end. With nuw, the offset must not be
+   negative (added as an unsigned number to an in-bounds address, a negative
+   offset wraps). *)
+let gep_result (m:memory) (inbounds nuw:bool) (o:nat) (r:int) : value =
+  if r < 0 || r >= pow2 64 || (inbounds && (o > length m || r > length m)) || (nuw && r < o)
+  then VPtr None
+  else VPtr (Some r)
+
 (* The freeze oracle supplies the arbitrary value chosen for each poison lane. *)
 type oracle = nat -> nat
 
@@ -349,9 +359,16 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let? vp = eval_operand e TPtr p in
     (match vp with
      | VPtr None -> Ok ((dst, VPtr None) :: e, k)
-     | VPtr (Some o) ->
-       if inbounds && o + off > length m then Ok ((dst, VPtr None) :: e, k)
-       else Ok ((dst, VPtr (Some (o + off))) :: e, k)
+     | VPtr (Some o) -> Ok ((dst, gep_result m inbounds false o (o + off)) :: e, k)
+     | _ -> Bad EStuck)
+  | IGepV dst inbounds nuw p it idx ->
+    let? vp = eval_operand e TPtr p in
+    let? vi = eval_operand e it idx in
+    (match vp, it, vi with
+     | VPtr None, TInt _, VInt _ -> Ok ((dst, VPtr None) :: e, k)
+     | VPtr (Some _), TInt _, VInt None -> Ok ((dst, VPtr None) :: e, k)
+     | VPtr (Some o), TInt w, VInt (Some i) ->
+       Ok ((dst, gep_result m inbounds nuw o (o + to_signed w i)) :: e, k)
      | _ -> Bad EStuck)
   | ICttz dst t a zero_is_poison arg_range res_range ->
     let? va = eval_operand e t a in

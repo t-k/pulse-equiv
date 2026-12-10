@@ -83,7 +83,7 @@ make test-consumers  # real kernels from ../pulsetok, ../fireemu-fstar and ../pu
 `tools/check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL` answers with a verdict whose positive case is backed by a theorem:
 
 - `PEquiv.Verdict.check_sound`: if `check n fa fb fuel proof` returns true, then `PEquiv.Equiv.equivalent fa fb n`.
-- `check` builds both symbolic runs (`PEquiv.Sym.*`), the miter (`PEquiv.Miter`), the clauses (`PEquiv.Cnf`) and replays the solver's LRAT proof (`PEquiv.Lrat`). All of it is proved in F* and extracted to OCaml.
+- `check` builds both symbolic runs (`PEquiv.Sym.*`), the miter over the merging executor (`PEquiv.Sym.Front`, `PEquiv.Miter`; inputs and the assignment for a concrete world in `PEquiv.Inputs`), the clauses (`PEquiv.Cnf`) and replays the solver's LRAT proof (`PEquiv.Lrat`). All of it is proved in F* and extracted to OCaml.
 - Outside the trusted base: the SAT solver (CaDiCaL), its proof file, the LRAT parser and the driver (`tools/driver.ml`). A solver that lies is rejected (`test/fake-solver-unsat.sh`).
 - Inside the trusted base: the F* semantics, the translation from `.ll` text to the F* `func` value (`pequiv fstar`), F* and its extraction, the OCaml compiler.
 

@@ -97,6 +97,49 @@ let _ = assert_norm (run f_load [5; 7] orc0 1 ptr0 == Ret (VInt (Some 8)))
 let _ = assert_norm (run f_load [5] orc0 1 ptr0 == UB)
 let _ = assert_norm (run f_load [5; 7] orc0 0 ptr0 == Timeout)
 
+(* Variable-index GEP: load the byte at p + 2 + idx, idx read as a signed i64. *)
+let f_gepv (inb nuw:bool) : func = {
+  ret_range = None;
+  params = [TPtr; TInt 64];
+  blocks = [{
+    phis = [];
+    body = [IGep 2 true (OReg 0) 2;
+            IGepV 3 inb nuw (OReg 2) (TInt 64) (OReg 1);
+            ILoad 4 (TInt 8) (OReg 3);
+            ICast 5 ZExt no_flags (TInt 8) (OReg 4) (TInt 32)];
+    term = TRet (TInt 32) (OReg 5) }] }
+
+let at_idx (i:nat) : list value = [VPtr (Some 0); VInt (Some i)]
+let minus1 : nat = pow2 64 - 1
+let gep_mem : memory = [5; 7; 9; 11]
+
+let _ = assert_norm (run (f_gepv true true) gep_mem orc0 1 (at_idx 1) == Ret (VInt (Some 11)))
+(* One past the end is a valid inbounds pointer, but loading from it is UB. *)
+let _ = assert_norm (run (f_gepv true true) gep_mem orc0 1 (at_idx 2) == UB)
+(* Two past the end: the inbounds GEP is poison, and so the load is UB. *)
+let _ = assert_norm (run (f_gepv true true) gep_mem orc0 1 (at_idx 3) == UB)
+(* A negative index: fine with inbounds alone, poison with nuw. *)
+let _ = assert_norm (run (f_gepv true false) gep_mem orc0 1 (at_idx minus1) == Ret (VInt (Some 7)))
+let _ = assert_norm (run (f_gepv true true) gep_mem orc0 1 (at_idx minus1) == UB)
+(* Before the start of the buffer: poison even without inbounds. *)
+let _ = assert_norm (run (f_gepv false false) gep_mem orc0 1 (at_idx (pow2 64 - 3)) == UB)
+(* Without inbounds a pointer may pass the end, and come back. *)
+let f_gep_back : func = {
+  ret_range = None;
+  params = [TPtr; TInt 64];
+  blocks = [{
+    phis = [];
+    body = [IGepV 2 false false (OReg 0) (TInt 64) (OReg 1);
+            IGep 3 false (OReg 2) 0;
+            IGepV 4 false false (OReg 3) (TInt 64) (OInt (pow2 64 - 10));
+            ILoad 5 (TInt 8) (OReg 4);
+            ICast 6 ZExt no_flags (TInt 8) (OReg 5) (TInt 32)];
+    term = TRet (TInt 32) (OReg 6) }] }
+
+let _ = assert_norm (run f_gep_back gep_mem orc0 1 (at_idx 11) == Ret (VInt (Some 7)))
+(* The same with inbounds on the way out is poison. *)
+let _ = assert_norm (run (f_gepv true false) gep_mem orc0 1 (at_idx 10) == UB)
+
 (* Multi-byte loads are little-endian; a vector bitcast keeps lane 0 low. *)
 let f_wide : func = {
   ret_range = None;

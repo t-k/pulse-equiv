@@ -217,7 +217,7 @@ let sexec_instr (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
     (match seval_operand e TPtr p with
      | Some (SPtr None) -> Some (SOk c ((dst, SPtr None) :: e) k)
      | Some (SPtr (Some o)) ->
-       if inbounds && o + off > n then Some (SOk c ((dst, SPtr None) :: e) k)
+       if o + off >= pow2 64 || (inbounds && (o > n || o + off > n)) then Some (SOk c ((dst, SPtr None) :: e) k)
        else Some (SOk c ((dst, SPtr (Some (o + off))) :: e) k)
      | _ -> None)
   | ICttz dst t a zip ar rr ->
