@@ -86,6 +86,23 @@ else
   echo "FAIL: $S/clock_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: the retry step and the outbox admission check against their C specification
+# (verification/smt/verify_functions_equiv.smt2, parts 1 and 5).
+if [ -f "$S/functions_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in retry_step_ms outbox_can_admit; do
+      add "femu $f = spec ($tag)" "Equal (checked)" "$S/functions_impl.$tag.ll" "$S/functions_spec.$tag.ll" - \
+        "impl_$f" "spec_$f" 0
+    done
+  done
+  add "mutant retry-double != spec" "NotEqual (replayed)" "$S/mutant-retry-double/functions_impl.arm64.ll" \
+    "$S/functions_spec.arm64.ll" - impl_retry_step_ms spec_retry_step_ms 0
+  add "mutant admit-sum != spec" "NotEqual (replayed)" "$S/mutant-admit-sum/functions_impl.arm64.ll" \
+    "$S/functions_spec.arm64.ll" - impl_outbox_can_admit spec_outbox_can_admit 0
+else
+  echo "FAIL: $S/functions_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # Vector reductions against scalar folds written by hand (4 bytes).
 R="$ROOT/test/fixtures/reduce.ll"
 for op in add and or xor umax umin smax smin; do
@@ -105,7 +122,11 @@ add "shl i64 by 13 = (x + x) << 12" "Equal (checked)" "$I" "$I" - shl13 dbl_shl1
 add "shl nuw may lose a bit, shl may not" "NotEqual (replayed)" "$I" "$I" - shl_nuw3 shl3 0
 add "shl nuw of a masked value = shl" "Equal (checked)" "$I" "$I" - shl_nuw3_masked shl3_masked 0
 add "shl nuw by a bounded amount = shl" "Equal (checked)" "$I" "$I" - shl_nuw_var shl_var_plain 0
-add "shl nsw" "Refused (outside the checked fragment)" "$I" "$I" - shl_nsw3 shl_nsw3 0
+add "shl nsw may overflow, shl may not" "NotEqual (replayed)" "$I" "$I" - shl_nsw3 shl3 0
+add "shl nsw of a sign-extended i32 = shl" "Equal (checked)" "$I" "$I" - shl_nsw3_sext shl3_sext 0
+add "shl nsw i8 by 8 in i16 = shl (fits at -32768)" "Equal (checked)" "$I" "$I" - shl_nsw8_i8 shl8_i8 0
+add "shl nsw i8 by 9 in i16 may overflow" "NotEqual (replayed)" "$I" "$I" - shl_nsw9_i8 shl9_i8 0
+add "shl nuw nsw by a bounded amount = shl" "Equal (checked)" "$I" "$I" - shl_nuw_nsw_var shl_var_plain 0
 add "fshl(x, x, 13) = rotate by shifts" "Equal (checked)" "$I" "$I" - rotl13 rotl13_open 0
 add "fshl(x, x, 13) != rotate by 12" "NotEqual (replayed)" "$I" "$I" - rotl13 rotl12_open 0
 add "fshr(x, x, n) = fshl(x, x, -n)" "Equal (checked)" "$I" "$I" - rotr_var rotl_neg 0

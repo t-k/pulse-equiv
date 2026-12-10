@@ -245,77 +245,6 @@ let sbin_shl_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys
   let (c3, _) = finish c2 pin (lnot small) rs in
   ext_trans c c2 c3
 
-(* ---- shl nuw: the shift lost a set bit when shifting back does not give a ---- *)
-
-let shl_nuw_arith (w:pos) (a b:nat)
-  : Lemma (requires a < pow2 w /\ b < w)
-          (ensures (((a * pow2 b) % pow2 w) / pow2 b == a) <==> a * pow2 b < pow2 w) =
-  let p = pow2 (w - b) in
-  M.pow2_multiplication_modulo_lemma_2 a w b;
-  M.cancel_mul_div (a % p) (pow2 b);
-  M.pow2_plus (w - b) b;
-  if a < p then begin
-    M.small_mod a p;
-    M.lemma_mult_lt_right (pow2 b) a p
-  end else
-    M.lemma_mult_le_right (pow2 b) p a
-
-let sbin_shl_nuw (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
-  let w = length xs in
-  let (c1, small) = ult_word c ys (const_bits w w) in
-  let (c2, rs) = shl_var c1 xs ys 0 in
-  let (c3, back) = sbin_lshr c2 (LConst false) rs ys in
-  let (c4, same) = eq_bits c3 back.bits xs in
-  let (c5, viol) = mk_or c4 (lnot small) (lnot same) in
-  finish c5 pin viol rs
-
-#push-options "--z3rlimit 120"
-let sbin_shl_nuw_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
-  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w /\
-                    fl.nuw /\ not fl.nsw)
-          (ensures op_spec asg Shl fl w c pin xs ys (sbin_shl_nuw c pin xs ys)) =
-  let a = bval asg c xs in
-  let b = bval asg c ys in
-  bval_bound asg c xs;
-  const_bits_ok asg c w w;
-  lt_pow2 w;
-  M.small_mod w (pow2 w);
-  let (c1, small) = ult_word c ys (const_bits w w) in
-  ult_word_ok asg c ys (const_bits w w);
-  ext_wfs c c1 xs; ext_wfs c c1 ys; ext_bval asg c c1 xs; ext_bval asg c c1 ys;
-  let (c2, rs) = shl_var c1 xs ys 0 in
-  shl_var_ok asg c1 xs ys 0;
-  assert_norm (pow2 0 == 1);
-  ext_trans c c1 c2;
-  ext_wfs c1 c2 xs; ext_wfs c1 c2 ys; ext_bval asg c1 c2 xs; ext_bval asg c1 c2 ys;
-  let r = bval asg c2 rs in
-  assert (r == (a * pow2 b) % pow2 w);
-  sbin_lshr_ok asg no_flags w c2 (LConst false) rs ys;
-  let (c3, back) = sbin_lshr c2 (LConst false) rs ys in
-  ext_trans c c2 c3;
-  ext_wfs c2 c3 xs; ext_bval asg c2 c3 xs;
-  ext_wfs c2 c3 rs; ext_bval asg c2 c3 rs;
-  eq_bits_ok asg c3 back.bits xs;
-  let (c4, same) = eq_bits c3 back.bits xs in
-  ext_trans c1 c2 c3; ext_trans c c3 c4; ext_trans c1 c3 c4;
-  ext_wfs c3 c4 rs; ext_bval asg c3 c4 rs;
-  ext_wf c1 c4 small; ext_lval asg c1 c4 small;
-  lnot_ok asg c4 small; lnot_ok asg c4 same;
-  mk_or_ok asg c4 (lnot small) (lnot same);
-  let (c5, viol) = mk_or c4 (lnot small) (lnot same) in
-  ext_trans c c4 c5;
-  ext_wfs c4 c5 rs; ext_bval asg c4 c5 rs;
-  ext_wf c c5 pin; ext_lval asg c c5 pin;
-  (if b < w then begin
-     bval_bound asg c2 rs;
-     M.small_mod r (pow2 w);
-     shl_nuw_arith w a b
-   end);
-  finish_ok asg c5 w pin viol rs;
-  let (c6, _) = finish c5 pin viol rs in
-  ext_trans c c5 c6
-#pop-options
-
 (* ---- the dispatcher ---- *)
 
 (* ---- ashr: shift the complement when the sign bit is set ---- *)
@@ -390,6 +319,190 @@ let sbin_ashr_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs y
   finish_ok asg c4 w pin (lnot small) rs;
   let (c5, _) = finish c4 pin (lnot small) rs in
   ext_trans c c4 c5
+#pop-options
+
+(* ---- shl nuw / nsw: shifting the result back must give the operand ---- *)
+
+(* nuw: the logical shift back loses nothing exactly when no set bit was shifted out. *)
+let shl_nuw_arith (w:pos) (a b:nat)
+  : Lemma (requires a < pow2 w /\ b < w)
+          (ensures (((a * pow2 b) % pow2 w) / pow2 b == a) <==> a * pow2 b < pow2 w) =
+  let p = pow2 (w - b) in
+  M.pow2_multiplication_modulo_lemma_2 a w b;
+  M.cancel_mul_div (a % p) (pow2 b);
+  M.pow2_plus (w - b) b;
+  if a < p then begin
+    M.small_mod a p;
+    M.lemma_mult_lt_right (pow2 b) a p
+  end else
+    M.lemma_mult_le_right (pow2 b) p a
+
+(* nsw: the same with the arithmetic shift and the signed product. *)
+let pow2_half (w:pos) : Lemma (pow2 w == 2 * pow2 (w - 1)) = M.pow2_double_mult (w - 1)
+
+(* Two values in the signed range with the same residue are equal. *)
+let srange_inj (w:pos) (x y:int)
+  : Lemma (requires S.in_srange w x /\ S.in_srange w y /\ x % pow2 w == y % pow2 w)
+          (ensures x == y) =
+  let p = pow2 w in
+  pow2_half w;
+  M.euclidean_division_definition x p;
+  M.euclidean_division_definition y p;
+  let k = x / p - y / p in
+  assert (x - y == k * p);
+  if k >= 1 then M.lemma_mult_le_right p 1 k
+  else if k <= -1 then M.lemma_mult_le_right p k (-1)
+
+let to_signed_ok (w:pos) (x:nat)
+  : Lemma (S.in_srange w (S.to_signed w x) /\ S.to_signed w x % pow2 w == x % pow2 w) =
+  pow2_half w;
+  let p = pow2 w in
+  let m = x % p in
+  M.lemma_mod_lt x p;
+  if m >= pow2 (w - 1) then begin
+    M.lemma_mod_plus m (-1) p;
+    M.small_mod m p;
+    M.lemma_mod_mod m x p
+  end else begin
+    M.small_mod m p;
+    M.lemma_mod_mod m x p
+  end
+
+(* Shifting a value back arithmetically gives it again exactly when the signed product
+   a * 2^b fits: the condition of shl nsw. *)
+#push-options "--z3rlimit 80"
+let shl_nsw_arith (w:pos) (a b:nat)
+  : Lemma (requires a < pow2 w /\ b < w)
+          (ensures (S.wrap w (S.to_signed w ((a * pow2 b) % pow2 w) / pow2 b) == a) <==>
+                   S.in_srange w (S.to_signed w a * pow2 b)) =
+  let p = pow2 w in
+  let d = pow2 b in
+  let h = pow2 (w - 1) in
+  let sa = S.to_signed w a in
+  let r = (a * d) % p in
+  let s = S.to_signed w r in
+  let q = s / d in
+  pow2_half w;
+  to_signed_ok w a;
+  to_signed_ok w r;
+  M.small_mod a p;
+  M.lemma_mod_lt (a * d) p;
+  M.small_mod r p;
+  (* sa * d and a * d have the same residue: a = sa + k p *)
+  M.lemma_mod_mul_distr_l a d p;
+  M.lemma_mod_mul_distr_l sa d p;
+  assert ((sa * d) % p == r);
+  (* the bounds of q: -2^(w-1-b) <= q < 2^(w-1-b) <= 2^(w-1) *)
+  M.pow2_plus (w - 1 - b) b;
+  let e = pow2 (w - 1 - b) in
+  assert (h == e * d);
+  M.pow2_le_compat (w - 1) (w - 1 - b);
+  M.euclidean_division_definition s d;
+  M.lemma_mod_lt s d;
+  assert (q * d <= s /\ s < q * d + d);
+  M.neg_mul_left e d;
+  (if q >= e then M.lemma_mult_le_right d e q);
+  (if q + 1 <= - e then begin
+     M.lemma_mult_le_right d (q + 1) (- e);
+     M.distributivity_add_left q 1 d
+   end);
+  assert (- e <= q /\ q < e);
+  (if S.wrap w q = a then begin
+     srange_inj w q sa;
+     M.lemma_mult_le_right d (- e) q
+   end);
+  (if S.in_srange w (sa * d) then begin
+     srange_inj w s (sa * d);
+     M.cancel_mul_div sa d
+   end)
+#pop-options
+
+(* The literal that holds when the shift lost information (for amounts below the width). *)
+let shl_lost (signed:bool) (c:circuit) (xs ys rs:list lit) : circuit & lit =
+  let (c1, back) = if signed then sbin_ashr c (LConst false) rs ys else sbin_lshr c (LConst false) rs ys in
+  let (c2, same) = eq_bits c1 back.bits xs in
+  (c2, lnot same)
+
+#push-options "--z3rlimit 120"
+let shl_lost_ok (asg:assignment) (signed:bool) (w:pos) (c:circuit) (xs ys rs:list lit)
+  : Lemma (requires wfs c xs /\ wfs c ys /\ wfs c rs /\
+                    length xs == w /\ length ys == w /\ length rs == w /\
+                    bval asg c rs == (bval asg c xs * pow2 (bval asg c ys)) % pow2 w)
+          (ensures (let (c', l) = shl_lost signed c xs ys rs in
+                    ext c c' /\ wf c' l /\
+                    (bval asg c ys < w ==>
+                     lval asg c' l ==
+                     (if signed then not (S.in_srange w (S.to_signed w (bval asg c xs) * pow2 (bval asg c ys)))
+                      else bval asg c xs * pow2 (bval asg c ys) >= pow2 w)))) =
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  bval_bound asg c xs;
+  bval_bound asg c rs;
+  (if signed then sbin_ashr_ok asg no_flags w c (LConst false) rs ys
+   else sbin_lshr_ok asg no_flags w c (LConst false) rs ys);
+  let (c1, back) = if signed then sbin_ashr c (LConst false) rs ys else sbin_lshr c (LConst false) rs ys in
+  ext_wfs c c1 xs; ext_bval asg c c1 xs;
+  eq_bits_ok asg c1 back.bits xs;
+  let (c2, same) = eq_bits c1 back.bits xs in
+  ext_trans c c1 c2;
+  lnot_ok asg c2 same;
+  if b < w then begin
+    M.small_mod (bval asg c rs) (pow2 w);
+    if signed then shl_nsw_arith w a b else shl_nuw_arith w a b
+  end
+#pop-options
+
+let sbin_shl_fl (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let w = length xs in
+  let (c1, small) = ult_word c ys (const_bits w w) in
+  let (c2, rs) = shl_var c1 xs ys 0 in
+  let (c3, lu) = if fl.nuw then shl_lost false c2 xs ys rs else (c2, LConst false) in
+  let (c4, ls) = if fl.nsw then shl_lost true c3 xs ys rs else (c3, LConst false) in
+  let (c5, v) = mk_or c4 lu ls in
+  let (c6, viol) = mk_or c5 (lnot small) v in
+  finish c6 pin viol rs
+
+#push-options "--z3rlimit 160"
+let sbin_shl_fl_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w)
+          (ensures op_spec asg Shl fl w c pin xs ys (sbin_shl_fl fl c pin xs ys)) =
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  bval_bound asg c xs;
+  const_bits_ok asg c w w;
+  lt_pow2 w;
+  M.small_mod w (pow2 w);
+  let (c1, small) = ult_word c ys (const_bits w w) in
+  ult_word_ok asg c ys (const_bits w w);
+  ext_wfs c c1 xs; ext_wfs c c1 ys; ext_bval asg c c1 xs; ext_bval asg c c1 ys;
+  let (c2, rs) = shl_var c1 xs ys 0 in
+  shl_var_ok asg c1 xs ys 0;
+  assert_norm (pow2 0 == 1);
+  ext_trans c c1 c2;
+  ext_wfs c1 c2 xs; ext_wfs c1 c2 ys; ext_bval asg c1 c2 xs; ext_bval asg c1 c2 ys;
+  (if fl.nuw then shl_lost_ok asg false w c2 xs ys rs);
+  let (c3, lu) = if fl.nuw then shl_lost false c2 xs ys rs else (c2, LConst false) in
+  ext_wfs c2 c3 xs; ext_wfs c2 c3 ys; ext_wfs c2 c3 rs;
+  ext_bval asg c2 c3 xs; ext_bval asg c2 c3 ys; ext_bval asg c2 c3 rs;
+  (if fl.nsw then shl_lost_ok asg true w c3 xs ys rs);
+  let (c4, ls) = if fl.nsw then shl_lost true c3 xs ys rs else (c3, LConst false) in
+  ext_wf c3 c4 lu; ext_lval asg c3 c4 lu;
+  mk_or_ok asg c4 lu ls;
+  let (c5, v) = mk_or c4 lu ls in
+  ext_trans c1 c2 c3; ext_trans c1 c3 c4; ext_trans c1 c4 c5;
+  ext_wf c1 c5 small; ext_lval asg c1 c5 small;
+  lnot_ok asg c5 small;
+  mk_or_ok asg c5 (lnot small) v;
+  let (c6, viol) = mk_or c5 (lnot small) v in
+  ext_trans c c2 c3; ext_trans c c3 c4; ext_trans c c4 c5; ext_trans c c5 c6;
+  ext_trans c2 c3 c4; ext_trans c2 c4 c5; ext_trans c2 c5 c6;
+  ext_wfs c2 c6 rs; ext_bval asg c2 c6 rs;
+  ext_wf c c6 pin; ext_lval asg c c6 pin;
+  bval_bound asg c2 rs;
+  M.small_mod (bval asg c2 rs) (pow2 w);
+  finish_ok asg c6 w pin viol rs;
+  let (c7, _) = finish c6 pin viol rs in
+  ext_trans c c6 c7
 #pop-options
 
 (* ---- the intrinsics: min, max, saturating add and sub ---- *)
@@ -545,10 +658,7 @@ let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : opt
   | And -> Some (sbin_and c pin xs ys)
   | Or -> Some (sbin_or fl c pin xs ys)
   | Xor -> Some (sbin_xor c pin xs ys)
-  | Shl ->
-    if fl.nsw then None
-    else if fl.nuw then Some (sbin_shl_nuw c pin xs ys)
-    else Some (sbin_shl c pin xs ys)
+  | Shl -> if fl.nuw || fl.nsw then Some (sbin_shl_fl fl c pin xs ys) else Some (sbin_shl c pin xs ys)
   | LShr -> if fl.exact then None else Some (sbin_lshr c pin xs ys)
   | AShr -> if fl.exact then None else Some (sbin_ashr c pin xs ys)
   | Mul -> None      (* no circuit yet *)
@@ -581,10 +691,7 @@ let sbin_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (x y:ssca
    | And -> sbin_and_ok asg fl w c0 pin xs ys
    | Or -> sbin_or_ok asg fl w c0 pin xs ys
    | Xor -> sbin_xor_ok asg fl w c0 pin xs ys
-   | Shl ->
-     if fl.nsw then ()
-     else if fl.nuw then sbin_shl_nuw_ok asg fl w c0 pin xs ys
-     else sbin_shl_ok asg fl w c0 pin xs ys
+   | Shl -> if fl.nuw || fl.nsw then sbin_shl_fl_ok asg fl w c0 pin xs ys else sbin_shl_ok asg fl w c0 pin xs ys
    | LShr -> if fl.exact then () else sbin_lshr_ok asg fl w c0 pin xs ys
    | AShr -> if fl.exact then () else sbin_ashr_ok asg fl w c0 pin xs ys
    | Mul -> ()

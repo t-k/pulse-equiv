@@ -286,8 +286,59 @@ define i32 @shl_var_plain(i32 %x, i32 %n) {
   ret i32 %r
 }
 
-; shl nsw has no circuit yet
+; shl nsw: poison when the signed product does not fit
 define i64 @shl_nsw3(i64 %x) {
   %r = shl nsw i64 %x, 3
   ret i64 %r
+}
+
+define i64 @shl_nsw3_sext(i64 %x) {
+  %t = trunc i64 %x to i32
+  %e = sext i32 %t to i64
+  %r = shl nsw i64 %e, 3
+  ret i64 %r
+}
+
+define i64 @shl3_sext(i64 %x) {
+  %t = trunc i64 %x to i32
+  %e = sext i32 %t to i64
+  %r = shl i64 %e, 3
+  ret i64 %r
+}
+
+; an i8 shifted by 8 into an i16 always fits, -128 * 256 = -32768 at the edge; by 9 it does not
+define i16 @shl_nsw8_i8(i16 %x) {
+  %t = trunc i16 %x to i8
+  %e = sext i8 %t to i16
+  %r = shl nsw i16 %e, 8
+  ret i16 %r
+}
+
+define i16 @shl8_i8(i16 %x) {
+  %t = trunc i16 %x to i8
+  %e = sext i8 %t to i16
+  %r = shl i16 %e, 8
+  ret i16 %r
+}
+
+define i16 @shl_nsw9_i8(i16 %x) {
+  %t = trunc i16 %x to i8
+  %e = sext i8 %t to i16
+  %r = shl nsw i16 %e, 9
+  ret i16 %r
+}
+
+define i16 @shl9_i8(i16 %x) {
+  %t = trunc i16 %x to i8
+  %e = sext i8 %t to i16
+  %r = shl i16 %e, 9
+  ret i16 %r
+}
+
+; both flags, by a variable amount below 8, on the low byte
+define i32 @shl_nuw_nsw_var(i32 %x, i32 %n) {
+  %lo = and i32 %x, 255
+  %s = and i32 %n, 7
+  %r = shl nuw nsw i32 %lo, %s
+  ret i32 %r
 }
