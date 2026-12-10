@@ -56,3 +56,14 @@ let read path : row list * int * int =
   (!out, n, !kept)
 
 let z_list a = Array.to_list (Array.map Z.of_int a)
+
+(* A formula that contains the empty clause is refuted by one step that cites it.
+   Solvers print no proof steps for such a formula, so the drivers write this step
+   themselves; the checker verifies it like any other. Clause ids start at 1, as in
+   the checker's load. Returns (id of the step, id of the empty clause). *)
+let empty_clause_step (f : 'a list list) : (int * int) option =
+  let rec go i = function
+    | [] -> None
+    | [] :: _ -> Some (List.length f + 1, i)
+    | _ :: tl -> go (i + 1) tl in
+  go 1 f

@@ -72,6 +72,12 @@ let () =
         let t0 = now () in
         let (nvars, nclauses) = write_dimacs cnf f in
         let t1 = now () in
+        match Lrat_trim.empty_clause_step f with
+        | Some (id, hint) ->
+          Printf.printf "%s: %d vars, %d clauses (build %.2fs); one is empty, so no solver run\n%!"
+            (name i) nvars nclauses (t1 -. t0);
+          `Proof [{ Kern.id = Z.of_int id; lits = []; hints = [Z.of_int hint] }]
+        | None ->
         let rc = Sys.command (Printf.sprintf "%s -q --lrat --no-binary %s %s > %s 2>&1" solver
                                 (Filename.quote cnf) (Filename.quote proof) (Filename.quote log)) in
         Printf.printf "%s: %d vars, %d clauses (build %.2fs); solver exit %d (%.2fs)\n%!"

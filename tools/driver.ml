@@ -72,6 +72,17 @@ let () =
     let cnf = Filename.concat dir "problem.cnf" and proof = Filename.concat dir "proof.lrat" in
     let (nvars, nclauses) = write_dimacs cnf f in
     let t1 = now () in
+    let check_steps steps t2 =
+      let t3 = now () in
+      let ok = Kern.check steps in
+      Printf.printf "proof: %d steps (parse %.2fs, check %.2fs)\n" (List.length steps) (t3 -. t2) (now () -. t3);
+      if ok then (print_endline "verdict: Equal (checked)"; exit 0)
+      else (print_endline "verdict: Unknown (the proof was rejected)"; exit 2) in
+    match Lrat_trim.empty_clause_step f with
+    | Some (id, hint) ->
+      Printf.printf "clauses: %d vars, %d clauses (build %.2fs); one is empty, so no solver run\n%!" nvars nclauses (t1 -. t0);
+      check_steps [{ Kern.id = Z.of_int id; lits = []; hints = [Z.of_int hint] }] t1
+    | None ->
     let rc = Sys.command (Printf.sprintf "%s -q --lrat --no-binary %s %s > %s 2>&1" solver
                             (Filename.quote cnf) (Filename.quote proof)
                             (Filename.quote (Filename.concat dir "solver.log"))) in
@@ -85,11 +96,4 @@ let () =
       end else (print_endline "verdict: Unknown (the solver's assignment did not replay)"; exit 2)
     end
     else if rc <> 20 then (print_endline "verdict: Unknown (solver failed)"; exit 2)
-    else begin
-      let steps = parse_lrat proof in
-      let t3 = now () in
-      let ok = Kern.check steps in
-      Printf.printf "proof: %d steps (parse %.2fs, check %.2fs)\n" (List.length steps) (t3 -. t2) (now () -. t3);
-      if ok then (print_endline "verdict: Equal (checked)"; exit 0)
-      else (print_endline "verdict: Unknown (the proof was rejected)"; exit 2)
-    end
+    else check_steps (parse_lrat proof) t2
