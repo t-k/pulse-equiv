@@ -1,6 +1,10 @@
-(* Untrusted glue around the verified checker: writes the clauses, runs the
-   SAT solver, parses its LRAT proof and hands it to Kern.check. Only the
-   answer of Kern.check (extracted from PEquiv.Verdict.check) is trusted. *)
+(* Untrusted glue around the verified checker: reads the two functions' number
+   lists, writes the clauses, runs the SAT solver, parses its LRAT proof and
+   hands it to Kern.check. Only the answer of Kern.check (extracted from
+   PEquiv.Verdict.Tokens.check) is trusted; it is about the functions that
+   PEquiv.Decode reads from the same lists.
+
+   usage: checker DIR SOLVER BYTES FUEL A.tokens B.tokens *)
 let now = Unix.gettimeofday
 
 let write_dimacs path (f : Z.t list list) =
@@ -79,10 +83,36 @@ and word_side bits base side k =
     r := Z.add (Z.shift_left !r 1) (if b then Z.one else Z.zero)
   done; !r
 
+(* A number list as `pequiv tokens` writes it: decimal numbers separated by spaces and newlines,
+   and nothing else. Anything else is refused here rather than read loosely. *)
+let max_list_bytes = 64 * 1024 * 1024
+
+let read_tokens path =
+  let ic = open_in_bin path in
+  let len = in_channel_length ic in
+  if len > max_list_bytes then (close_in ic; failwith (path ^ ": the number list is too long"));
+  let text = really_input_string ic len in
+  close_in ic;
+  String.iter (fun c -> match c with
+      | '0' .. '9' | ' ' | '\n' -> ()
+      | _ -> failwith (path ^ ": the number list has a character other than a digit, space or newline")) text;
+  List.map Z.of_string (List.filter (fun w -> w <> "") (String.split_on_char ' ' (String.map (fun c -> if c = '\n' then ' ' else c) text)))
+
+let nat_arg i =
+  let a = Sys.argv.(i) in
+  if a = "" || String.length a > 9 || not (String.for_all (fun c -> c >= '0' && c <= '9') a) then
+    failwith ("argument " ^ string_of_int i ^ " must be a number");
+  Z.of_string a
+
 let () =
+  if Array.length Sys.argv <> 7 then (prerr_endline "usage: checker DIR SOLVER BYTES FUEL A.tokens B.tokens"; exit 4);
   let dir = Sys.argv.(1) and solver = Sys.argv.(2) in
+  let bytes = nat_arg 3 and fuel = nat_arg 4 in
+  let (ta, tb) = try (read_tokens Sys.argv.(5), read_tokens Sys.argv.(6))
+    with Failure msg -> Printf.printf "verdict: Refused (%s)\n" msg; exit 3 in
+  if not (Kern.decodes ta tb) then (print_endline "verdict: Refused (a number list does not decode)"; exit 3);
   let t0 = now () in
-  match Kern.problem () with
+  match Kern.problem bytes ta tb fuel with
   | None -> print_endline "verdict: Refused (outside the checked fragment)"; exit 3
   | Some (f, inputs) ->
     let cnf = Filename.concat dir "problem.cnf" and proof = Filename.concat dir "proof.lrat" in
@@ -90,7 +120,7 @@ let () =
     let t1 = now () in
     let check_steps steps t2 =
       let t3 = now () in
-      let ok = Kern.check steps in
+      let ok = Kern.check bytes ta tb fuel steps in
       Printf.printf "proof: %d steps (parse %.2fs, check %.2fs)\n" (List.length steps) (t3 -. t2) (now () -. t3);
       if ok then (print_endline "verdict: Equal (checked)"; exit 0)
       else (print_endline "verdict: Unknown (the proof was rejected)"; exit 2) in
@@ -108,8 +138,8 @@ let () =
       let log = Filename.concat dir "solver.log" in
       let missing = unassigned_inputs log inputs in
       if missing > 0 then Printf.printf "note: the solver's model leaves %d input bits unassigned; they are read as 0\n" missing;
-      let (mem, args, oa, ob) = witness (parse_model log) inputs (Z.to_int Kern.bytes) (Kern.params ()) in
-      if Kern.refute mem args oa ob then begin
+      let (mem, args, oa, ob) = witness (parse_model log) inputs (Z.to_int bytes) (Kern.params ta) in
+      if Kern.refute bytes ta tb fuel mem args oa ob then begin
         Printf.printf "witness: bytes [%s]\n" (String.concat " " (List.map Z.to_string mem));
         print_endline "verdict: NotEqual (replayed)"; exit 1
       end else (print_endline "verdict: Unknown (the solver's assignment did not replay)"; exit 2)

@@ -33,7 +33,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.Lemmas Sem.Shift Circuit Circuit.Word Circuit.Arith Circuit.Shift Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Ptr Sym.Intr Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute
+FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.Lemmas Sem.Shift Circuit Circuit.Word Circuit.Arith Circuit.Shift Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Ptr Sym.Intr Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Decode Verdict.Tokens
 
 FSTAR_CACHE = build/fstar-cache
 FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))
@@ -64,9 +64,28 @@ build/fstar.deps: $(wildcard proof/fstar/PEquiv.*.fst) tools/fstar-deps.py
 test-diff-fstar: build/pequiv verify-fstar
 	DIFF_MIN_FUNCTIONS=200 python3 test/diff-fstar.py
 
+# The checker of the checked path (tools/check-pair.sh), extracted from PEquiv.Verdict.Tokens and
+# compiled once: each pair is two number lists read at run time (PEquiv.Decode), so a pair costs
+# the translation, the solver and the proof check, not an extraction and a compilation.
+PAIR_ENTRIES = decodes problem check refute params
+build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
+	@rm -rf build/pair-checker.tmp && mkdir -p build/pair-checker.tmp/cache
+	@$(FSTAR) --include proof/fstar --include $(FSTAR_CACHE) --cache_dir build/pair-checker.tmp/cache --already_cached PEquiv \
+	  --codegen OCaml $(patsubst %,--custard_entry PEquiv.Verdict.Tokens.%,$(PAIR_ENTRIES)) \
+	  -o build/pair-checker.tmp/Kern.ml proof/fstar/PEquiv.Verdict.Tokens.fst > build/pair-checker.tmp/extract.log 2>&1 \
+	  || { cat build/pair-checker.tmp/extract.log; exit 1; }
+	@for e in $(PAIR_ENTRIES); do grep -q "^let rec pEquiv_Verdict_Tokens_$$e \|^let pEquiv_Verdict_Tokens_$$e " build/pair-checker.tmp/Kern.ml \
+	  || { echo "build/pair-checker: the extraction has no PEquiv.Verdict.Tokens.$$e"; exit 1; }; \
+	  echo "let $$e = pEquiv_Verdict_Tokens_$$e" >> build/pair-checker.tmp/Kern.ml; done
+	@cp tools/driver.ml tools/lrat_trim.ml build/pair-checker.tmp/
+	@cd build/pair-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" opam exec --switch pequiv -- \
+	  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml driver.ml -o checker > build.log 2>&1 \
+	  || { cat build.log; exit 1; }
+	@mv build/pair-checker.tmp/checker $@ && rm -rf build/pair-checker.tmp
+
 # The verified path on the consumer kernels (needs build/e2e and verify-fstar).
 .PHONY: test-e2e-checked
-test-e2e-checked: build/pequiv verify-fstar
+test-e2e-checked: build/pequiv build/pair-checker
 	test/e2e-checked.sh
 
 # Span mode (every buffer length) on pulsetok's span_is_pure_ascii, with

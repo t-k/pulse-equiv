@@ -2366,6 +2366,255 @@ static void dump_fstar(const fn_t *fn, sb_t *out) {
   sb_add(out, "  ] }\n");
 }
 
+/* ---------- number list output ----------
+ *
+ * `pequiv tokens` writes the same function as `pequiv fstar`, as the list of natural numbers that
+ * PEquiv.Decode.func_of_tokens reads (see the layout there): a constructor is its index in
+ * PEquiv.IR, a bool is 0 or 1, a list is its length then its elements. The checked path reads
+ * this list, so the checker is compiled once; test/diff-fstar.py checks that both outputs denote
+ * the same term.
+ */
+
+static void tok_ty(sb_t *out, ty_t ty) {
+  if (ty.kind == TY_PTR) {
+    sb_add(out, " 2");
+  } else if (ty.kind == TY_VEC) {
+    sb_add(out, " 1 %u %u", ty.lanes, ty.bits);
+  } else {
+    sb_add(out, " 0 %u", ty.bits);
+  }
+}
+
+static void tok_bool(sb_t *out, bool b) { sb_add(out, b ? " 1" : " 0"); }
+
+static void tok_opnd(const dump_t *d, opnd_t opnd, ty_t ty, int line) {
+  if (opnd.ref != NULL) {
+    sb_add(d->out, " 0 %d", dump_reg(d, opnd.ref, line));
+  } else if (ty.kind == TY_INT) {
+    sb_add(d->out, " 1 %s", u128_text(opnd.lane_value[0]));
+  } else {
+    sb_add(d->out, " 2 %u", opnd.lane_count);
+    for (uint32_t i = 0; i < opnd.lane_count; i++) {
+      sb_add(d->out, " %s", u128_text(opnd.lane_value[i]));
+    }
+  }
+}
+
+static void tok_range(sb_t *out, range_t range) {
+  if (range.present) {
+    sb_add(out, " 1 %s %s", u128_text(range.lo), u128_text(range.hi));
+  } else {
+    sb_add(out, " 0");
+  }
+}
+
+static void tok_flags(sb_t *out, const ins_t *ins) {
+  tok_bool(out, ins->nuw);
+  tok_bool(out, ins->nsw);
+  tok_bool(out, ins->exact);
+  tok_bool(out, ins->disjoint);
+  tok_bool(out, ins->nneg);
+  tok_bool(out, ins->samesign);
+}
+
+static int tok_pred(const char *pred) {
+  static const char *const preds[] = {"eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle"};
+  for (int i = 0; i < 10; i++) {
+    if (strcmp(pred, preds[i]) == 0) {
+      return i;
+    }
+  }
+  fprintf(stderr, "unsupported: icmp predicate '%s'\n", pred);
+  fail_exit();
+  return 0;
+}
+
+static void tok_body_instr(const dump_t *d, const ins_t *ins) {
+  sb_t *out = d->out;
+  int dst = dump_reg(d, ins->dst, ins->line);
+  ty_t ptr_ty = {TY_PTR, 1, 0};
+  switch (ins->op) {
+  case OP_ICMP:
+    sb_add(out, " 1 %d %d", dst, tok_pred(ins->pred));
+    tok_flags(out, ins);
+    tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->a, ins->src_ty, ins->line);
+    tok_opnd(d, ins->b, ins->src_ty, ins->line);
+    break;
+  case OP_ZEXT:
+  case OP_SEXT:
+  case OP_TRUNC:
+    sb_add(out, " 2 %d %d", dst, ins->op == OP_ZEXT ? 0 : ins->op == OP_SEXT ? 1 : 2);
+    tok_flags(out, ins);
+    tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->a, ins->src_ty, ins->line);
+    tok_ty(out, ins->ty);
+    break;
+  case OP_BITCAST:
+    sb_add(out, " 3 %d", dst);
+    tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->a, ins->src_ty, ins->line);
+    tok_ty(out, ins->ty);
+    break;
+  case OP_SELECT:
+    sb_add(out, " 4 %d", dst);
+    tok_ty(out, ins->cond_ty);
+    tok_opnd(d, ins->c, ins->cond_ty, ins->line);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_opnd(d, ins->b, ins->ty, ins->line);
+    break;
+  case OP_LOAD:
+    sb_add(out, " 5 %d", dst);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ptr_ty, ins->line);
+    break;
+  case OP_GEP:
+    if (ins->gep_var) {
+      sb_add(out, " 7 %d", dst);
+      tok_bool(out, ins->inbounds);
+      tok_bool(out, ins->nuw);
+      tok_opnd(d, ins->a, ptr_ty, ins->line);
+      tok_ty(out, ins->src_ty);
+      tok_opnd(d, ins->b, ins->src_ty, ins->line);
+    } else {
+      sb_add(out, " 6 %d", dst);
+      tok_bool(out, ins->inbounds);
+      tok_opnd(d, ins->a, ptr_ty, ins->line);
+      sb_add(out, " %llu", (unsigned long long)ins->gep_offset);
+    }
+    break;
+  case OP_CTTZ:
+    sb_add(out, " 8 %d", dst);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_bool(out, ins->zero_is_poison);
+    tok_range(out, ins->arg_range);
+    tok_range(out, ins->result_range);
+    break;
+  case OP_FREEZE:
+    sb_add(out, " 9 %d", dst);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    break;
+  case OP_REDUCE:
+    sb_add(out, " 10 %d %d", dst, (int)ins->reduce_op);
+    tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->a, ins->src_ty, ins->line);
+    break;
+  case OP_UN:
+    sb_add(out, " 11 %d", dst);
+    if (ins->un_op == 0 || ins->un_op == 1) {
+      sb_add(out, " %d", ins->un_op);
+    } else {
+      sb_add(out, " 2");
+      tok_bool(out, ins->zero_is_poison);
+    }
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    break;
+  case OP_FSH:
+    sb_add(out, " 12 %d", dst);
+    tok_bool(out, ins->fsh_left);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_opnd(d, ins->b, ins->ty, ins->line);
+    tok_opnd(d, ins->c, ins->ty, ins->line);
+    break;
+  case OP_CMP3:
+    sb_add(out, " 13 %d", dst);
+    tok_bool(out, ins->cmp3_signed);
+    tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->a, ins->src_ty, ins->line);
+    tok_opnd(d, ins->b, ins->src_ty, ins->line);
+    tok_ty(out, ins->ty);
+    break;
+  default:
+    /* The binary operations are numbered as in PEquiv.IR.binop (the binop table of dump_body_instr). */
+    sb_add(out, " 0 %d %d", dst, (int)ins->op);
+    tok_flags(out, ins);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_opnd(d, ins->b, ins->ty, ins->line);
+    break;
+  }
+}
+
+static void tok_terminator(const dump_t *d, const ins_t *ins) {
+  const fn_t *fn = d->fn;
+  ty_t bool_ty = {TY_INT, 1, 1};
+  if (ins->op == OP_RET) {
+    sb_add(d->out, " 0");
+    tok_ty(d->out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+  } else if (ins->op == OP_BR) {
+    sb_add(d->out, " 1 %d", find_block(fn, ins->target_true, ins->line));
+  } else if (ins->op == OP_CONDBR) {
+    sb_add(d->out, " 2");
+    tok_opnd(d, ins->c, bool_ty, ins->line);
+    sb_add(d->out, " %d %d", find_block(fn, ins->target_true, ins->line), find_block(fn, ins->target_false, ins->line));
+  } else {
+    sb_add(d->out, " 3 %u", ins->cond_ty.bits);
+    tok_opnd(d, ins->c, ins->cond_ty, ins->line);
+    sb_add(d->out, " %d %d", find_block(fn, ins->target_true, ins->line), ins->case_count);
+    for (int i = 0; i < ins->case_count; i++) {
+      sb_add(d->out, " %s %d", u128_text(ins->case_number[i]), find_block(fn, ins->case_label[i], ins->line));
+    }
+  }
+}
+
+static void tok_block(const dump_t *d, int block) {
+  const fn_t *fn = d->fn;
+  const block_t *b = &fn->blocks[block];
+  int phi_count = 0;
+  while (phi_count < b->count && fn->ins[b->first + phi_count].op == OP_PHI) {
+    phi_count++;
+  }
+  sb_add(d->out, "\n %d", phi_count);
+  for (int k = 0; k < phi_count; k++) {
+    const ins_t *ins = &fn->ins[b->first + k];
+    sb_add(d->out, " %d", dump_reg(d, ins->dst, ins->line));
+    tok_ty(d->out, ins->ty);
+    sb_add(d->out, " %d", ins->incoming_count);
+    for (int i = 0; i < ins->incoming_count; i++) {
+      sb_add(d->out, " %d", find_block(fn, ins->incoming_label[i], ins->line));
+      tok_opnd(d, ins->incoming[i], ins->ty, ins->line);
+    }
+  }
+  sb_add(d->out, " %d", b->count - 1 - phi_count);
+  for (int k = phi_count; k + 1 < b->count; k++) {
+    const ins_t *ins = &fn->ins[b->first + k];
+    if (ins->op == OP_PHI) {
+      unsupported(ins->line, "phi after a non-phi instruction");
+    }
+    tok_body_instr(d, ins);
+  }
+  tok_terminator(d, &fn->ins[b->first + b->count - 1]);
+}
+
+static void dump_tokens(const fn_t *fn, sb_t *out) {
+  dump_t d = {fn, arena_alloc(sizeof(char *) * (size_t)(fn->ins_count + fn->arg_count + 1)), 0, out};
+  check_block_shape(fn);
+  for (int i = 0; i < fn->arg_count; i++) {
+    d.reg_name[d.reg_count++] = fn->args[i].name;
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].dst != NULL) {
+      d.reg_name[d.reg_count++] = fn->ins[i].dst;
+    }
+  }
+  sb_add(out, "%d", fn->arg_count);
+  for (int i = 0; i < fn->arg_count; i++) {
+    tok_ty(out, fn->args[i].ty);
+  }
+  tok_range(out, fn->ret_range);
+  sb_add(out, " %d", fn->block_count);
+  for (int block = 0; block < fn->block_count; block++) {
+    tok_block(&d, block);
+  }
+  sb_add(out, "\n");
+}
+
 /* ---------- driver ---------- */
 
 static void check_signatures(const fn_t *a, const fn_t *b) {
@@ -2428,7 +2677,9 @@ static int usage(void) {
                   "  Query 3: return values differ. Equal means all three are unsat.\n"
                   "  --only K emits query K alone and asks the solver for the witness.\n"
                   "       pequiv fstar --fn FILE FUNCTION\n"
-                  "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n");
+                  "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n"
+                  "       pequiv tokens --fn FILE FUNCTION\n"
+                  "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n");
   return 2;
 }
 
@@ -2448,6 +2699,11 @@ int main(int argc, char **argv) {
     sb_t term = {0};
     dump_fstar(parse_module(argv[3], argv[4]), &term);
     return write_out(&term);
+  }
+  if (argc == 5 && strcmp(argv[1], "tokens") == 0 && strcmp(argv[2], "--fn") == 0 && is_function_name(argv[4])) {
+    sb_t list = {0};
+    dump_tokens(parse_module(argv[3], argv[4]), &list);
+    return write_out(&list);
   }
   if (argc < 2 || strcmp(argv[1], "emit") != 0) {
     return usage();

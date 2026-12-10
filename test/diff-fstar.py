@@ -4,7 +4,8 @@
 For each function in the corpus and each concrete input, Z3 evaluates the
 translator's formulas and the F* normaliser evaluates PEquiv.Sem.run on the
 term printed by `pequiv fstar`. Both must agree on "defined or not" and, when
-defined, on the returned value. A function the translator refuses is skipped
+defined, on the returned value. The number list of `pequiv tokens`, which the
+checked path reads, must decode (PEquiv.Decode.func_of_tokens) to that term. A function the translator refuses is skipped
 and counted; a function with no defined input at all is reported, because it
 would compare nothing but "undefined".
 """
@@ -119,8 +120,13 @@ def prepare(index, target, rng):
     term = subprocess.run([PEQUIV, "fstar", "--fn", full, fn], capture_output=True, text=True)
     smt = subprocess.run([PEQUIV, "emit", "--a", full, fn, "--b", full, fn, "--bytes", str(size)],
                          capture_output=True, text=True)
+    tokens = subprocess.run([PEQUIV, "tokens", "--fn", full, fn], capture_output=True, text=True)
+    if (tokens.returncode == 0) != (term.returncode == 0):
+        raise SystemExit("pequiv tokens and pequiv fstar disagree on accepting %s @%s" % (path, fn))
     if term.returncode != 0 or smt.returncode != 0:
         return None
+    if tokens.returncode != 0 or not re.fullmatch(r"[0-9]+(\s+[0-9]+)*\s*", tokens.stdout):
+        raise SystemExit("pequiv tokens failed on %s @%s: %s" % (path, fn, tokens.stderr.strip()))
     params = re.search(r"params = \[(.*?)\];", term.stdout).group(1)
     kinds = [p.strip() for p in params.split(";") if p.strip()]
     int_arg_index = [(i, int(k.strip("()").split()[1])) for i, k in enumerate(kinds) if k != "TPtr"]
@@ -133,6 +139,8 @@ def prepare(index, target, rng):
     lines = ["(* %s @%s, %d bytes *)" % (path, fn, size), "module " + module, "open FStar.List.Tot", "open PEquiv.IR", "open PEquiv.Sem",
              "let f : func =", term.stdout,
              "let orc : oracle = fun _ -> 0",
+             # The checked path reads the number list (PEquiv.Decode); it must denote the same term.
+             "let _ = assert_norm (PEquiv.Decode.func_of_tokens [%s] = Some f)" % "; ".join(tokens.stdout.split()),
              "let value_of (o:outcome) : option nat = match o with | Ret (VInt (Some x)) -> Some x | _ -> None",
              "let well_formed (o:outcome) : bool = not (Stuck? o) && not (Timeout? o)"]
     for (buf, ints), want in zip(inputs, expected):

@@ -15,6 +15,37 @@ list="$out/list.tsv"
 add() {
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:--}" "${6:-pequiv_entry}" "${7:-pequiv_entry}" "${8:-16}" >> "$list"
 }
+# The compiled checker reads the number lists strictly: a character other than a digit, space or
+# newline, a list that does not decode (a width of 0, a number left over) and a wrong argument
+# count are all refused before anything is checked.
+lists_fail=0
+lists() { # NAME WANT A-TEXT (A is the file $out/la.tokens as written when A-TEXT is @)
+  [ "$3" = @ ] || printf '%s' "$3" > "$out/la.tokens"
+  cp "$out/la.tokens" "$out/lb.tokens"
+  local got
+  got="$("$ROOT/build/pair-checker" "$out" cadical 0 10 "$out/la.tokens" "$out/lb.tokens" 2>&1 | grep '^verdict:' || true)"
+  case "$got" in
+    "verdict: $2"*) echo "ok   number list: $1" ;;
+    *) echo "FAIL number list: $1: wanted '$2', got '$got'"; lists_fail=$((lists_fail + 1)) ;;
+  esac
+}
+"$ROOT/build/pequiv" tokens --fn "$ROOT/test/fixtures/witness-model.ll" step_spec > "$out/good.tokens" || exit 1
+good="$(cat "$out/good.tokens")"
+lists "a letter" "Refused (" "$good x"
+lists "a minus sign" "Refused (" "-$good"
+{ printf '%s' "$good"; printf ' 0\000'; } > "$out/la.tokens"
+lists "a NUL byte" "Refused (" @
+{ printf '%s' "$good"; printf '\r\n'; } > "$out/la.tokens"
+lists "a carriage return" "Refused (" @
+lists "a width of 0" "Refused (a number list does not decode)" "1 0 0 0 0"
+lists "a number left over" "Refused (a number list does not decode)" "$good 0"
+lists "an empty list" "Refused (a number list does not decode)" ""
+lists "the same list on both sides" "Equal (checked)" "$good"
+if "$ROOT/build/pair-checker" "$out" cadical 0 10 "$out/la.tokens" > /dev/null 2>&1; then
+  echo "FAIL number list: a missing argument is accepted"; lists_fail=$((lists_fail + 1))
+fi
+[ "$lists_fail" = 0 ] || exit 1
+
 for f in ptok_simd_ascii_alpha_run16 ptok_simd_ascii_lower_run16 ptok_simd_ascii_space_run16 ptok_simd_first_non_ascii16 \
          femu_simd_first_json_special16 femu_simd_first_non_ascii16 femu_simd_first_zero_or_slash16 femu_simd_first_zero16; do
   [ -f "$E/$f.neon.ll" ] || { echo "FAIL: $E/$f.neon.ll is missing; run test/e2e-consumers.sh first"; exit 1; }
@@ -284,9 +315,11 @@ done < "$ROOT/verification/pict/intr3.tsv"
 run_one() {
   local n="$1" name want a b solver fa fb bytes
   IFS=$'\t' read -r name want a b solver fa fb bytes < <(sed -n "${n}p" "$list")
-  local got
+  local got t0
+  t0=$(perl -MTime::HiRes=time -e 'printf "%.2f", time')
   [ "$solver" = - ] && solver=cadical; PEQUIV_SOLVER="$solver" "$ROOT/tools/check-pair.sh" "$a" "$fa" "$b" "$fb" "$bytes" 4000 > "$out/$n.log" 2>&1
   echo "exit status $?" >> "$out/$n.log"
+  perl -MTime::HiRes=time -e 'printf "%.2f\t%s\n", time - $ARGV[0], $ARGV[1]' "$t0" "$name" > "$out/$n.time"
   got="$(grep '^verdict:' "$out/$n.log" | sed 's/^verdict: //')"
   case "$got" in
     "$want"*) echo "ok   $name: $got" > "$out/$n.res" ;;
@@ -295,8 +328,18 @@ run_one() {
 }
 export -f run_one; export ROOT list out
 total=$(wc -l < "$list" | tr -d ' ')
-seq 1 "$total" | xargs -P "$JOBS" -I{} bash -c 'run_one {}'
+# The slowest cases of the last run start first (new cases before them), so that a long case does
+# not start last and set the wall time. build/e2e-checked-times.tsv holds seconds and name per case.
+times="$ROOT/build/e2e-checked-times.tsv"
+if [ -f "$times" ]; then
+  awk -F'\t' 'NR == FNR { t[$2] = $1; next } { print (($1 in t) ? t[$1] : 1e9) "\t" FNR }' "$times" <(cut -f1 "$list") |
+    sort -t$'\t' -k1,1gr -k2,2n | cut -f2
+else
+  seq 1 "$total"
+fi | xargs -P "$JOBS" -I{} bash -c 'run_one {}'
 for n in $(seq 1 "$total"); do cat "$out/$n.res"; done
+for n in $(seq 1 "$total"); do cat "$out/$n.time"; done | sort -t$'\t' -k1,1gr > "$times.new" && mv "$times.new" "$times"
+echo "slowest cases (seconds):"; head -5 "$times" | sed 's/^/  /'
 fails=$(cat "$out"/*.res | grep -c '^FAIL')
 echo "e2e-checked: $total cases, $fails failed"
 [ "$fails" = 0 ]
