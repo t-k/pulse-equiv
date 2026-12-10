@@ -72,7 +72,7 @@ make test-consumers  # real kernels from ../pulsetok, ../fireemu-fstar and ../pu
 1. M1 (done): automatic comparison from real C, Z3 as an unverified oracle.
 2. M2 (done): core IR semantics in F*, bit-blasting to circuits and CNF, and a checker with a soundness theorem that connects the two functions and the contract to the CNF, so a correct UNSAT proof of the wrong formula cannot yield `Equal (checked)`.
 3. M3 (done for hand-written certificates): loops of any length, checked against a certificate of cut points and invariants (span mode below). `span_is_pure_ascii` in `pulsetok` is proved NEON = scalar and SSE2 = scalar for every length.
-4. Later: target intrinsics (`llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32cx`), rewrite-based preprocessing, function contracts.
+4. Target intrinsics: the CRC32/CRC32C instructions of arm64 and x86 are done (checked path only). Later: `llvm.aarch64.neon.tbl1`, rewrite-based preprocessing, function contracts.
 
 ## The checked path
 
@@ -90,7 +90,7 @@ Not in the checked fragment yet: `lshr/ashr exact`, funnel shifts at widths that
 
 `make test-e2e-checked` runs the consumer kernels through this path. It needs OCaml 5.3.0 in the opam switch `pequiv`. `tools/check-pair.sh` refuses to run when `build/pair-checker` is missing or older than a proof module or the driver. A pair takes about 0.2 to 0.7 s plus the solver (it took about 3 s when every pair was extracted and compiled on its own); the 216 cases of `make test-e2e-checked` took about 24 s on 8 jobs (111 s before), with the same verdicts; with the CEL, frame-prefix and `mul` cases and the time-limit check it is 244 cases in about 57 s under load, and with the CRC cases 262 cases in 20 to 33 s.
 
-The CRC pairs compare the shipped hardware build with the shipped byte loop on 1, 8 and 9 bytes; every longer input is a sequence of these steps on the same state. A length that is not a constant is refused: after the 8-byte loop the byte loop starts at a merged index, the bound checks of its loads no longer fold to a constant, and the merged executor unrolls it until `FUEL` runs out. The 8-byte step takes about 6 s and the 9-byte case 9 to 15 s, nearly all in CaDiCaL (about 2,000 to 5,000 variables of mostly xor gates).
+The CRC pairs compare the shipped hardware build with the shipped byte loop on 1, 8 and 9 bytes; every longer input is a sequence of these steps on the same state. A length that is not a constant is refused: after the 8-byte loop the byte loop starts at a merged index, the bound checks of its loads no longer fold to a constant, and the merged executor unrolls it until `FUEL` runs out. The 8-byte step takes about 6 s and the 9-byte case 9 to 15 s on an idle machine, nearly all in CaDiCaL (about 2,200 to 2,600 variables of mostly xor gates). The hard part is that the two sides group the same xor chains differently: folding a literal against its complement halved the fireemu circuit (4,383 to 2,335 variables) but left the solver time where it was (6.6 s before, 6.8 s after, CaDiCaL alone, interleaved).
 
 ## Span mode
 

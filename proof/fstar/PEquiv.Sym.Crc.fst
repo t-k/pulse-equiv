@@ -85,6 +85,11 @@ let crc_step_ok (asg:assignment) (p:nat) (c:circuit) (s:list lit) (d:lit)
     M.small_mod hi (pow2 32)
 #pop-options
 
+(* The low bit and the rest of a number written as a bit and a half. Stated on its own so that
+   the inductive step below does not have to find it among the circuit facts. *)
+let low_bit_split (b:bool) (h:nat)
+  : Lemma (((b2n b + 2 * h) % 2 = 1 <==> b) /\ (b2n b + 2 * h) / 2 == h) = ()
+
 let rec crc_bits (p:nat) (c:circuit) (s:list lit) (ds:list lit) : Tot (circuit & list lit) (decreases ds) =
   match ds with
   | [] -> (c, s)
@@ -109,8 +114,7 @@ let rec crc_bits_ok (asg:assignment) (p:nat) (c:circuit) (s:list lit) (ds:list l
     ext_trans c c1 c2;
     let dv = bval asg c ds in
     assert (dv == b2n (lval asg c d) + 2 * bval asg c dt);
-    assert (dv % 2 = 1 <==> lval asg c d);
-    assert (dv / 2 == bval asg c dt)
+    low_bit_split (lval asg c d) (bval asg c dt)
 
 (* The instruction on scalars: the low 32 bits of the accumulator, the low n bits of the data,
    and the 32-bit result zero-extended to the accumulator's width. A polynomial wider than 32

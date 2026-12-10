@@ -216,6 +216,15 @@ let unsat (r:option (circuit & lit)) : prop =
   | None -> False
   | Some (c, bad) -> forall (asg:assignment). lval asg c bad == false
 
+(* Division by a positive constant of a number written in that base, proved outside the large
+   context of miter_point (where the same assertions timed out once a circuit gate gained a
+   branch). *)
+let digit_split (b:pos) (k:nat) (j:nat{j < b}) : Lemma ((b * k + j) / b == k /\ (b * k + j) % b == j) =
+  FStar.Math.Lemmas.lemma_div_plus j k b;
+  FStar.Math.Lemmas.small_div j b;
+  FStar.Math.Lemmas.lemma_mod_plus j k b;
+  FStar.Math.Lemmas.small_mod j b
+
 #push-options "--z3rlimit 200 --fuel 1 --ifuel 1"
 let miter_point (n:nat) (fa fb:func) (budget:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle)
   : Lemma (requires unsat (miter n fa fb budget) /\ length m = n /\ E.bytes_ok m /\ E.args_ok fa.params args)
@@ -228,19 +237,13 @@ let miter_point (n:nat) (fa fb:func) (budget:nat) (m:S.memory) (args:list S.valu
   args_len fa.params args;
   Classical.forall_intro (Classical.move_requires (nth0_byte m));
   let bytes (k j:nat) : Lemma (k < n /\ j < 8 ==> asg (byte_var k j) == bit_of (nth0 m k) j) =
-    if k < n && j < 8 then begin
-      assert ((8 * k + j) / 8 == k);
-      assert ((8 * k + j) % 8 == j)
-    end in
+    if k < n && j < 8 then digit_split 8 k j in
   Classical.forall_intro_2 bytes;
   init_mem_ok asg (nth0 m) empty n 0;
   mem_of_nth m (nth0 m) 0;
   let (c0, sm) = init_mem n empty 0 in
   let argbits (k j:nat) : Lemma (k < nargs /\ j < 64 ==> asg (arg_var (8 * n) k j) == bit_of (arg_num args k) j) =
-    if k < nargs && j < 64 then begin
-      assert ((64 * k + j) / 64 == k);
-      assert ((64 * k + j) % 64 == j)
-    end in
+    if k < nargs && j < 64 then digit_split 64 k j in
   Classical.forall_intro_2 argbits;
   let v = whole_view n sm in
   zeros_ok asg c0 64;

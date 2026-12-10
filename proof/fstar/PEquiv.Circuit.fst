@@ -123,17 +123,26 @@ let lnot (l:lit) : lit =
 
 let mk_in (c:circuit) (v:nat) : circuit & lit = (push c (GIn v), LNode c.size false)
 
+(* A literal and its complement fold too: a mux whose arms differ by a constant bit (the CRC
+   step `s ? a xor 1 : a`) then costs one gate instead of three, and the solver no longer
+   has to find that `a xor (not a)` is always true. *)
 let mk_and (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> if x then (c, b) else (c, LConst false)
   | _, LConst y -> if y then (c, a) else (c, LConst false)
-  | _ -> if a = b then (c, a) else (push c (GAnd a b), LNode c.size false)
+  | _ ->
+    if a = b then (c, a)
+    else if a = lnot b then (c, LConst false)
+    else (push c (GAnd a b), LNode c.size false)
 
 let mk_xor (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> (c, (if x then lnot b else b))
   | _, LConst y -> (c, (if y then lnot a else a))
-  | _ -> if a = b then (c, LConst false) else (push c (GXor a b), LNode c.size false)
+  | _ ->
+    if a = b then (c, LConst false)
+    else if a = lnot b then (c, LConst true)
+    else (push c (GXor a b), LNode c.size false)
 
 let mk_or (c:circuit) (a b:lit) : circuit & lit =
   let (c', r) = mk_and c (lnot a) (lnot b) in
