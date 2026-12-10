@@ -117,6 +117,19 @@ if [ -f "$pulsec" ]; then
     grep -q '<16 x i8>' "$prefix.sse2.ll"
     expect "$fn neon=sse2" OracleEqual "$prefix.neon.ll" "$prefix.sse2.ll"
   done
+  # tmt_ident_run against test/specs/pulsec-ident.c ([A-Za-z0-9_$]; verify_simd_equiv.smt2 part 1),
+  # compared on the checked path. Mutant: the NEON letter range one too long lets '{' and '[' in.
+  for t in "$arm" "$x86"; do
+    scripts/emit-fn-ir.sh --source test/specs/pulsec-ident.c --target "$t" -o "$work/pulsec_ident_spec.${t%%-*}.ll"
+  done
+  mkdir -p "$work/mutant-ident-alpha"
+  perl -0pe 's/(static inline unsigned tmt_ident_run\(const uint8_t \*source\) \{\n  const uint8x16_t t = vld1q_u8\(source\);\n  const uint8x16_t lower = vorrq_u8\(t, vdupq_n_u8\(32\)\);\n  const uint8x16_t is_alpha = vcltq_u8\(vsubq_u8\(lower, vdupq_n_u8\(.a.\)\), vdupq_n_u8\()26/${1}27/' \
+    "$pulsec" > "$work/mutant-ident-alpha/tmt_simd_scan.h"
+  if cmp -s "$pulsec" "$work/mutant-ident-alpha/tmt_simd_scan.h"; then
+    echo "FAIL pulsec mutant ident-alpha: the substitution did not change the source"; fail=$((fail + 1))
+  fi
+  scripts/emit-ir.sh --header "$work/mutant-ident-alpha/tmt_simd_scan.h" --fn tmt_ident_run --include-dir "$(dirname "$pulsec")" \
+    --target "$arm" -o "$work/mutant-ident-alpha/neon.ll"
 else
   echo "SKIP pulsec: $pulsec not found"
   skipped=$((skipped + 1))
@@ -337,7 +350,8 @@ else
 fi
 
 # fireemu-fstar's cron helpers (static in femu_functions.c) against test/specs/fireemu-cron.c.
-# Mutants: next_from forgets to clear the bits below v; the day match needs both fields.
+# Mutants: next_from forgets to clear the bits below v; the day match needs both fields; the Groc
+# ordinal of a day divides by 8 instead of 7.
 fe_fn=$fe_native/functions/femu_functions.c
 if [ -f "$fe_fn" ]; then
   krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
@@ -354,6 +368,7 @@ if [ -f "$fe_fn" ]; then
   }
   cron_mut mutant-next-from 's/uint64_t above = \(mask >> v\) << v;/uint64_t above = mask >> v;/'
   cron_mut mutant-day-both 's/if \(sched->dom_restricted && sched->dow_restricted\) return dom \|\| dow;/if (sched->dom_restricted \&\& sched->dow_restricted) return dom \&\& dow;/'
+  cron_mut mutant-groc-ordinal 's/uint32_t nth = \(c->day - 1U\) \/ 7U \+ 1U;/uint32_t nth = (c->day - 1U) \/ 8U + 1U;/'
   for t in "$arm" "$x86"; do
     tag=${t%%-*}
     scripts/emit-fn-ir.sh --source test/specs/fireemu-cron-impl.c --target "$t" "${cron_inc[@]}" -o "$work/scalar/cron_impl.$tag.ll"

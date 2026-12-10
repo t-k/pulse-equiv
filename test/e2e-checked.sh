@@ -90,6 +90,11 @@ for f in tmt_ascii_line_run tmt_ascii_line_count tmt_ident_run tmt_template_run 
   [ -f "$E/$f.neon.ll" ] || { echo "FAIL: $E/$f.neon.ll is missing; run test/e2e-consumers.sh first"; exit 1; }
   add "$f neon=sse2" "Equal (checked)" "$E/$f.neon.ll" "$E/$f.sse2.ll"
 done
+# pulsec's identifier scanner against [A-Za-z0-9_$] (verify_simd_equiv.smt2 part 1).
+[ -f "$E/pulsec_ident_spec.arm64.ll" ] || { echo "FAIL: $E/pulsec_ident_spec.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1; }
+add "tmt_ident_run neon = spec" "Equal (checked)" "$E/tmt_ident_run.neon.ll" "$E/pulsec_ident_spec.arm64.ll"
+add "tmt_ident_run sse2 = spec" "Equal (checked)" "$E/tmt_ident_run.sse2.ll" "$E/pulsec_ident_spec.x86_64.ll"
+add "mutant ident-alpha != spec" "NotEqual (replayed)" "$E/mutant-ident-alpha/neon.ll" "$E/pulsec_ident_spec.arm64.ll"
 
 # fireemu: the extracted saturating add against its C specification in 128-bit arithmetic,
 # which clang turns into llvm.sadd.sat.i64; integer parameters, no buffer.
@@ -218,10 +223,10 @@ else
 fi
 
 # fireemu: cron next_from and the Vixie day match (verification/smt/verify_functions_equiv.smt2,
-# parts 2 and 3).
+# parts 2 and 3), and the Groc ordinal day match (a division by 7 against comparisons).
 if [ -f "$S/cron_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
-    for f in next_from day_matches; do
+    for f in next_from day_matches groc_day_matches; do
       add "femu cron $f = spec ($tag)" "Equal (checked)" "$S/cron_impl.$tag.ll" "$S/cron_spec.$tag.ll" - "impl_$f" "spec_$f" 0
     done
   done
@@ -229,6 +234,8 @@ if [ -f "$S/cron_impl.arm64.ll" ]; then
     impl_next_from spec_next_from 0
   add "mutant day-both != spec" "NotEqual (replayed)" "$S/mutant-day-both/cron_impl.arm64.ll" "$S/cron_spec.arm64.ll" - \
     impl_day_matches spec_day_matches 0
+  add "mutant groc-ordinal != spec" "NotEqual (replayed)" "$S/mutant-groc-ordinal/cron_impl.arm64.ll" "$S/cron_spec.arm64.ll" - \
+    impl_groc_day_matches spec_groc_day_matches 0
 else
   echo "FAIL: $S/cron_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
