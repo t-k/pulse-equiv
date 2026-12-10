@@ -10,6 +10,12 @@ FSTAR_HOME="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}"
 # 25 s instead of 41 s, and no longer on the satisfiable obligations of the
 # mutants (2026-12-10).
 SOLVER="${PEQUIV_SOLVER:-cadical --unsat}"
+# CaDiCaL 3 prints only part of the model unless asked for every literal (--modelalllits), and
+# the witness of a NotEqual verdict is read from that model (test/fixtures/witness-model.ll).
+solver_cmd=${SOLVER%% *}
+if [ "$(basename "$solver_cmd")" = cadical ] && "$solver_cmd" --help 2>/dev/null | grep -q -- --modelalllits; then
+  SOLVER="$SOLVER --modelalllits=true"
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-span.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 tag="$(cat "$1" "$3" "$5" | shasum -a 256 | cut -c1-16)$(printf '%s|%s' "$2" "$4" | shasum -a 256 | cut -c1-8)"

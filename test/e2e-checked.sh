@@ -155,6 +155,10 @@ else
   echo "FAIL: $S/pt_utf8_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# The witness must be read from a complete model (CaDiCaL 3 needs --modelalllits).
+W=test/fixtures/witness-model.ll
+add "witness from a complete model" "NotEqual (replayed)" "$W" "$W" - step_wrapping step_spec 0
+
 # Vector reductions against scalar folds written by hand (4 bytes).
 R="$ROOT/test/fixtures/reduce.ll"
 for op in add and or xor umax umin smax smin; do

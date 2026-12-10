@@ -5,6 +5,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FSTAR_HOME="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}"
 SOLVER="${PEQUIV_SOLVER:-cadical}"
+# CaDiCaL 3 prints only part of the model unless asked for every literal (--modelalllits), and
+# the witness of a NotEqual verdict is read from that model (test/fixtures/witness-model.ll).
+solver_cmd=${SOLVER%% *}
+if [ "$(basename "$solver_cmd")" = cadical ] && "$solver_cmd" --help 2>/dev/null | grep -q -- --modelalllits; then
+  SOLVER="$SOLVER --modelalllits=true"
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 # The module name carries a digest of the inputs, so a checked file or an

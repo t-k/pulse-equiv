@@ -32,6 +32,22 @@ let parse_model path =
    with End_of_file -> close_in ic);
   truth
 
+(* Input bits whose gate the solver's model does not mention: they are read as 0, so a model that
+   leaves them out gives a witness that may not replay. *)
+let unassigned_inputs path (inputs : (Z.t * Z.t) list) =
+  let ic = open_in path in
+  let seen = Hashtbl.create 1024 in
+  (try
+     while true do
+       match String.split_on_char ' ' (input_line ic) with
+       | "v" :: lits -> List.iter (fun l -> match int_of_string_opt l with
+                                            | Some x when x <> 0 -> Hashtbl.replace seen (abs x) ()
+                                            | _ -> ()) lits
+       | _ -> ()
+     done
+   with End_of_file -> close_in ic);
+  List.length (List.filter (fun (gate, _) -> not (Hashtbl.mem seen (Z.to_int gate))) inputs)
+
 (* Rebuild the concrete input from the assignment. The numbering of input
    variables is the one of PEquiv.Check: bit j of byte i is 8i+j, integer
    argument i starts at 8n+64i, freeze choice k of side s is at
@@ -89,7 +105,10 @@ let () =
     let t2 = now () in
     Printf.printf "clauses: %d vars, %d clauses (build %.2fs); solver exit %d (%.2fs)\n%!" nvars nclauses (t1 -. t0) rc (t2 -. t1);
     if rc = 10 then begin
-      let (mem, args, oa, ob) = witness (parse_model (Filename.concat dir "solver.log")) inputs (Z.to_int Kern.bytes) (Kern.params ()) in
+      let log = Filename.concat dir "solver.log" in
+      let missing = unassigned_inputs log inputs in
+      if missing > 0 then Printf.printf "note: the solver's model leaves %d input bits unassigned; they are read as 0\n" missing;
+      let (mem, args, oa, ob) = witness (parse_model log) inputs (Z.to_int Kern.bytes) (Kern.params ()) in
       if Kern.refute mem args oa ob then begin
         Printf.printf "witness: bytes [%s]\n" (String.concat " " (List.map Z.to_string mem));
         print_endline "verdict: NotEqual (replayed)"; exit 1
