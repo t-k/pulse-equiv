@@ -254,5 +254,66 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's femu_align_up_u64: the shipped mask fast path against the `%` definition that
+# C-with-PAL verifies. Mutant: the mask complemented from align instead of align - 1.
+fe_arena=$fe_native/base/femu_arena.h
+if [ -f "$fe_arena" ]; then
+  mkdir -p "$work/scalar/mutant-align-mask"
+  perl -0pe 's/return \(val \+ mask\) & ~mask;/return (val + mask) \& ~align;/' "$fe_arena" > "$work/scalar/mutant-align-mask/femu_arena.h"
+  if cmp -s "$fe_arena" "$work/scalar/mutant-align-mask/femu_arena.h"; then
+    echo "FAIL align mutant: the substitution did not change the source"; fail=$((fail + 1))
+  fi
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-align-up.c --target "$t" --include-dir "$fe_native/base" \
+      --include-dir "$fe_native/runtime" -o "$work/scalar/align_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-align-up.c --target "$t" --define FEMU_ALIGN_SPEC \
+      --include-dir "$fe_native/base" --include-dir "$fe_native/runtime" -o "$work/scalar/align_spec.$tag.ll"
+  done
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-align-up.c --target "$arm" --include-dir "$work/scalar/mutant-align-mask" \
+    --include-dir "$fe_native/base" --include-dir "$fe_native/runtime" -o "$work/scalar/mutant-align-mask/align_impl.arm64.ll"
+else
+  echo "SKIP fireemu-fstar align-up: $fe_arena not found"
+  skipped=$((skipped + 1))
+fi
+
+# pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
+# against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
+# Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is
+# dropped, the rank is shifted by 31, and the upper bound of the letter range is off by one.
+pt_native=${PULSETOK_DIR:-../pulsetok}/native
+if [ -f "$pt_native/src/ptok_utf8_ucat.c" ] && [ -f "$pt_native/src/ptok_bpe.c" ] && [ -f "$pt_native/src/ptok_pretok.c" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  pt_inc=(--include-dir "$pt_native/src" --include-dir "$pt_native/generated" --include-dir "$pt_native/runtime" \
+          --include-dir "$pt_native/include" --include-dir "$krml_inc")
+  pt_mut() { # name file perl-substitution
+    mkdir -p "$work/scalar/$1"
+    perl -0pe "$3" "$pt_native/src/$2" > "$work/scalar/$1/$2"
+    if cmp -s "$pt_native/src/$2" "$work/scalar/$1/$2"; then
+      echo "FAIL pulsetok mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+  }
+  pt_mut mutant-utf8-ed ptok_utf8_ucat.c 's/\(b0 >= 0xE1U && b0 <= 0xECU\)/(b0 >= 0xE1U \&\& b0 <= 0xEDU)/'
+  pt_mut mutant-utf8-cont ptok_utf8_ucat.c 's/ && \(\(b2 & 0xC0U\) == 0x80U\)\)/)/'
+  pt_mut mutant-heap-shift ptok_bpe.c 's/return \(\(uint64_t\)rank << 32U\) \| \(uint64_t\)left;/return ((uint64_t)rank << 31U) | (uint64_t)left;/'
+  pt_mut mutant-letters-z ptok_pretok.c 's/0x0505050505050505ULL/0x0606060606060606ULL/'
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    for k in utf8 heap-key; do
+      scripts/emit-fn-ir.sh --source "test/specs/pulsetok-$k-impl.c" --target "$t" "${pt_inc[@]}" -o "$work/scalar/pt_${k}_impl.$tag.ll"
+      scripts/emit-fn-ir.sh --source "test/specs/pulsetok-$k.c" --target "$t" "${pt_inc[@]}" -o "$work/scalar/pt_${k}_spec.$tag.ll"
+    done
+  done
+  scripts/emit-fn-ir.sh --source test/specs/pulsetok-letters-impl.c --target "$arm" "${pt_inc[@]}" -o "$work/scalar/pt_letters_impl.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/pulsetok-letters.c --target "$arm" -o "$work/scalar/pt_letters_spec.arm64.ll"
+  for m in mutant-utf8-ed:utf8 mutant-utf8-cont:utf8 mutant-heap-shift:heap-key mutant-letters-z:letters; do
+    scripts/emit-fn-ir.sh --source "test/specs/pulsetok-${m#*:}-impl.c" --target "$arm" --include-dir "$work/scalar/${m%%:*}" \
+      "${pt_inc[@]}" -o "$work/scalar/${m%%:*}/pt_${m#*:}_impl.arm64.ll"
+  done
+else
+  echo "SKIP pulsetok scalar specs: sources under $pt_native/src not found"
+  skipped=$((skipped + 1))
+fi
+
 echo "consumer checks passed: $pass, failed: $fail, repositories skipped: $skipped"
 [ "$fail" -eq 0 ]

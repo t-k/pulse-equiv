@@ -122,6 +122,39 @@ else
   echo "FAIL: $S/h2_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: femu_align_up_u64 (verification/smt/verify_simd_equiv.smt2, theorem 4).
+if [ -f "$S/align_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    add "femu align_up fast = % ($tag)" "Equal (checked)" "$S/align_impl.$tag.ll" "$S/align_spec.$tag.ll" - align_up align_up 0
+  done
+  add "mutant align-mask != %" "NotEqual (replayed)" "$S/mutant-align-mask/align_impl.arm64.ll" "$S/align_spec.arm64.ll" - \
+    align_up align_up 0
+else
+  echo "FAIL: $S/align_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
+# pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
+if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    add "ptok utf8 step = Pulse decoder ($tag)" "Equal (checked)" "$S/pt_utf8_impl.$tag.ll" "$S/pt_utf8_spec.$tag.ll" - \
+      impl_utf8_step spec_utf8_step 4
+    add "ptok heap key = lex order ($tag)" "Equal (checked)" "$S/pt_heap-key_impl.$tag.ll" "$S/pt_heap-key_spec.$tag.ll" - \
+      impl_heap_key_lt spec_heap_key_lt 0
+  done
+  add "ptok letter run8 = byte loop (arm64)" "Equal (checked)" "$S/pt_letters_impl.arm64.ll" "$S/pt_letters_spec.arm64.ll" - \
+    impl_letter_run8 spec_letter_run8 8
+  add "mutant utf8-ed != decoder" "NotEqual (replayed)" "$S/mutant-utf8-ed/pt_utf8_impl.arm64.ll" "$S/pt_utf8_spec.arm64.ll" - \
+    impl_utf8_step spec_utf8_step 4
+  add "mutant utf8-cont != decoder" "NotEqual (replayed)" "$S/mutant-utf8-cont/pt_utf8_impl.arm64.ll" "$S/pt_utf8_spec.arm64.ll" - \
+    impl_utf8_step spec_utf8_step 4
+  add "mutant heap-shift != lex order" "NotEqual (replayed)" "$S/mutant-heap-shift/pt_heap-key_impl.arm64.ll" \
+    "$S/pt_heap-key_spec.arm64.ll" - impl_heap_key_lt spec_heap_key_lt 0
+  add "mutant letters-z != byte loop" "NotEqual (replayed)" "$S/mutant-letters-z/pt_letters_impl.arm64.ll" \
+    "$S/pt_letters_spec.arm64.ll" - impl_letter_run8 spec_letter_run8 8
+else
+  echo "FAIL: $S/pt_utf8_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # Vector reductions against scalar folds written by hand (4 bytes).
 R="$ROOT/test/fixtures/reduce.ll"
 for op in add and or xor umax umin smax smin; do
