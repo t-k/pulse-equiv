@@ -277,6 +277,35 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's storage kernels (KaRaMeL output of FemuStorageAuthSpec.fst) against
+# test/specs/fireemu-storage.c. Mutants: a failed metageneration match gives 304 instead of 412;
+# the resumable step adds before comparing; the GCS range step drops the end == 2^64 - 1 check.
+fe_sa=$fe_native/services/generated/FemuStorageAuthSpec.c
+if [ -f "$fe_sa" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  sa_inc=(--include-dir "$fe_native/services/generated" --include-dir "$fe_native/runtime" --include-dir "$krml_inc")
+  sa_mut() { # name perl-substitution
+    mkdir -p "$work/scalar/$1"
+    perl -0pe "$2" "$fe_sa" > "$work/scalar/$1/FemuStorageAuthSpec.c"
+    if cmp -s "$fe_sa" "$work/scalar/$1/FemuStorageAuthSpec.c"; then
+      echo "FAIL storage mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-storage-impl.c --target "$arm" --include-dir "$work/scalar/$1" \
+      "${sa_inc[@]}" -o "$work/scalar/$1/storage_impl.arm64.ll"
+  }
+  sa_mut mutant-precond-mm 's/else if \(has_mm && cur_meta != mm\)\n    return 1U;/else if (has_mm \&\& cur_meta != mm)\n    return 2U;/'
+  sa_mut mutant-resumable-sum 's/received > max_obj_bytes \|\| chunk_len > max_obj_bytes - received/received + chunk_len > max_obj_bytes/'
+  sa_mut mutant-range-end 's/end_off == 18446744073709551615ULL/0/'
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-storage-impl.c --target "$t" "${sa_inc[@]}" -o "$work/scalar/storage_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-storage.c --target "$t" -o "$work/scalar/storage_spec.$tag.ll"
+  done
+else
+  echo "SKIP fireemu-fstar storage specs: $fe_sa not found"
+  skipped=$((skipped + 1))
+fi
+
 # pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
 # against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
 # Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is

@@ -133,6 +133,24 @@ else
   echo "FAIL: $S/align_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: storage preconditions, resumable and GCS range steps
+# (verification/smt/verify_storage_auth_equiv.smt2, parts 1-3).
+if [ -f "$S/storage_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in check_precond resumable_step gcs_range_step; do
+      add "femu $f = spec ($tag)" "Equal (checked)" "$S/storage_impl.$tag.ll" "$S/storage_spec.$tag.ll" - "impl_$f" "spec_$f" 0
+    done
+  done
+  add "mutant precond-mm != spec" "NotEqual (replayed)" "$S/mutant-precond-mm/storage_impl.arm64.ll" "$S/storage_spec.arm64.ll" - \
+    impl_check_precond spec_check_precond 0
+  add "mutant resumable-sum != spec" "NotEqual (replayed)" "$S/mutant-resumable-sum/storage_impl.arm64.ll" \
+    "$S/storage_spec.arm64.ll" - impl_resumable_step spec_resumable_step 0
+  add "mutant range-end != spec" "NotEqual (replayed)" "$S/mutant-range-end/storage_impl.arm64.ll" "$S/storage_spec.arm64.ll" - \
+    impl_gcs_range_step spec_gcs_range_step 0
+else
+  echo "FAIL: $S/storage_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
 if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
