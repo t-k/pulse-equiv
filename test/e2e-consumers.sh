@@ -192,19 +192,26 @@ else
   skipped=$((skipped + 1))
 fi
 
-# fireemu-fstar's retry step (KaRaMeL output) and outbox admission (C-with-PAL) against
-# test/specs/fireemu-functions.c. The mutants bring back the overflows the SMT file guarded
-# against: doubling before comparing with the maximum, and adding the sizes before comparing.
+# fireemu-fstar's retry step and frame-prefix step (KaRaMeL output) and outbox admission
+# (C-with-PAL) against test/specs/fireemu-functions.c. The mutants bring back the overflows the
+# SMT file guarded against: doubling before comparing with the maximum, adding the sizes before
+# comparing, a frame length that wraps; and a frame limit one byte too high.
 fe_gen=$fe_native/functions/generated/FemuFunctionsSpec.c
 if [ -f "$fe_gen" ] && [ -f "$fe_native/functions/femu_functions_pal.h" ]; then
   krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
   fn_inc=(--include-dir "$fe_native/functions/generated" --include-dir "$fe_native/functions" --include-dir "$fe_native/runtime" --include-dir "$krml_inc")
-  mkdir -p "$work/scalar/mutant-retry-double" "$work/scalar/mutant-admit-sum"
+  mkdir -p "$work/scalar/mutant-retry-double" "$work/scalar/mutant-admit-sum" "$work/scalar/mutant-frame-wrap" "$work/scalar/mutant-frame-limit"
   perl -0pe 's/cur_ms <= rem \? cur_ms \+ cur_ms : max_ms/cur_ms + cur_ms <= max_ms ? cur_ms + cur_ms : max_ms/' "$fe_gen" \
     > "$work/scalar/mutant-retry-double/FemuFunctionsSpec.c"
+  # The frame length accumulates in 16 bits (it wraps), or takes one byte more than 16 MiB.
+  perl -0pe 's/uint32_t next_len = cur_len \* 10U \+ d32;/uint32_t next_len = (uint16_t)(cur_len * 10U) + d32;/' "$fe_gen" \
+    > "$work/scalar/mutant-frame-wrap/FemuFunctionsSpec.c"
+  perl -0pe 's/if \(next_len > 16777216U\)/if (next_len > 16777217U)/' "$fe_gen" > "$work/scalar/mutant-frame-limit/FemuFunctionsSpec.c"
   perl -0pe 's/add_bytes > FEMU_FN_MAX_ACTIVE_BYTES - active_bytes/active_bytes + add_bytes > FEMU_FN_MAX_ACTIVE_BYTES/' \
     "$fe_native/functions/femu_functions_pal.h" > "$work/scalar/mutant-admit-sum/femu_functions_pal.h"
   if cmp -s "$fe_gen" "$work/scalar/mutant-retry-double/FemuFunctionsSpec.c" ||
+     cmp -s "$fe_gen" "$work/scalar/mutant-frame-wrap/FemuFunctionsSpec.c" ||
+     cmp -s "$fe_gen" "$work/scalar/mutant-frame-limit/FemuFunctionsSpec.c" ||
      cmp -s "$fe_native/functions/femu_functions_pal.h" "$work/scalar/mutant-admit-sum/femu_functions_pal.h"; then
     echo "FAIL functions mutants: a substitution did not change the source"
     fail=$((fail + 1))
@@ -214,7 +221,7 @@ if [ -f "$fe_gen" ] && [ -f "$fe_native/functions/femu_functions_pal.h" ]; then
     scripts/emit-fn-ir.sh --source test/specs/fireemu-functions-impl.c --target "$t" "${fn_inc[@]}" -o "$work/scalar/functions_impl.$tag.ll"
     scripts/emit-fn-ir.sh --source test/specs/fireemu-functions.c --target "$t" -o "$work/scalar/functions_spec.$tag.ll"
   done
-  for m in mutant-retry-double mutant-admit-sum; do
+  for m in mutant-retry-double mutant-admit-sum mutant-frame-wrap mutant-frame-limit; do
     scripts/emit-fn-ir.sh --source test/specs/fireemu-functions-impl.c --target "$arm" --include-dir "$work/scalar/$m" "${fn_inc[@]}" \
       -o "$work/scalar/$m/functions_impl.arm64.ll"
   done

@@ -132,11 +132,11 @@ else
   echo "FAIL: $S/clock_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
-# fireemu: the retry step and the outbox admission check against their C specification
-# (verification/smt/verify_functions_equiv.smt2, parts 1 and 5).
+# fireemu: the retry step, the frame-prefix step and the outbox admission check against their C
+# specification (verification/smt/verify_functions_equiv.smt2, parts 1, 4 and 5).
 if [ -f "$S/functions_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
-    for f in retry_step_ms outbox_can_admit; do
+    for f in retry_step_ms frame_prefix_step outbox_can_admit; do
       add "femu $f = spec ($tag)" "Equal (checked)" "$S/functions_impl.$tag.ll" "$S/functions_spec.$tag.ll" - \
         "impl_$f" "spec_$f" 0
     done
@@ -145,6 +145,10 @@ if [ -f "$S/functions_impl.arm64.ll" ]; then
     "$S/functions_spec.arm64.ll" - impl_retry_step_ms spec_retry_step_ms 0
   add "mutant admit-sum != spec" "NotEqual (replayed)" "$S/mutant-admit-sum/functions_impl.arm64.ll" \
     "$S/functions_spec.arm64.ll" - impl_outbox_can_admit spec_outbox_can_admit 0
+  add "mutant frame-wrap != spec" "NotEqual (replayed)" "$S/mutant-frame-wrap/functions_impl.arm64.ll" \
+    "$S/functions_spec.arm64.ll" - impl_frame_prefix_step spec_frame_prefix_step 0
+  add "mutant frame-limit != spec" "NotEqual (replayed)" "$S/mutant-frame-limit/functions_impl.arm64.ll" \
+    "$S/functions_spec.arm64.ll" - impl_frame_prefix_step spec_frame_prefix_step 0
 else
   echo "FAIL: $S/functions_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
