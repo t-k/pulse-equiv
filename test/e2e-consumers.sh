@@ -223,5 +223,36 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's HTTP/2 frame header writer (C-with-PAL) and reader (KaRaMeL output) against
+# test/specs/fireemu-h2.c. Mutants: the reader keeps the reserved bit, the writer puts the
+# middle length byte in the last place.
+fe_wire=$fe_native/wire
+if [ -f "$fe_wire/femu_wire.c" ] && [ -f "$fe_wire/generated/FemuWireSpec.c" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  h2_inc=(--include-dir "$fe_wire/generated" --include-dir "$fe_wire" --include-dir "$fe_native/runtime" --include-dir "$fe_native/base" --include-dir "$krml_inc")
+  mkdir -p "$work/scalar/mutant-h2-reserved" "$work/scalar/mutant-h2-len"
+  perl -0pe 's/uint32_t m0 = \(uint32_t\)FemuWireSpec_mask_7bits\(b0_raw\);/uint32_t m0 = (uint32_t)b0_raw;/' \
+    "$fe_wire/generated/FemuWireSpec.c" > "$work/scalar/mutant-h2-reserved/FemuWireSpec.c"
+  perl -0pe 's/out\[2\] = \(uint8_t\)\(len24 % 256U\);/out[2] = (uint8_t)((len24 \/ 256U) % 256U);/' \
+    "$fe_wire/femu_wire.c" > "$work/scalar/mutant-h2-len/femu_wire.c"
+  if cmp -s "$fe_wire/generated/FemuWireSpec.c" "$work/scalar/mutant-h2-reserved/FemuWireSpec.c" ||
+     cmp -s "$fe_wire/femu_wire.c" "$work/scalar/mutant-h2-len/femu_wire.c"; then
+    echo "FAIL h2 mutants: a substitution did not change the source"
+    fail=$((fail + 1))
+  fi
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-h2-impl.c --target "$t" "${h2_inc[@]}" -o "$work/scalar/h2_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-h2.c --target "$t" -o "$work/scalar/h2_spec.$tag.ll"
+  done
+  for m in mutant-h2-reserved mutant-h2-len; do
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-h2-impl.c --target "$arm" --include-dir "$work/scalar/$m" "${h2_inc[@]}" \
+      -o "$work/scalar/$m/h2_impl.arm64.ll"
+  done
+else
+  echo "SKIP fireemu-fstar HTTP/2 specs: $fe_wire/femu_wire.c not found"
+  skipped=$((skipped + 1))
+fi
+
 echo "consumer checks passed: $pass, failed: $fail, repositories skipped: $skipped"
 [ "$fail" -eq 0 ]

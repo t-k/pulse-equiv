@@ -103,6 +103,25 @@ else
   echo "FAIL: $S/functions_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: the HTTP/2 frame header (verification/smt/verify_clock_wire_equiv.smt2, part 4).
+# read takes any 9 bytes, roundtrip writes the fields and reads them back, reread reads any 9
+# bytes and writes them back.
+if [ -f "$S/h2_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    add "femu h2 read = spec ($tag)" "Equal (checked)" "$S/h2_impl.$tag.ll" "$S/h2_spec.$tag.ll" - impl_h2_read spec_h2_read 9
+    add "femu h2 roundtrip = spec ($tag)" "Equal (checked)" "$S/h2_impl.$tag.ll" "$S/h2_spec.$tag.ll" - impl_h2_roundtrip spec_h2_roundtrip 0
+    add "femu h2 reread = spec ($tag)" "Equal (checked)" "$S/h2_impl.$tag.ll" "$S/h2_spec.$tag.ll" - impl_h2_reread spec_h2_reread 9
+  done
+  add "mutant h2-reserved != spec (read)" "NotEqual (replayed)" "$S/mutant-h2-reserved/h2_impl.arm64.ll" "$S/h2_spec.arm64.ll" - \
+    impl_h2_read spec_h2_read 9
+  add "mutant h2-len != spec (roundtrip)" "NotEqual (replayed)" "$S/mutant-h2-len/h2_impl.arm64.ll" "$S/h2_spec.arm64.ll" - \
+    impl_h2_roundtrip spec_h2_roundtrip 0
+  add "mutant h2-len != spec (reread)" "NotEqual (replayed)" "$S/mutant-h2-len/h2_impl.arm64.ll" "$S/h2_spec.arm64.ll" - \
+    impl_h2_reread spec_h2_reread 9
+else
+  echo "FAIL: $S/h2_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # Vector reductions against scalar folds written by hand (4 bytes).
 R="$ROOT/test/fixtures/reduce.ll"
 for op in add and or xor umax umin smax smin; do
