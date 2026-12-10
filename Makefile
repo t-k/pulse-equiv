@@ -43,9 +43,12 @@ FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES
 .PHONY: verify-fstar
 verify-fstar: $(FSTAR_CHECKED)
 
+# Each check appends "module seconds" to build/fstar-times.txt, so the module on the
+# critical path of a slow run can be read off afterwards.
 $(FSTAR_CACHE)/PEquiv.%.fst.checked: proof/fstar/PEquiv.%.fst
 	@mkdir -p $(FSTAR_CACHE)
-	$(FSTAR) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $<
+	@start=$$(date +%s); $(FSTAR) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $< && \
+	  echo "$* $$(( $$(date +%s) - start ))" >> build/fstar-times.txt
 	@touch $@
 
 build/fstar.deps: $(wildcard proof/fstar/PEquiv.*.fst) tools/fstar-deps.py

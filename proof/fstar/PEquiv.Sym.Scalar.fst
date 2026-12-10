@@ -245,6 +245,77 @@ let sbin_shl_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys
   let (c3, _) = finish c2 pin (lnot small) rs in
   ext_trans c c2 c3
 
+(* ---- shl nuw: the shift lost a set bit when shifting back does not give a ---- *)
+
+let shl_nuw_arith (w:pos) (a b:nat)
+  : Lemma (requires a < pow2 w /\ b < w)
+          (ensures (((a * pow2 b) % pow2 w) / pow2 b == a) <==> a * pow2 b < pow2 w) =
+  let p = pow2 (w - b) in
+  M.pow2_multiplication_modulo_lemma_2 a w b;
+  M.cancel_mul_div (a % p) (pow2 b);
+  M.pow2_plus (w - b) b;
+  if a < p then begin
+    M.small_mod a p;
+    M.lemma_mult_lt_right (pow2 b) a p
+  end else
+    M.lemma_mult_le_right (pow2 b) p a
+
+let sbin_shl_nuw (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let w = length xs in
+  let (c1, small) = ult_word c ys (const_bits w w) in
+  let (c2, rs) = shl_var c1 xs ys 0 in
+  let (c3, back) = sbin_lshr c2 (LConst false) rs ys in
+  let (c4, same) = eq_bits c3 back.bits xs in
+  let (c5, viol) = mk_or c4 (lnot small) (lnot same) in
+  finish c5 pin viol rs
+
+#push-options "--z3rlimit 120"
+let sbin_shl_nuw_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w /\
+                    fl.nuw /\ not fl.nsw)
+          (ensures op_spec asg Shl fl w c pin xs ys (sbin_shl_nuw c pin xs ys)) =
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  bval_bound asg c xs;
+  const_bits_ok asg c w w;
+  lt_pow2 w;
+  M.small_mod w (pow2 w);
+  let (c1, small) = ult_word c ys (const_bits w w) in
+  ult_word_ok asg c ys (const_bits w w);
+  ext_wfs c c1 xs; ext_wfs c c1 ys; ext_bval asg c c1 xs; ext_bval asg c c1 ys;
+  let (c2, rs) = shl_var c1 xs ys 0 in
+  shl_var_ok asg c1 xs ys 0;
+  assert_norm (pow2 0 == 1);
+  ext_trans c c1 c2;
+  ext_wfs c1 c2 xs; ext_wfs c1 c2 ys; ext_bval asg c1 c2 xs; ext_bval asg c1 c2 ys;
+  let r = bval asg c2 rs in
+  assert (r == (a * pow2 b) % pow2 w);
+  sbin_lshr_ok asg no_flags w c2 (LConst false) rs ys;
+  let (c3, back) = sbin_lshr c2 (LConst false) rs ys in
+  ext_trans c c2 c3;
+  ext_wfs c2 c3 xs; ext_bval asg c2 c3 xs;
+  ext_wfs c2 c3 rs; ext_bval asg c2 c3 rs;
+  eq_bits_ok asg c3 back.bits xs;
+  let (c4, same) = eq_bits c3 back.bits xs in
+  ext_trans c1 c2 c3; ext_trans c c3 c4; ext_trans c1 c3 c4;
+  ext_wfs c3 c4 rs; ext_bval asg c3 c4 rs;
+  ext_wf c1 c4 small; ext_lval asg c1 c4 small;
+  lnot_ok asg c4 small; lnot_ok asg c4 same;
+  mk_or_ok asg c4 (lnot small) (lnot same);
+  let (c5, viol) = mk_or c4 (lnot small) (lnot same) in
+  ext_trans c c4 c5;
+  ext_wfs c4 c5 rs; ext_bval asg c4 c5 rs;
+  ext_wf c c5 pin; ext_lval asg c c5 pin;
+  (if b < w then begin
+     bval_bound asg c2 rs;
+     M.small_mod r (pow2 w);
+     shl_nuw_arith w a b
+   end);
+  finish_ok asg c5 w pin viol rs;
+  let (c6, _) = finish c5 pin viol rs in
+  ext_trans c c5 c6
+#pop-options
+
 (* ---- the dispatcher ---- *)
 
 (* ---- ashr: shift the complement when the sign bit is set ---- *)
@@ -474,7 +545,10 @@ let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : opt
   | And -> Some (sbin_and c pin xs ys)
   | Or -> Some (sbin_or fl c pin xs ys)
   | Xor -> Some (sbin_xor c pin xs ys)
-  | Shl -> if fl.nuw || fl.nsw then None else Some (sbin_shl c pin xs ys)
+  | Shl ->
+    if fl.nsw then None
+    else if fl.nuw then Some (sbin_shl_nuw c pin xs ys)
+    else Some (sbin_shl c pin xs ys)
   | LShr -> if fl.exact then None else Some (sbin_lshr c pin xs ys)
   | AShr -> if fl.exact then None else Some (sbin_ashr c pin xs ys)
   | Mul -> None      (* no circuit yet *)
@@ -507,7 +581,10 @@ let sbin_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (x y:ssca
    | And -> sbin_and_ok asg fl w c0 pin xs ys
    | Or -> sbin_or_ok asg fl w c0 pin xs ys
    | Xor -> sbin_xor_ok asg fl w c0 pin xs ys
-   | Shl -> if fl.nuw || fl.nsw then () else sbin_shl_ok asg fl w c0 pin xs ys
+   | Shl ->
+     if fl.nsw then ()
+     else if fl.nuw then sbin_shl_nuw_ok asg fl w c0 pin xs ys
+     else sbin_shl_ok asg fl w c0 pin xs ys
    | LShr -> if fl.exact then () else sbin_lshr_ok asg fl w c0 pin xs ys
    | AShr -> if fl.exact then () else sbin_ashr_ok asg fl w c0 pin xs ys
    | Mul -> ()

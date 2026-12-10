@@ -160,5 +160,37 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's 128-bit clock helpers (femu_i128_cmp_limbs, femu_i128_checked_add/sub) against
+# test/specs/fireemu-clock.c, which computes in native 128-bit arithmetic. Two mutants: the
+# compare reads lo with <= and the add drops the carry when the low halves sum to exactly 2^64.
+fe_native=${FIREEMU_DIR:-../fireemu-fstar}/native
+if [ -f "$fe_native/io/femu_clock.c" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  clock_inc=(--include-dir "$fe_native/io" --include-dir "$fe_native/runtime" --include-dir "$fe_native/base" --include-dir "$krml_inc")
+  mkdir -p "$work/scalar/mutant-cmp-lo" "$work/scalar/mutant-add-carry"
+  cp "$fe_native/io/femu_clock.c" "$work/scalar/mutant-cmp-lo/"
+  perl -0pe 's/if \(lo_a < lo_b\) \{/if (lo_a <= lo_b) {/' "$fe_native/io/femu_clock.h" > "$work/scalar/mutant-cmp-lo/femu_clock.h"
+  cp "$fe_native/io/femu_clock.h" "$work/scalar/mutant-add-carry/"
+  perl -0pe 's/uint64_t carry = sum_lo < a\.lo \? 1ULL : 0ULL;/uint64_t carry = sum_lo < a.lo \&\& sum_lo != 0ULL ? 1ULL : 0ULL;/' \
+    "$fe_native/io/femu_clock.c" > "$work/scalar/mutant-add-carry/femu_clock.c"
+  if cmp -s "$fe_native/io/femu_clock.h" "$work/scalar/mutant-cmp-lo/femu_clock.h" ||
+     cmp -s "$fe_native/io/femu_clock.c" "$work/scalar/mutant-add-carry/femu_clock.c"; then
+    echo "FAIL clock mutants: a substitution did not change the source"
+    fail=$((fail + 1))
+  fi
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-clock-impl.c --target "$t" "${clock_inc[@]}" -o "$work/scalar/clock_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-clock.c --target "$t" -o "$work/scalar/clock_spec.$tag.ll"
+  done
+  for m in mutant-cmp-lo mutant-add-carry; do
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-clock-impl.c --target "$arm" --include-dir "$work/scalar/$m" "${clock_inc[@]}" \
+      -o "$work/scalar/$m/clock_impl.arm64.ll"
+  done
+else
+  echo "SKIP fireemu-fstar clock specs: $fe_native/io/femu_clock.c not found"
+  skipped=$((skipped + 1))
+fi
+
 echo "consumer checks passed: $pass, failed: $fail, repositories skipped: $skipped"
 [ "$fail" -eq 0 ]

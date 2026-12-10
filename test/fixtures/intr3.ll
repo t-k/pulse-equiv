@@ -247,3 +247,47 @@ define i64 @dbl_shl12(i64 %x) {
   %r = shl i64 %d, 12
   ret i64 %r
 }
+
+; shl nuw: poison when a set bit is shifted out
+define i64 @shl_nuw3(i64 %x) {
+  %r = shl nuw i64 %x, 3
+  ret i64 %r
+}
+
+define i64 @shl3(i64 %x) {
+  %r = shl i64 %x, 3
+  ret i64 %r
+}
+
+define i64 @shl_nuw3_masked(i64 %x) {
+  %m = and i64 %x, 2305843009213693951
+  %r = shl nuw i64 %m, 3
+  ret i64 %r
+}
+
+define i64 @shl3_masked(i64 %x) {
+  %m = and i64 %x, 2305843009213693951
+  %r = shl i64 %m, 3
+  ret i64 %r
+}
+
+; by a variable amount: the low byte shifted by at most 7 never loses a bit of an i32
+define i32 @shl_nuw_var(i32 %x, i32 %n) {
+  %lo = and i32 %x, 255
+  %s = and i32 %n, 7
+  %r = shl nuw i32 %lo, %s
+  ret i32 %r
+}
+
+define i32 @shl_var_plain(i32 %x, i32 %n) {
+  %lo = and i32 %x, 255
+  %s = and i32 %n, 7
+  %r = shl i32 %lo, %s
+  ret i32 %r
+}
+
+; shl nsw has no circuit yet
+define i64 @shl_nsw3(i64 %x) {
+  %r = shl nsw i64 %x, 3
+  ret i64 %r
+}

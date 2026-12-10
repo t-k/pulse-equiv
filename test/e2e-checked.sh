@@ -67,6 +67,25 @@ if [ -f "$S/tx_agg.arm64.ll" ]; then
     impl_checked_add_fits spec_add_fits 0
 fi
 
+# fireemu: the 128-bit clock helpers against their C specification in native 128-bit
+# arithmetic (verification/smt/verify_clock_wire_equiv.smt2, parts 1-3, restated the limb code).
+if [ -f "$S/clock_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in cmp add_fits add_hi add_lo sub_fits sub_hi sub_lo; do
+      add "femu_i128 $f = spec ($tag)" "Equal (checked)" "$S/clock_impl.$tag.ll" "$S/clock_spec.$tag.ll" - \
+        "impl_i128_$f" "spec_i128_$f" 0
+    done
+  done
+  add "mutant cmp-lo != spec" "NotEqual (replayed)" "$S/mutant-cmp-lo/clock_impl.arm64.ll" "$S/clock_spec.arm64.ll" - \
+    impl_i128_cmp spec_i128_cmp 0
+  add "mutant add-carry != spec (hi)" "NotEqual (replayed)" "$S/mutant-add-carry/clock_impl.arm64.ll" "$S/clock_spec.arm64.ll" - \
+    impl_i128_add_hi spec_i128_add_hi 0
+  add "mutant add-carry != spec (fits)" "NotEqual (replayed)" "$S/mutant-add-carry/clock_impl.arm64.ll" "$S/clock_spec.arm64.ll" - \
+    impl_i128_add_fits spec_i128_add_fits 0
+else
+  echo "FAIL: $S/clock_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # Vector reductions against scalar folds written by hand (4 bytes).
 R="$ROOT/test/fixtures/reduce.ll"
 for op in add and or xor umax umin smax smin; do
@@ -83,6 +102,10 @@ add "reduce with the poison lane masked off" "Equal (checked)" "$R" "$R" - red_u
 # fshl/fshr, bswap, ctpop, abs, ucmp/scmp against open-coded forms (integer parameters).
 I="$ROOT/test/fixtures/intr3.ll"
 add "shl i64 by 13 = (x + x) << 12" "Equal (checked)" "$I" "$I" - shl13 dbl_shl12 0
+add "shl nuw may lose a bit, shl may not" "NotEqual (replayed)" "$I" "$I" - shl_nuw3 shl3 0
+add "shl nuw of a masked value = shl" "Equal (checked)" "$I" "$I" - shl_nuw3_masked shl3_masked 0
+add "shl nuw by a bounded amount = shl" "Equal (checked)" "$I" "$I" - shl_nuw_var shl_var_plain 0
+add "shl nsw" "Refused (outside the checked fragment)" "$I" "$I" - shl_nsw3 shl_nsw3 0
 add "fshl(x, x, 13) = rotate by shifts" "Equal (checked)" "$I" "$I" - rotl13 rotl13_open 0
 add "fshl(x, x, 13) != rotate by 12" "NotEqual (replayed)" "$I" "$I" - rotl13 rotl12_open 0
 add "fshr(x, x, n) = fshl(x, x, -n)" "Equal (checked)" "$I" "$I" - rotr_var rotl_neg 0
