@@ -11,28 +11,38 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-span.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 tag="$(cat "$1" "$3" "$5" | shasum -a 256 | cut -c1-16)$(printf '%s|%s' "$2" "$4" | shasum -a 256 | cut -c1-8)"
 mod="Span$tag"
+# The translator refuses IR outside the accepted subset; that is a verdict too.
+translate() { # FILE FN OUT SIDE
+  if ! "$ROOT/build/pequiv" fstar --fn "$1" "$2" > "$3" 2> "$3.err"; then
+    echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
+    exit 3
+  fi
+}
+translate "$1" "$2" "$work/fa.txt" A
+translate "$3" "$4" "$work/fb.txt" B
 {
   echo "module $mod"
   echo "open PEquiv.IR"
   echo "open PEquiv.Span.Inv"
-  echo "let fa : func ="; "$ROOT/build/pequiv" fstar --fn "$1" "$2"
-  echo "let fb : func ="; "$ROOT/build/pequiv" fstar --fn "$3" "$4"
+  echo "let fa : func ="; cat "$work/fa.txt"
+  echo "let fb : func ="; cat "$work/fb.txt"
   cat "$5"
   echo "let problems (u:unit) = PEquiv.Verdict.Span.problems fa fb cert"
+  echo "let shape (u:unit) : list (nat & nat) = (0, cert.entry_width) :: FStar.List.Tot.map (fun (ct:cut) -> (PEquiv.Span.Obl.lives_len ct, ct.width)) cert.cuts"
   echo "let check (proofs:list (list PEquiv.Lrat.step)) : bool = PEquiv.Verdict.Span.check_span fa fb cert proofs"
 } > "$work/$mod.fst"
-cp "$ROOT/tools/span-driver.ml" "$work/"
+cp "$ROOT/tools/span-driver.ml" "$ROOT/tools/lrat_trim.ml" "$work/"
 cd "$work"
 mkdir cache
 "$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
   --already_cached 'PEquiv' --cache_checked_modules "$mod.fst" > fstar.log 2>&1 || { cat fstar.log; exit 4; }
 "$FSTAR_HOME/bin/fstar.exe" --include "$ROOT/proof/fstar" --include "$ROOT/build/fstar-cache" --cache_dir cache \
-  --codegen OCaml --custard_entry "$mod.problems" --custard_entry "$mod.check" -o Kern.ml "$mod.fst" > extract.log 2>&1 || { cat extract.log; exit 4; }
+  --codegen OCaml --custard_entry "$mod.problems" --custard_entry "$mod.shape" --custard_entry "$mod.check" -o Kern.ml "$mod.fst" > extract.log 2>&1 || { cat extract.log; exit 4; }
 lower="$(printf '%s' "$mod" | sed 's/^S/s/')"
 grep -q "${lower}_check" Kern.ml || { echo "check-span: the extraction does not contain this pair"; exit 4; }
-sed -i.bak -e "s/${lower}_problems/problems/g; s/${lower}_check/check/g; s/pEquiv_Lrat_step/step/g" Kern.ml
+sed -i.bak -e "s/${lower}_problems/problems/g; s/${lower}_shape/shape/g; s/${lower}_check/check/g; s/pEquiv_Lrat_step/step/g" Kern.ml
 PATH="/usr/bin:$PATH" OCAMLPATH="$FSTAR_HOME/lib" opam exec --switch pequiv -- \
-  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml span-driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
+  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml span-driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
 limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
 perl -e 'alarm shift; exec @ARGV' "$limit" ./checker "$work" "$SOLVER" || rc=$?

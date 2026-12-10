@@ -12,26 +12,10 @@ let write_dimacs path (f : Z.t list list) =
   close_out oc;
   (nvars, List.length f)
 
-(* "id lits 0 hints 0"; deletion lines ("id d ...") are dropped. *)
+(* The proof, trimmed to the steps the empty clause needs (Lrat_trim). *)
 let parse_lrat path =
-  let ic = open_in path in
-  let steps = ref [] in
-  (try
-     while true do
-       let toks = List.filter (fun s -> s <> "") (String.split_on_char ' ' (input_line ic)) in
-       match toks with
-       | _ :: "d" :: _ | [] -> ()
-       | id :: rest ->
-         let rec split acc = function
-           | "0" :: tl -> (List.rev acc, tl)
-           | x :: tl -> split (Z.of_string x :: acc) tl
-           | [] -> (List.rev acc, []) in
-         let (lits, rest) = split [] rest in
-         let (hints, _) = split [] rest in
-         steps := { Kern.id = Z.of_string id; lits; hints } :: !steps
-     done
-   with End_of_file -> close_in ic);
-  List.rev !steps
+  let (rows, _, _) = Lrat_trim.read path in
+  List.map (fun (r : Lrat_trim.row) -> { Kern.id = Z.of_int r.id; lits = Lrat_trim.z_list r.lits; hints = Lrat_trim.z_list r.hints }) rows
 
 (* The solver's assignment ("v 1 -2 ... 0" lines), as the set of true variables. *)
 let parse_model path =

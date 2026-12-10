@@ -1,0 +1,6 @@
+# Span mode cases: which build pair, which edit of the source (SIMD side),
+# which edit of the certificate, and whether the solver is honest.
+pair: neon, sse2
+src: none, stride15, stride32, block-result, tail-threshold, tail-skip-last
+cert: none, rank-up, width15, no-bound
+solver: honest, lying

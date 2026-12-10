@@ -6,13 +6,9 @@ Those projects prove that a NEON kernel, an SSE2 kernel and a scalar reference a
 
 ## Status
 
-Milestone 1 of 4. What exists today:
-
-- `pequiv` translates two functions from a strict subset of textual LLVM IR into one QF_BV script.
-- `pequiv-check` runs Z3 on it and prints a verdict with a counterexample.
-- Eight real kernels (four from `pulsetok`, four from `fireemu-fstar`) are checked NEON = scalar, SSE2 = scalar and NEON = SSE2, and five edits of the shipped header are each classified as expected.
-
-What does not exist yet: the F* semantics and the verified checker. Until then the positive verdict is named `OracleEqual`, because it trusts this translator and Z3.
+- The Z3 path (`pequiv-check`, verdict `OracleEqual`) compares fixed-size kernels quickly and trusts the translator and Z3.
+- The checked path (`tools/check-pair.sh`, verdict `Equal (checked)`) compares fixed-size kernels with a theorem behind the positive answer.
+- Span mode (`tools/check-span.sh`, verdict `Equal (checked, every length)`) compares two `(ptr, i64 length)` functions with loops for every buffer length, given a certificate of cut points and invariants.
 
 ## Use
 
@@ -75,7 +71,7 @@ make test-consumers  # real kernels from ../pulsetok, ../fireemu-fstar and ../pu
 
 1. M1 (done): automatic comparison from real C, Z3 as an unverified oracle.
 2. M2 (done): core IR semantics in F*, bit-blasting to circuits and CNF, and a checker with a soundness theorem that connects the two functions and the contract to the CNF, so a correct UNSAT proof of the wrong formula cannot yield `Equal (checked)`.
-3. M3: one arbitrary-length loop (`span_is_pure_ascii` in `pulsetok`) from the 16-byte lemma, with initial, preserved, early-exit, tail and progress obligations tied to the real CFG.
+3. M3 (done for hand-written certificates): loops of any length, checked against a certificate of cut points and invariants (span mode below). `span_is_pure_ascii` in `pulsetok` is proved NEON = scalar and SSE2 = scalar for every length.
 4. Later: target intrinsics (`llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32cx`), rewrite-based preprocessing, function contracts.
 
 ## The checked path
@@ -92,3 +88,17 @@ Verdicts: `Equal (checked)`, `NotEqual (replayed)` (the solver's assignment was 
 Not in the checked fragment yet: `mul`, `shl nuw/nsw`, `lshr/ashr exact`, vector `select` on a scalar condition, poison constants, vector return values. Control flow that joins is merged: the executor (`PEquiv.Sym.Front`) keeps a frontier of guarded states, merges the states waiting at the same block and runs each block once. `FUEL` bounds the number of blocks executed per function after merging.
 
 `make test-e2e-checked` runs the consumer kernels through this path. It needs OCaml 5.3.0 in the opam switch `pequiv`.
+
+## Span mode
+
+`tools/check-span.sh A.ll FN_A B.ll FN_B CERT.fst` compares two functions of type `(ptr, i64) -> ...` for every buffer length below 2^63:
+
+- `PEquiv.Verdict.Span.check_span_sound`: if `check_span fa fb cert proofs` returns true, then `PEquiv.Equiv.Span.equivalent_span fa fb`: for every initialized buffer of length `n < 2^63` passed as `(buffer, n)` and every way of resolving `freeze`, both functions return the same defined value.
+- The certificate (`PEquiv.Span.Thm.cert`, see `test/span/*.cert.fst`) lists cut points: a pair of blocks, the live registers of each side, an invariant written as a straight-line IR program over the length and those registers, a rank that must decrease, the register that gives the window origin, and the window width. Nothing in it is trusted: a wrong certificate gives `Unknown` or `Refused`.
+- The checker builds one obligation for the entry and one per cut. Each starts from fresh values that satisfy the invariant, runs both sides until every path has returned or reached a cut, and asks that the returns agree or the reached cut's invariant hold with a smaller rank. Each obligation is a separate CNF with its own LRAT proof. `PEquiv.Span.Thm` turns the obligations into the theorem by strong induction on the rank.
+- Memory in an obligation is a window of `width` symbolic bytes at the origin; a read outside it makes the obligation fail to build.
+- The driver keeps only the proof steps the empty clause depends on (`tools/lrat_trim.ml`, untrusted).
+
+Verdicts: `Equal (checked, every length)`, `Unknown` (an obligation is satisfiable: the invariant is too weak or the functions differ; the driver prints the length, live values and window of the assignment), `Refused` (an obligation could not be built).
+
+`make test-span-checked` builds `span_is_pure_ascii` from `../pulsetok` four ways (`scripts/emit-span-ir.sh`) and runs the cases of the PICT table `test/span/span.cases.tsv`: both pairs, five edits of the SIMD source, three edits of each certificate, and a lying solver; every edit must keep the pair from coming out Equal. The 27 cases take about 100 s with 8 jobs on an Apple M-series machine; NEON = scalar alone takes about 85 s (SAT 43 s for the 16-byte loop, proof check 26 s).

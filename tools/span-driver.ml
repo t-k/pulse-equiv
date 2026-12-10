@@ -14,55 +14,10 @@ let write_dimacs path (f : Z.t list list) =
   close_out oc;
   (nvars, List.length f)
 
-(* Reads an LRAT proof and keeps only the steps the empty clause depends on,
-   walking the hints backwards from it. The result is still a proof in the
-   same order; the verified checker accepts or rejects it on its own, so the
-   trimming is not trusted. *)
 let parse_lrat path =
-  let ic = open_in path in
-  let rows = ref [] in
-  let ints toks =
-    let rec split acc = function
-      | "0" :: tl -> (Array.of_list (List.rev acc), tl)
-      | x :: tl -> split (int_of_string x :: acc) tl
-      | [] -> (Array.of_list (List.rev acc), []) in
-    split [] toks in
-  (try
-     while true do
-       let toks = List.filter (fun s -> s <> "") (String.split_on_char ' ' (input_line ic)) in
-       match toks with
-       | _ :: "d" :: _ | [] -> ()
-       | id :: rest ->
-         let (lits, rest) = ints rest in
-         let (hints, _) = ints rest in
-         rows := (int_of_string id, lits, hints) :: !rows
-     done
-   with End_of_file -> close_in ic);
-  let rows = Array.of_list (List.rev !rows) in
-  let n = Array.length rows in
-  let last = let rec go i = if i >= n then n - 1 else (let (_, l, _) = rows.(i) in if l = [||] then i else go (i + 1)) in go 0 in
-  let index = Hashtbl.create (2 * n + 1) in
-  Array.iteri (fun i (id, _, _) -> Hashtbl.replace index id i) rows;
-  let keep = Array.make n false in
-  if last >= 0 then keep.(last) <- true;
-  for i = last downto 0 do
-    if keep.(i) then
-      let (_, _, hints) = rows.(i) in
-      Array.iter (fun h -> match Hashtbl.find_opt index h with
-                           | Some j when j < i -> keep.(j) <- true
-                           | _ -> ()) hints
-  done;
-  let z a = Array.to_list (Array.map Z.of_int a) in
-  let out = ref [] and kept = ref 0 in
-  for i = last downto 0 do
-    if keep.(i) then begin
-      let (id, lits, hints) = rows.(i) in
-      incr kept;
-      out := { Kern.id = Z.of_int id; lits = z lits; hints = z hints } :: !out
-    end
-  done;
-  Printf.printf "  proof: %d steps, %d kept\n%!" n !kept;
-  !out
+  let (rows, n, kept) = Lrat_trim.read path in
+  Printf.printf "  proof: %d steps, %d kept\n%!" n kept;
+  List.map (fun (r : Lrat_trim.row) -> { Kern.id = Z.of_int r.id; lits = Lrat_trim.z_list r.lits; hints = Lrat_trim.z_list r.hints }) rows
 
 let parse_model path =
   let ic = open_in path in
@@ -78,9 +33,11 @@ let parse_model path =
    with End_of_file -> close_in ic);
   truth
 
-(* For a satisfiable obligation, the buffer size and the live slots of the
-   assignment (PEquiv.Span.Asg: size at 0..63, slot s bit j at 64+65s+j). *)
-let describe truth (inputs : (Z.t * Z.t) list) =
+(* For a satisfiable obligation, the buffer size, the live slots and the
+   window bytes of the assignment (PEquiv.Span.Asg: size at 0..63, slot s bit
+   j at 64+65s+j with bit 64 the poison flag, window byte b bit j at
+   64+65l+8b+j for l slots). *)
+let describe truth (inputs : (Z.t * Z.t) list) (slots, width) =
   let bits = Hashtbl.create 1024 in
   List.iter (fun (gate, var) ->
       Hashtbl.replace bits (Z.to_int var) (Hashtbl.mem truth (Z.to_int gate))) inputs;
@@ -89,16 +46,21 @@ let describe truth (inputs : (Z.t * Z.t) list) =
     let r = ref Z.zero in
     for j = width - 1 downto 0 do r := Z.add (Z.shift_left !r 1) (if bit (base + j) then Z.one else Z.zero) done; !r in
   Printf.printf "  N = %s\n" (Z.to_string (word 0 64));
-  let s = ref 0 in
-  while Hashtbl.mem bits (64 + 65 * !s) do
-    let base = 64 + 65 * !s in
-    Printf.printf "  slot %d = %s%s\n" !s (Z.to_string (word base 64)) (if bit (base + 64) then " (poison)" else "");
-    incr s
-  done
+  for s = 0 to slots - 1 do
+    let base = 64 + 65 * s in
+    Printf.printf "  slot %d = %s%s\n" s (Z.to_string (word base 64)) (if bit (base + 64) then " (poison)" else "")
+  done;
+  if width > 0 then begin
+    let base = 64 + 65 * slots in
+    Printf.printf "  window =";
+    for b = 0 to width - 1 do Printf.printf " %02x" (Z.to_int (word (base + 8 * b) 8)) done;
+    print_newline ()
+  end
 
 let () =
   let dir = Sys.argv.(1) and solver = Sys.argv.(2) in
   let probs = Kern.problems () in
+  let shapes = List.map (fun (l, w) -> (Z.to_int l, Z.to_int w)) (Kern.shape ()) in
   let name i = if i = 0 then "entry" else Printf.sprintf "cut %d" (i - 1) in
   let results = List.mapi (fun i p ->
       match p with
@@ -115,7 +77,7 @@ let () =
         Printf.printf "%s: %d vars, %d clauses (build %.2fs); solver exit %d (%.2fs)\n%!"
           (name i) nvars nclauses (t1 -. t0) rc (now () -. t1);
         if rc = 20 then `Proof (parse_lrat proof)
-        else if rc = 10 then (describe (parse_model log) inputs; `Sat)
+        else if rc = 10 then (describe (parse_model log) inputs (List.nth shapes i); `Sat)
         else `Failed) probs in
   let first_bad pred = let rec go i = function [] -> None | r :: tl -> if pred r then Some i else go (i + 1) tl in go 0 results in
   (match first_bad (fun r -> r = `Refused) with

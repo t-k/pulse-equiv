@@ -65,3 +65,9 @@ test-diff-fstar: build/pequiv verify-fstar
 .PHONY: test-e2e-checked
 test-e2e-checked: build/pequiv verify-fstar
 	test/e2e-checked.sh
+
+# Span mode (every buffer length) on pulsetok's span_is_pure_ascii, with
+# source and certificate mutants (needs ../pulsetok and verify-fstar).
+.PHONY: test-span-checked
+test-span-checked: build/pequiv verify-fstar
+	test/span-checked.sh

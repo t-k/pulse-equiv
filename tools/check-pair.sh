@@ -11,18 +11,27 @@ trap 'rm -rf "$work"' EXIT
 # extraction left over from another pair can never be taken for this one.
 tag="$(cat "$1" "$3" | shasum -a 256 | cut -c1-16)$(printf '%s|%s|%s|%s' "$2" "$4" "$5" "$6" | shasum -a 256 | cut -c1-8)"
 mod="Pair$tag"
+# The translator refuses IR outside the accepted subset; that is a verdict too.
+translate() { # FILE FN OUT SIDE
+  if ! "$ROOT/build/pequiv" fstar --fn "$1" "$2" > "$3" 2> "$3.err"; then
+    echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
+    exit 3
+  fi
+}
+translate "$1" "$2" "$work/fa.txt" A
+translate "$3" "$4" "$work/fb.txt" B
 {
   echo "module $mod"
   echo "open PEquiv.IR"
-  echo "let fa : func ="; "$ROOT/build/pequiv" fstar --fn "$1" "$2"
-  echo "let fb : func ="; "$ROOT/build/pequiv" fstar --fn "$3" "$4"
+  echo "let fa : func ="; cat "$work/fa.txt"
+  echo "let fb : func ="; cat "$work/fb.txt"
   echo "let problem (u:unit) = PEquiv.Verdict.problem $5 fa fb $6"
   echo "let check (proof:list PEquiv.Lrat.step) : bool = PEquiv.Verdict.check $5 fa fb $6 proof"
   echo "let refute (m:list nat) (args:list PEquiv.Sem.value) (oa ob:list nat) : bool = PEquiv.Refute.refutes $5 fa fb $6 m args oa ob"
   echo "let params (u:unit) = fa.params"
   echo "let bytes : nat = $5"
 } > "$work/$mod.fst"
-cp "$ROOT/tools/driver.ml" "$work/"
+cp "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" "$work/"
 cd "$work"
 # The pair's own checked file goes to a private directory: runs in parallel
 # would otherwise overwrite each other's Kern.fst.checked.
@@ -34,7 +43,7 @@ mkdir cache
 grep -q "pair${tag}_check" Kern.ml || { echo "check-pair: the extraction does not contain this pair"; exit 4; }
 sed -i.bak -e "s/pair${tag}_problem/problem/g; s/pair${tag}_check/check/g; s/pair${tag}_refute/refute/g; s/pair${tag}_params/params/g; s/pair${tag}_bytes/bytes/g; s/pEquiv_Lrat_step/step/g" Kern.ml
 PATH="/usr/bin:$PATH" OCAMLPATH="$FSTAR_HOME/lib" opam exec --switch pequiv -- \
-  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
+  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
 # A run that exceeds the limit proves nothing: report it as Unknown.
 limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
