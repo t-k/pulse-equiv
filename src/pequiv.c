@@ -43,6 +43,9 @@ enum {
 
 typedef struct arena_chunk {
   struct arena_chunk *next;
+  /* The block handed out: aligned for every type stored here, u128 included (the structures
+     holding constants need 16 bytes; the header alone gave 8). */
+  _Alignas(u128) unsigned char data[];
 } arena_chunk_t;
 
 static arena_chunk_t *g_arena;
@@ -65,15 +68,17 @@ static void *arena_alloc(size_t size) {
     fprintf(stderr, "unsupported: allocation too large\n");
     fail_exit();
   }
-  arena_chunk_t *chunk = malloc(sizeof(arena_chunk_t) + size);
+  size_t align = _Alignof(arena_chunk_t);
+  size_t total = (sizeof(arena_chunk_t) + size + align - 1) / align * align;
+  arena_chunk_t *chunk = aligned_alloc(align, total);
   if (chunk == NULL) {
     fprintf(stderr, "unsupported: out of memory\n");
     fail_exit();
   }
   chunk->next = g_arena;
   g_arena = chunk;
-  memset(chunk + 1, 0, size);
-  return chunk + 1;
+  memset(chunk->data, 0, size);
+  return chunk->data;
 }
 
 static char *arena_strndup(const char *text, size_t len) {
