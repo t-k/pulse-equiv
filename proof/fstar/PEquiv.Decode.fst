@@ -179,6 +179,10 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
     let? sg = bool_ r in let? from = ty_ (snd sg) in let? a = operand_ fuel (snd from) in
     let? b = operand_ fuel (snd a) in let? into = ty_ (snd b) in
     Some (ICmp3 dst (fst sg) (fst from) (fst a) (fst b) (fst into), snd into)
+  | 14 ->
+    let? poly = nat_ r in let? rt = ty_ (snd poly) in let? a = operand_ fuel (snd rt) in
+    let? dt = ty_ (snd a) in let? b = operand_ fuel (snd dt) in let? n = nat_ (snd b) in
+    Some (ICrc dst (fst poly) (fst rt) (fst a) (fst dt) (fst b) (fst n), snd n)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

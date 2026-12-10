@@ -18,6 +18,7 @@ open PEquiv.Sym.Value
 open PEquiv.Sym.Lanes
 open PEquiv.Sym.Ptr
 open PEquiv.Sym.Intr
+open PEquiv.Sym.Crc
 module S = PEquiv.Sem
 
 type sres =
@@ -358,6 +359,13 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
          let (c', r) = scmp3 signed wt c x y in
          Some (SOk c' ((dst, SInt r) :: e) k (LConst true))
      | _ -> None)
+  | ICrc dst poly rt a dt b n ->
+    (match rt, dt, seval_operand e rt a, seval_operand e dt b with
+     | TInt wr, TInt _, Some (SInt x), Some (SInt y) ->
+       (match scrc poly wr n c x y with
+        | None -> None
+        | Some (c', r) -> Some (SOk c' ((dst, SInt r) :: e) k (LConst true)))
+     | _ -> None)
   | _ -> None     (* load, bitcast, freeze: handled in PEquiv.Sym.Mem *)
 
 let sres_spec (asg:assignment) (m:S.memory) (orc:S.oracle) (c:circuit) (e:senv) (k:nat) (i:instr)
@@ -524,6 +532,21 @@ let sexec_cmp3_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:
     end
   | _ -> ()
 
+let sexec_crc_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                 (dst:nat) (poly:nat) (rt:ty) (a:operand) (dt:ty) (b:operand) (n:nat)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (ICrc dst poly rt a dt b n)
+                             (sexec_instr sz c e k (ICrc dst poly rt a dt b n))) =
+  seval_operand_ok asg c e rt a;
+  seval_operand_ok asg c e dt b;
+  match rt, dt, seval_operand e rt a, seval_operand e dt b with
+  | TInt wr, TInt wd, Some (SInt x), Some (SInt y) ->
+    scrc_ok asg poly wr wd n c x y;
+    (match scrc poly wr n c x y with
+     | None -> ()
+     | Some (c', _) -> ext_senv asg c c' e)
+  | _ -> ()
+
 let sexec_select_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                     (dst:nat) (ct:ty) (cnd:operand) (t:ty) (a b:operand)
   : Lemma (requires senv_ok c e)
@@ -615,4 +638,5 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
   | IUn dst op t a -> sexec_un_ok asg m orc sz c e k dst op t a
   | IFsh dst left t a b z -> sexec_fsh_ok asg m orc sz c e k dst left t a b z
   | ICmp3 dst signed from a b into -> sexec_cmp3_ok asg m orc sz c e k dst signed from a b into
+  | ICrc dst poly rt a dt b n -> sexec_crc_ok asg m orc sz c e k dst poly rt a dt b n
   | _ -> ()

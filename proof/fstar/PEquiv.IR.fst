@@ -69,6 +69,9 @@ type instr =
   | IFsh : dst:nat -> left:bool -> t:ty -> a:operand -> b:operand -> c:operand -> instr
   (* llvm.ucmp and llvm.scmp: -1, 0 or 1 at type into, comparing scalars of type from. *)
   | ICmp3 : dst:nat -> signed:bool -> from:ty -> a:operand -> b:operand -> into:ty -> instr
+  (* A CRC instruction (ARMv8 CRC32[C]{B,H,W,X}, x86 SSE4.2 CRC32): the low n bits of b, of type dt,
+     go into the low 32 bits of a, of type rt, with the reflected polynomial poly. *)
+  | ICrc : dst:nat -> poly:nat -> rt:ty -> a:operand -> dt:ty -> b:operand -> n:nat -> instr
 
 type phi = {
   phi_dst : nat;

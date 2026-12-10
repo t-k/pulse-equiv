@@ -126,6 +126,20 @@ let rec popcount (w:nat) (x:nat) : Tot nat (decreases w) =
   if w = 0 then 0 else x % 2 + popcount (w - 1) (x / 2)
 
 (* bswap needs a whole, even number of bytes; LLVM rejects other widths. *)
+(* CRC with a reflected polynomial, as ARMv8 CRC32{B,H,W,X} and CRC32C{B,H,W,X} and x86 SSE4.2
+   CRC32 compute it: the low n bits of the data enter least significant first; each is xored into
+   the lowest bit of the 32-bit state, which shifts right and takes the polynomial when that bit
+   was set. There is no inversion before or after, and only the low 32 bits of the accumulator
+   count (x86's 64-bit form returns the 32-bit state zero-extended). PEquiv.Sem.TestCrc checks
+   this against the instructions run natively on arm64 and x86_64. *)
+let rec crc_feed (poly:nat) (c:nat) (d:nat) (n:nat) : Tot nat (decreases n) =
+  if n = 0 then c
+  else
+    let c1 = c / 2 in
+    crc_feed poly (if (c % 2 = 1) <> (d % 2 = 1) then bxor 32 c1 poly else c1) (d / 2) (n - 1)
+
+let crc_scalar (poly:nat) (n:nat) (a b:nat) : nat = crc_feed poly (a % pow2 32) (b % pow2 n) n
+
 let un_width_ok (op:unop) (w:pos) : bool =
   match op with
   | Bswap -> w % 16 = 0
@@ -507,6 +521,18 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
          (match eval_operand e from a, eval_operand e from b with
           | Ok (VInt x), Ok (VInt y) ->
             Ok ((dst, VInt (lift2 (fun p q -> Some (cmp3_scalar signed wf wt p q)) x y)) :: e, k)
+          | Bad err, _ -> Bad err
+          | _, Bad err -> Bad err
+          | _ -> Bad EStuck)
+     | _ -> Bad EStuck)
+  | ICrc dst poly rt a dt b n ->
+    (match rt, dt with
+     | TInt wr, TInt wd ->
+       if wr < 32 || n > wd then Bad EStuck
+       else
+         (match eval_operand e rt a, eval_operand e dt b with
+          | Ok (VInt x), Ok (VInt y) ->
+            Ok ((dst, VInt (lift2 (fun p q -> Some (crc_scalar poly n p q)) x y)) :: e, k)
           | Bad err, _ -> Bad err
           | _, Bad err -> Bad err
           | _ -> Bad EStuck)

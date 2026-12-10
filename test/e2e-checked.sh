@@ -271,6 +271,46 @@ else
   echo "FAIL: $S/cel_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# The CRC instructions against each other and against a bit loop written in IR (test/fixtures/crc.ll).
+C=test/fixtures/crc.ll
+add "crc32cb = x86 crc32.32.8" "Equal (checked)" "$C" "$C" - arm_cb_byte x86_byte 0
+add "crc32cb ignores the upper data bits" "Equal (checked)" "$C" "$C" - arm_cb_dirty arm_cb_byte 0
+add "crc32cb = 8 bit steps in IR" "Equal (checked)" "$C" "$C" - sw_cb x86_byte 0
+add "crc32cb twice = crc32ch" "Equal (checked)" "$C" "$C" - arm_cb_twice arm_ch 0
+add "crc32cw = x86 crc32.32.32" "Equal (checked)" "$C" "$C" - arm_crc32cw x86_32_32 0
+add "x86 crc32.64.64 = crc32cx on the low half" "Equal (checked)" "$C" "$C" - x86_q_wide arm_cx_wide 0
+add "crc32b != crc32cb" "NotEqual (replayed)" "$C" "$C" - arm_crc32b arm_crc32cb 0
+add "crc32x != crc32cx" "NotEqual (replayed)" "$C" "$C" - arm_crc32x arm_crc32cx 0
+add "crc32ch != crc32cw" "NotEqual (replayed)" "$C" "$C" - arm_crc32ch arm_crc32cw 0
+
+# fireemu: CRC32C, the arm64 instructions against the byte loop (verification/smt/verify_crypto_equiv.smt2,
+# theorem 4), on 1, 8 and 9 bytes.
+if [ -f "$S/crc_hw.arm64.ll" ]; then
+  for n in 1 8 9; do
+    add "femu crc32c hw = byte loop ($n bytes)" "Equal (checked)" "$S/crc_hw.arm64.ll" "$S/crc_sw.arm64.ll" - \
+      "crc_update$n" "crc_update$n" "$n"
+  done
+  add "mutant crc-poly != hw" "NotEqual (replayed)" "$S/crc_hw.arm64.ll" "$S/mutant-crc-poly/crc_sw.arm64.ll" - \
+    crc_update8 crc_update8 8
+  add "mutant crc-ieee != byte loop" "NotEqual (replayed)" "$S/mutant-crc-ieee/crc_hw.arm64.ll" "$S/crc_sw.arm64.ll" - \
+    crc_update8 crc_update8 8
+else
+  echo "FAIL: $S/crc_hw.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
+# pulsetok: the image checksum, the arm64 instructions against the byte loop
+# (verification/smt/verify_simd_equiv.smt2, theorem 5), on 1, 8 and 9 bytes.
+if [ -f "$S/pt_crc_hw.arm64.ll" ]; then
+  for n in 1 8 9; do
+    add "ptok crc32c hw = byte loop ($n bytes)" "Equal (checked)" "$S/pt_crc_hw.arm64.ll" "$S/pt_crc_sw.arm64.ll" - \
+      "crc_compute$n" "crc_compute$n" "$n"
+  done
+  add "mutant crc-mask != hw" "NotEqual (replayed)" "$S/pt_crc_hw.arm64.ll" "$S/mutant-crc-mask/pt_crc_sw.arm64.ll" - \
+    crc_compute8 crc_compute8 8
+else
+  echo "FAIL: $S/pt_crc_hw.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
 if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do

@@ -275,6 +275,12 @@ define i32 @five_captures_address(ptr noundef readonly captures(address) %0) {
   ret i32 5
 }
 
+; captures(address_is_null): the body may compare the pointer with null and nothing more
+; (clang writes it for a function that checks its buffer for NULL).
+define i32 @five_captures_null(ptr noundef readonly captures(address_is_null) %0) {
+  ret i32 5
+}
+
 define i32 @five_captures_provenance(ptr captures(provenance) %0) {
   ret i32 5
 }
@@ -350,4 +356,15 @@ define i32 @fshl_arg_type(ptr %0) {
   %3 = zext i32 %2 to i64
   %4 = call i32 @llvm.fshl.i32(i32 %2, i64 %3, i32 3)
   ret i32 %4
+}
+
+; CRC instructions with the wrong data type, and with the wrong result type.
+define i32 @crc_bad_data(i32 %0, i8 %1) {
+  %3 = call i32 @llvm.aarch64.crc32cb(i32 %0, i8 %1)
+  ret i32 %3
+}
+
+define i64 @crc_bad_result(i64 %0, i64 %1) {
+  %3 = call i64 @llvm.aarch64.crc32cx(i64 %0, i64 %1)
+  ret i64 %3
 }

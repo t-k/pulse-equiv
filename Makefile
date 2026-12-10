@@ -33,7 +33,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.Lemmas Sem.Shift Circuit Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Ptr Sym.Intr Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Decode Verdict.Tokens
+FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.TestCrc Sem.Lemmas Sem.Shift Circuit Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Ptr Sym.Intr Sym.Crc Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Decode Verdict.Tokens
 
 FSTAR_CACHE = build/fstar-cache
 FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))
@@ -43,11 +43,16 @@ FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES
 .PHONY: verify-fstar
 verify-fstar: $(FSTAR_CHECKED)
 
+# Extra flags for one module: FSTAR_FLAGS_<module>. The native CRC rows normalize in under a
+# second by evaluation (--use_nbe; the option cannot be set inside a module) and in about three
+# minutes with the default normalizer.
+FSTAR_FLAGS_Sem.TestCrc = --use_nbe true
+
 # Each check appends "module seconds" to build/fstar-times.txt, so the module on the
 # critical path of a slow run can be read off afterwards.
 $(FSTAR_CACHE)/PEquiv.%.fst.checked: proof/fstar/PEquiv.%.fst
 	@mkdir -p $(FSTAR_CACHE)
-	@start=$$(date +%s); $(FSTAR) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $< && \
+	@start=$$(date +%s); $(FSTAR) $(FSTAR_FLAGS_$*) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $< && \
 	  echo "$* $$(( $$(date +%s) - start ))" >> build/fstar-times.txt
 	@touch $@
 

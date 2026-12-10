@@ -423,6 +423,34 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's femu_crc32c_update: the shipped arm64 build (__crc32cd, __crc32cb) against the
+# shipped byte loop (-DFEMU_SCALAR_SCANS), on 1, 8 and 9 bytes (test/specs/fireemu-crc.c). Mutants:
+# the byte loop's polynomial off by one bit, and the 8-byte step through the IEEE instruction.
+fe_crypto=$fe_native/crypto/femu_crypto.c
+if [ -f "$fe_crypto" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  crc_inc=(--include-dir "$fe_native/crypto" --include-dir "$fe_native/crypto/generated" --include-dir "$fe_native/json"
+           --include-dir "$fe_native/base" --include-dir "$fe_native/runtime" --include-dir "$krml_inc")
+  mkdir -p "$work/scalar/mutant-crc-poly" "$work/scalar/mutant-crc-ieee"
+  perl -0pe 's/c = \(c >> 1U\) \^ 2197175160U;/c = (c >> 1U) ^ 2197175161U;/' "$fe_crypto" > "$work/scalar/mutant-crc-poly/femu_crypto.c"
+  perl -0pe 's/state = __crc32cd\(state, w64\);/state = __crc32d(state, w64);/' "$fe_crypto" > "$work/scalar/mutant-crc-ieee/femu_crypto.c"
+  for m in mutant-crc-poly mutant-crc-ieee; do
+    if cmp -s "$fe_crypto" "$work/scalar/$m/femu_crypto.c"; then
+      echo "FAIL crc mutant $m: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+  done
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-crc.c --target "$arm" "${crc_inc[@]}" -o "$work/scalar/crc_hw.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-crc.c --target "$arm" --define FEMU_SCALAR_SCANS "${crc_inc[@]}" \
+    -o "$work/scalar/crc_sw.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-crc.c --target "$arm" --define FEMU_SCALAR_SCANS \
+    --include-dir "$work/scalar/mutant-crc-poly" "${crc_inc[@]}" -o "$work/scalar/mutant-crc-poly/crc_sw.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-crc.c --target "$arm" --include-dir "$work/scalar/mutant-crc-ieee" \
+    "${crc_inc[@]}" -o "$work/scalar/mutant-crc-ieee/crc_hw.arm64.ll"
+else
+  echo "SKIP fireemu-fstar CRC32C: $fe_crypto not found"
+  skipped=$((skipped + 1))
+fi
+
 # pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
 # against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
 # Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is
@@ -443,6 +471,7 @@ if [ -f "$pt_native/src/ptok_utf8_ucat.c" ] && [ -f "$pt_native/src/ptok_bpe.c" 
   pt_mut mutant-utf8-cont ptok_utf8_ucat.c 's/ && \(\(b2 & 0xC0U\) == 0x80U\)\)/)/'
   pt_mut mutant-heap-shift ptok_bpe.c 's/return \(\(uint64_t\)rank << 32U\) \| \(uint64_t\)left;/return ((uint64_t)rank << 31U) | (uint64_t)left;/'
   pt_mut mutant-letters-z ptok_pretok.c 's/0x0505050505050505ULL/0x0606060606060606ULL/'
+  pt_mut mutant-crc-mask ptok_vocab.c 's/uint32_t mask = lsb != 0U \? 0x82F63B78U : 0U;/uint32_t mask = lsb != 0U ? 0x82F63B79U : 0U;/'
   for t in "$arm" "$x86"; do
     tag=${t%%-*}
     for k in utf8 heap-key; do
@@ -456,6 +485,12 @@ if [ -f "$pt_native/src/ptok_utf8_ucat.c" ] && [ -f "$pt_native/src/ptok_bpe.c" 
     scripts/emit-fn-ir.sh --source "test/specs/pulsetok-${m#*:}-impl.c" --target "$arm" --include-dir "$work/scalar/${m%%:*}" \
       "${pt_inc[@]}" -o "$work/scalar/${m%%:*}/pt_${m#*:}_impl.arm64.ll"
   done
+  # The image checksum: the shipped arm64 build against the shipped byte loop (-DPTOK_SCALAR_SCANS).
+  scripts/emit-fn-ir.sh --source test/specs/pulsetok-crc.c --target "$arm" "${pt_inc[@]}" -o "$work/scalar/pt_crc_hw.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/pulsetok-crc.c --target "$arm" --define PTOK_SCALAR_SCANS "${pt_inc[@]}" \
+    -o "$work/scalar/pt_crc_sw.arm64.ll"
+  scripts/emit-fn-ir.sh --source test/specs/pulsetok-crc.c --target "$arm" --define PTOK_SCALAR_SCANS \
+    --include-dir "$work/scalar/mutant-crc-mask" "${pt_inc[@]}" -o "$work/scalar/mutant-crc-mask/pt_crc_sw.arm64.ll"
 else
   echo "SKIP pulsetok scalar specs: sources under $pt_native/src not found"
   skipped=$((skipped + 1))

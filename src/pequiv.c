@@ -231,6 +231,7 @@ typedef enum {
   OP_UN,   /* llvm.bswap, llvm.ctpop, llvm.abs: un_op indexes un_names */
   OP_FSH,  /* llvm.fshl (fsh_left) and llvm.fshr on scalars: a, b, c */
   OP_CMP3, /* llvm.ucmp and llvm.scmp (cmp3_signed): src_ty operands, ty result */
+  OP_CRC,  /* llvm.aarch64.crc32[c]{b,h,w,x}, llvm.x86.sse42.crc32.*: a of type ty, b of type src_ty */
   OP_FREEZE,
   OP_BR,
   OP_CONDBR,
@@ -260,6 +261,8 @@ typedef struct {
   int un_op;     /* index into un_names */
   bool fsh_left;
   bool cmp3_signed;
+  uint32_t crc_poly; /* the reflected polynomial */
+  uint32_t crc_fed;  /* data bits taken from b, least significant first */
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
@@ -1054,9 +1057,63 @@ static bool parse_intrinsic_cmp3(cur_t *cur, ins_t *ins, const char *callee) {
   return true;
 }
 
+/* The CRC instructions: `call iC @name(iC crc, iD data)`. Each feeds the low `fed` bits of the
+   data into the low 32 bits of the accumulator, least significant bit first, with no inversion
+   (ARMv8 CRC32{B,H,W,X} and CRC32C{B,H,W,X}; x86 SSE4.2 CRC32, whose 64-bit form also returns
+   the 32-bit result zero-extended). */
+static bool parse_intrinsic_crc(cur_t *cur, ins_t *ins, const char *callee) {
+  static const struct {
+    const char *name;
+    uint32_t poly, crc_bits, data_bits, fed;
+  } table[] = {
+      {"@llvm.aarch64.crc32b", 0xEDB88320u, 32, 32, 8},   {"@llvm.aarch64.crc32h", 0xEDB88320u, 32, 32, 16},
+      {"@llvm.aarch64.crc32w", 0xEDB88320u, 32, 32, 32},  {"@llvm.aarch64.crc32x", 0xEDB88320u, 32, 64, 64},
+      {"@llvm.aarch64.crc32cb", 0x82F63B78u, 32, 32, 8},  {"@llvm.aarch64.crc32ch", 0x82F63B78u, 32, 32, 16},
+      {"@llvm.aarch64.crc32cw", 0x82F63B78u, 32, 32, 32}, {"@llvm.aarch64.crc32cx", 0x82F63B78u, 32, 64, 64},
+      {"@llvm.x86.sse42.crc32.32.8", 0x82F63B78u, 32, 8, 8},
+      {"@llvm.x86.sse42.crc32.32.16", 0x82F63B78u, 32, 16, 16},
+      {"@llvm.x86.sse42.crc32.32.32", 0x82F63B78u, 32, 32, 32},
+      {"@llvm.x86.sse42.crc32.64.64", 0x82F63B78u, 64, 64, 64},
+  };
+  size_t k = 0;
+  while (k < sizeof table / sizeof table[0] && strcmp(callee, table[k].name) != 0) {
+    k++;
+  }
+  if (k == sizeof table / sizeof table[0]) {
+    return false;
+  }
+  if (ins->ty.kind != TY_INT || ins->ty.bits != table[k].crc_bits) {
+    unsupported(cur->line, "call to '%s' does not match its result type", callee);
+  }
+  if (ins->result_range.present) {
+    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
+  }
+  ty_t data = {TY_INT, 1, table[k].data_bits};
+  expect(cur, "(");
+  if (!ty_eq(parse_type(cur), ins->ty)) {
+    unsupported(cur->line, "the accumulator of '%s' does not match its result type", callee);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  expect(cur, ",");
+  if (!ty_eq(parse_type(cur), data)) {
+    unsupported(cur->line, "the data argument of '%s' has the wrong type", callee);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->b = parse_operand(cur, data);
+  expect(cur, ")");
+  ins->op = OP_CRC;
+  ins->src_ty = data;
+  ins->crc_poly = table[k].poly;
+  ins->crc_fed = table[k].fed;
+  return true;
+}
+
 /* Modelled calls: llvm.cttz.iN on scalars, llvm.vector.reduce.<op> on integer vectors,
    the binary intrinsics above and llvm.bswap/ctpop/abs on scalars and integer vectors,
-   and llvm.fshl/fshr and llvm.ucmp/scmp on scalars. */
+   llvm.fshl/fshr and llvm.ucmp/scmp on scalars, and the CRC instructions (checked path only). */
 static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
@@ -1072,7 +1129,8 @@ static void parse_call(cur_t *cur, ins_t *ins) {
     return;
   }
   if (parse_intrinsic_binop(cur, ins, callee) || parse_intrinsic_unop(cur, ins, callee) ||
-      parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee)) {
+      parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee) ||
+      parse_intrinsic_crc(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -1248,10 +1306,11 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       if (known) {
         cur->pos++;
       } else if (accept(cur, "captures")) {
-        /* captures(address) lets the body observe the address only; the accepted subset
-           cannot store, return or pass a pointer, so no body breaks either form. */
+        /* captures(address) lets the body observe the address only, and
+           captures(address_is_null) only whether it is null; the accepted subset cannot store,
+           return or pass a pointer, so no body breaks any of these forms. */
         expect(cur, "(");
-        if (!accept(cur, "none") && !accept(cur, "address")) {
+        if (!accept(cur, "none") && !accept(cur, "address") && !accept(cur, "address_is_null")) {
           unsupported(cur->line, "unsupported captures component '%s'", peek(cur));
         }
         expect(cur, ")");
@@ -2097,6 +2156,9 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
     case OP_CMP3:
       emit_cmp3(em, ins);
       break;
+    case OP_CRC:
+      unsupported(ins->line, "the CRC instructions are only supported by the checked path (pequiv fstar)");
+      break;
     case OP_FREEZE:
       emit_freeze(em, ins);
       break;
@@ -2287,6 +2349,10 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
     sb_add(d->out, "ICmp3 %d %s %s %s %s %s", dst, ins->cmp3_signed ? "true" : "false", dump_ty(ins->src_ty),
            dump_opnd(d, ins->a, ins->src_ty, ins->line), dump_opnd(d, ins->b, ins->src_ty, ins->line),
            dump_ty(ins->ty));
+    break;
+  case OP_CRC:
+    sb_add(d->out, "ICrc %d %u %s %s %s %s %u", dst, ins->crc_poly, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
+           dump_ty(ins->src_ty), dump_opnd(d, ins->b, ins->src_ty, ins->line), ins->crc_fed);
     break;
   default:
     sb_add(d->out, "IBin %d %s %s %s %s %s", dst, binop[ins->op], dump_flags(ins), dump_ty(ins->ty),
@@ -2533,6 +2599,14 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
     tok_opnd(d, ins->a, ins->src_ty, ins->line);
     tok_opnd(d, ins->b, ins->src_ty, ins->line);
     tok_ty(out, ins->ty);
+    break;
+  case OP_CRC:
+    sb_add(out, " 14 %d %u", dst, ins->crc_poly);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->b, ins->src_ty, ins->line);
+    sb_add(out, " %u", ins->crc_fed);
     break;
   default:
     /* The binary operations are numbered as in PEquiv.IR.binop (the binop table of dump_body_instr). */

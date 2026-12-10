@@ -80,6 +80,9 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | ICmp3 dst _ from a b _ ->
     eval_mono e' e from a; eval_mono e' e from b;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | ICrc dst _ rt a dt b _ ->
+    eval_mono e' e rt a; eval_mono e' e dt b;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
 #pop-options
 
 let rec exec_body_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (is:list instr)
