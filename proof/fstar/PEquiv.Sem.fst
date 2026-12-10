@@ -278,10 +278,13 @@ let load (m:memory) (t:ty) (p:value) : res value =
    within the buffer or one past its end. With nuw, the offset must not be
    negative (added as an unsigned number to an in-bounds address, a negative
    offset wraps). *)
+let gep_off (n:nat) (inbounds nuw:bool) (o:nat) (r:int) : option nat =
+  if r < 0 || r >= pow2 64 || (inbounds && (o > n || r > n)) || (nuw && r < o)
+  then None
+  else Some r
+
 let gep_result (m:memory) (inbounds nuw:bool) (o:nat) (r:int) : value =
-  if r < 0 || r >= pow2 64 || (inbounds && (o > length m || r > length m)) || (nuw && r < o)
-  then VPtr None
-  else VPtr (Some r)
+  VPtr (gep_off (length m) inbounds nuw o r)
 
 (* The freeze oracle supplies the arbitrary value chosen for each poison lane. *)
 type oracle = nat -> nat

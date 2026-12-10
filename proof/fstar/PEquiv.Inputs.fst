@@ -35,7 +35,7 @@ let rec init_args (base:nat) (c:circuit) (ps:list ty) (i:nat) : Tot (option (cir
   | TPtr :: tl ->
     (match init_args base c tl (i + 1) with
      | None -> None
-     | Some (c', e) -> Some (c', (i, SPtr (Some 0)) :: e))
+     | Some (c', e) -> Some (c', (i, SPtr ({ bits = zeros 64; poison = LConst false })) :: e))
   | TInt w :: tl ->
     if w > 64 then None
     else
@@ -162,7 +162,11 @@ let rec init_args_ok (asg:assignment) (base nargs:nat) (num:nat -> nat) (c:circu
       end in
     Classical.forall_intro shift;
     (match p with
-     | TPtr -> init_args_ok asg base nargs num c tl (i + 1) atl
+     | TPtr ->
+       init_args_ok asg base nargs num c tl (i + 1) atl;
+       (match init_args base c tl (i + 1) with
+        | Some (c', _) -> zeros_ok asg c' 64
+        | None -> ())
      | TInt w ->
        if w > 64 then ()
        else begin

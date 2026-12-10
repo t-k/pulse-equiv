@@ -37,8 +37,7 @@ let rec leaves_fold_ok (asg:assignment) (x:ctx) (w:nat) (c:circuit) (ls:list lea
                     | None -> True
                     | Some (c', any, bits) ->
                       ext c c' /\ wf c' any /\ wfs c' bits /\ length bits == w /\
-                      (lval asg c' any ==>
-                         L.reaches x.f x.m x.orc x.args (S.Ret (S.VInt (Some (bval asg c' bits)))))))
+                      (lval asg c' any ==> x.reach (S.Ret (S.VInt (Some (bval asg c' bits)))))))
           (decreases ls) =
   match ls with
   | [] -> zeros_ok asg c w
@@ -69,7 +68,13 @@ let rec leaves_fold_ok (asg:assignment) (x:ctx) (w:nat) (c:circuit) (ls:list lea
     end
 #pop-options
 
-let side (num:nat) (n:nat) (sm:smem) (e:senv) (f:func) (budget:nat) (c:circuit)
+(* The context of a whole run of f on args. *)
+let whole (f:func) (m:S.memory) (orc:S.oracle) (args:list S.value) : ctx =
+  { f = f; m = m; orc = orc; reach = L.reaches f m orc args }
+
+let never (_:nat) : bool = false
+
+let side (num:nat) (n:nat) (v:view) (e:senv) (f:func) (budget:nat) (c:circuit)
   : option (circuit & list leaf) =
   match nth f.blocks 0 with
   | None -> None
@@ -77,28 +82,32 @@ let side (num:nat) (n:nat) (sm:smem) (e:senv) (f:func) (budget:nat) (c:circuit)
     if Cons? b0.phis then None
     else
       let base = 8 * n + 64 * length f.params in
-      srunm (freeze_var base num) n sm f budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] []
+      match srunm (freeze_var base num) v f never budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] [] [] with
+      | None -> None
+      | Some (c', ls, _) -> Some (c', ls)
 
-let side_ok (asg:assignment) (x:ctx) (num:nat) (n:nat) (sm:smem) (e:senv) (budget:nat) (c:circuit)
-  : Lemma (requires senv_ok c e /\ senv_val asg c e == S.bind_args 0 x.args /\
-                    mworld asg x (freeze_var (8 * n + 64 * length x.f.params) num) n sm c)
-          (ensures (match side num n sm e x.f budget c with
+let side_ok (asg:assignment) (f:func) (m:S.memory) (orc:S.oracle) (args:list S.value)
+            (num:nat) (n:nat) (v:view) (e:senv) (budget:nat) (c:circuit)
+  : Lemma (requires senv_ok c e /\ senv_val asg c e == S.bind_args 0 args /\
+                    mworld asg (whole f m orc args) (freeze_var (8 * n + 64 * length f.params) num) v c)
+          (ensures (match side num n v e f budget c with
                     | None -> True
-                    | Some (c', ls) -> ext c c' /\ leaves_ok asg x c' ls)) =
-  match nth x.f.blocks 0 with
+                    | Some (c', ls) -> ext c c' /\ leaves_ok asg (whole f m orc args) c' ls)) =
+  let x = whole f m orc args in
+  match nth f.blocks 0 with
   | None -> ()
   | Some b0 ->
     if Cons? b0.phis then ()
     else begin
-      let ev = S.bind_args 0 x.args in
+      let ev = S.bind_args 0 args in
       let aux (fuel:nat)
-        : Lemma (L.finished (L.brun x.f x.m x.orc fuel 0 ev 0) ==>
-                 L.reaches x.f x.m x.orc x.args (L.brun x.f x.m x.orc fuel 0 ev 0)) =
-        L.run_from_unfold x.f x.m x.orc (fuel + 1) None 0 ev 0;
-        assert (S.run x.f x.m x.orc (fuel + 1) x.args == L.brun x.f x.m x.orc fuel 0 ev 0) in
+        : Lemma (L.finished (L.brun f m orc fuel 0 ev 0) ==>
+                 L.reaches f m orc args (L.brun f m orc fuel 0 ev 0)) =
+        L.run_from_unfold f m orc (fuel + 1) None 0 ev 0;
+        assert (S.run f m orc (fuel + 1) args == L.brun f m orc fuel 0 ev 0) in
       Classical.forall_intro aux;
-      let base = 8 * n + 64 * length x.f.params in
-      srunm_ok asg x (freeze_var base num) n sm budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] []
+      let base = 8 * n + 64 * length f.params in
+      srunm_ok asg x (freeze_var base num) v never budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] [] []
     end
 
 let first_width (ls:list leaf) : nat =
@@ -119,17 +128,21 @@ let differ_m (c:circuit) (la lb:list leaf) : option (circuit & lit) =
       let (c5, good) = mk_and c4 both same in
       Some (c5, lnot good)
 
+(* The whole buffer as a view: offset 0, n bytes. *)
+let whole_view (n:nat) (sm:smem) : view = { org = zeros 64; size = const_bits 64 n; win = sm }
+
 let miter (n:nat) (fa fb:func) (budget:nat) : option (circuit & lit) =
-  if fa.params <> fb.params then None
+  if fa.params <> fb.params || n >= pow2 64 then None
   else
     let (c0, sm) = init_mem n [] 0 in
+    let v = whole_view n sm in
     match init_args (8 * n) c0 fa.params 0 with
     | None -> None
     | Some (c1, e) ->
-      match side 0 n sm e fa budget c1 with
+      match side 0 n v e fa budget c1 with
       | None -> None
       | Some (c2, la) ->
-        match side 1 n sm e fb budget c2 with
+        match side 1 n v e fb budget c2 with
         | None -> None
         | Some (c3, lb) -> differ_m c3 la lb
 
@@ -155,17 +168,19 @@ let join (fa fb:func) (m:S.memory) (oa ob:S.oracle) (args:list S.value) (v:nat)
             assert (S.run fb m ob fuel args == o)))
 
 #push-options "--z3rlimit 150"
-let differ_m_ok (asg:assignment) (xa xb:ctx) (c:circuit) (la lb:list leaf)
-  : Lemma (requires leaves_ok asg xa c la /\ leaves_ok asg xb c lb /\
-                    xa.m == xb.m /\ xa.args == xb.args)
+let differ_m_ok (asg:assignment) (fa fb:func) (m:S.memory) (oa ob:S.oracle) (args:list S.value)
+                (c:circuit) (la lb:list leaf)
+  : Lemma (requires leaves_ok asg (whole fa m oa args) c la /\ leaves_ok asg (whole fb m ob args) c lb)
           (ensures (match differ_m c la lb with
                     | None -> True
                     | Some (c', bad) ->
                       wf c' bad /\
                       (lval asg c' bad == false ==>
                          (exists (fuel:nat).
-                            E.defined (S.run xa.f xa.m xa.orc fuel xa.args) /\
-                            S.run xa.f xa.m xa.orc fuel xa.args == S.run xb.f xb.m xb.orc fuel xb.args)))) =
+                            E.defined (S.run fa m oa fuel args) /\
+                            S.run fa m oa fuel args == S.run fb m ob fuel args)))) =
+  let xa = whole fa m oa args in
+  let xb = whole fb m ob args in
   let w = first_width la in
   leaves_fold_ok asg xa w c la;
   match leaves_fold w c la with
@@ -192,7 +207,7 @@ let differ_m_ok (asg:assignment) (xa xb:ctx) (c:circuit) (la lb:list leaf)
         let v = bval asg c2 bitsa in
         assert (lval asg c1 anya /\ lval asg c2 anyb);
         assert (bval asg c1 bitsa == v /\ bval asg c2 bitsb == v);
-        join xa.f xb.f xa.m xa.orc xb.orc xa.args v
+        join fa fb m oa ob args v
       end
 #pop-options
 
@@ -210,8 +225,6 @@ let miter_point (n:nat) (fa fb:func) (budget:nat) (m:S.memory) (args:list S.valu
   let nargs = length fa.params in
   let base = 8 * n + 64 * nargs in
   let asg = input_asg n nargs m args oa ob in
-  let xa = { f = fa; m = m; orc = oa; args = args } in
-  let xb = { f = fb; m = m; orc = ob; args = args } in
   args_len fa.params args;
   Classical.forall_intro (Classical.move_requires (nth0_byte m));
   let bytes (k j:nat) : Lemma (k < n /\ j < 8 ==> asg (byte_var k j) == bit_of (nth0 m k) j) =
@@ -229,21 +242,27 @@ let miter_point (n:nat) (fa fb:func) (budget:nat) (m:S.memory) (args:list S.valu
       assert ((64 * k + j) % 64 == j)
     end in
   Classical.forall_intro_2 argbits;
+  let v = whole_view n sm in
+  zeros_ok asg c0 64;
+  const_bits_ok asg c0 64 n;
+  FStar.Math.Lemmas.small_mod n (pow2 64);
+  smem_win asg c0 m 0 sm;
+  assert (view_ok c0 v /\ view_rel asg c0 v m);
   init_args_ok asg (8 * n) nargs (arg_num args) c0 fa.params 0 args;
   match init_args (8 * n) c0 fa.params 0 with
   | Some (c1, e) ->
-    ext_smem asg c0 c1 sm;
+    ext_view asg c0 c1 v m;
     orc_agrees_input n nargs m args oa ob 0;
-    side_ok asg xa 0 n sm e budget c1;
-    (match side 0 n sm e fa budget c1 with
+    side_ok asg fa m oa args 0 n v e budget c1;
+    (match side 0 n v e fa budget c1 with
      | Some (c2, la) ->
-       ext_senv asg c1 c2 e; ext_smem asg c1 c2 sm;
+       ext_senv asg c1 c2 e; ext_view asg c1 c2 v m;
        orc_agrees_input n nargs m args oa ob 1;
-       side_ok asg xb 1 n sm e budget c2;
-       (match side 1 n sm e fb budget c2 with
+       side_ok asg fb m ob args 1 n v e budget c2;
+       (match side 1 n v e fb budget c2 with
         | Some (c3, lb) ->
-          leaves_ext asg xa c2 c3 la;
-          differ_m_ok asg xa xb c3 la lb))
+          leaves_ext asg (whole fa m oa args) c2 c3 la;
+          differ_m_ok asg fa fb m oa ob args c3 la lb))
 #pop-options
 
 let miter_sound (n:nat) (fa fb:func) (budget:nat)

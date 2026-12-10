@@ -77,7 +77,9 @@ let smux_sv (c:circuit) (g:lit) (v1 v2:svalue) : option (circuit & svalue) =
     (match smux_scs c g xs ys with
      | None -> None
      | Some (c', rs) -> Some (c', SVec rs))
-  | SPtr p, SPtr q -> if p = q then Some (c, SPtr p) else None
+  | SPtr x, SPtr y ->
+    if length x.bits <> length y.bits then None
+    else let (c', r) = smux_sc c g x y in Some (c', SPtr r)
   | _ -> None
 
 let smux_sv_ok (asg:assignment) (c:circuit) (g:lit) (v1 v2:svalue)
@@ -90,6 +92,7 @@ let smux_sv_ok (asg:assignment) (c:circuit) (g:lit) (v1 v2:svalue)
   match v1, v2 with
   | SInt x, SInt y -> if length x.bits <> length y.bits then () else smux_sc_ok asg c g x y
   | SVec xs, SVec ys -> smux_scs_ok asg c g xs ys
+  | SPtr x, SPtr y -> if length x.bits <> length y.bits then () else smux_sc_ok asg c g x y
   | _ -> ()
 
 (* For every register of `rest`: keep it when both environments define it

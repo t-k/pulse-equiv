@@ -1,9 +1,11 @@
 (* Symbolic execution of one instruction, proved against PEquiv.Sem.exec_instr.
 
    The result is one of three things, all decided without looking at the
-   assignment: the instruction ran (new circuit, environment, freeze counter),
-   it is undefined behaviour on every input, or (None) this checker does not
-   handle it and refuses the function. *)
+   assignment: the instruction ran (new circuit, environment, freeze counter)
+   whenever a condition literal holds, the path is dropped (nothing is claimed
+   about it), or (None) this checker does not handle it and refuses the
+   function. A dropped path or a false condition never yields a leaf, so a
+   miter that asks for a leaf on every input reports it. *)
 module PEquiv.Sym.Instr
 
 open FStar.List.Tot
@@ -13,11 +15,12 @@ open PEquiv.Sym.Scalar
 open PEquiv.Sym.Ops
 open PEquiv.Sym.Value
 open PEquiv.Sym.Lanes
+open PEquiv.Sym.Ptr
 module S = PEquiv.Sem
 
 type sres =
-  | SOk : circuit -> senv -> nat -> sres
-  | SUBad : sres
+  | SOk : circuit -> senv -> nat -> lit -> sres
+  | SDrop : sres
 
 (* ---- the scalar specs in the form the lane lifts need ---- *)
 
@@ -107,6 +110,20 @@ let spick_ok (asg:assignment) (p:pred) (w:pos) (c:circuit) (x y u v:sscalar)
   let (c2, _) = sselect c1 t y x in
   ext_trans c c1 c2
 
+(* The min/max steps of PEquiv.Sem as a compare and a pick. *)
+let pick_sem (op:redop) (w:pos) (x y:S.sval)
+  : Lemma (ensures
+      (match op with
+       | RUMax -> S.red_step op w x y == (match S.lift2 (S.cmp_scalar Ult no_flags w) x y with
+                                         | None -> None | Some cv -> if cv % 2 = 1 then y else x)
+       | RUMin -> S.red_step op w x y == (match S.lift2 (S.cmp_scalar Ult no_flags w) y x with
+                                         | None -> None | Some cv -> if cv % 2 = 1 then y else x)
+       | RSMax -> S.red_step op w x y == (match S.lift2 (S.cmp_scalar Slt no_flags w) x y with
+                                         | None -> None | Some cv -> if cv % 2 = 1 then y else x)
+       | RSMin -> S.red_step op w x y == (match S.lift2 (S.cmp_scalar Slt no_flags w) y x with
+                                         | None -> None | Some cv -> if cv % 2 = 1 then y else x)
+       | _ -> True)) = ()
+
 #push-options "--z3rlimit 60 --fuel 1 --ifuel 1"
 let sred_step_ok (asg:assignment) (op:redop) (w:pos) (c:circuit) (x y:sscalar)
   : Lemma (requires sc_wf c w x /\ sc_wf c w y)
@@ -120,10 +137,10 @@ let sred_step_ok (asg:assignment) (op:redop) (w:pos) (c:circuit) (x y:sscalar)
   | RAnd -> sbin_ok asg And no_flags w c x y
   | ROr -> sbin_ok asg Or no_flags w c x y
   | RXor -> sbin_ok asg Xor no_flags w c x y
-  | RUMax -> spick_ok asg Ult w c x y x y
-  | RUMin -> spick_ok asg Ult w c x y y x
-  | RSMax -> spick_ok asg Slt w c x y x y
-  | RSMin -> spick_ok asg Slt w c x y y x
+  | RUMax -> spick_ok asg Ult w c x y x y; pick_sem op w (sc_val asg c x) (sc_val asg c y)
+  | RUMin -> spick_ok asg Ult w c x y y x; pick_sem op w (sc_val asg c x) (sc_val asg c y)
+  | RSMax -> spick_ok asg Slt w c x y x y; pick_sem op w (sc_val asg c x) (sc_val asg c y)
+  | RSMin -> spick_ok asg Slt w c x y y x; pick_sem op w (sc_val asg c x) (sc_val asg c y)
 #pop-options
 
 let rec sred_lanes (op:redop) (c:circuit) (acc:sscalar) (xs:list sscalar)
@@ -161,7 +178,7 @@ let rec sred_lanes_ok (asg:assignment) (op:redop) (w:pos) (c:circuit) (acc:sscal
 let bind_result (c:circuit) (e:senv) (k:nat) (dst:nat) (v:option svalue) : option sres =
   match v with
   | None -> None
-  | Some v -> Some (SOk c ((dst, v) :: e) k)
+  | Some v -> Some (SOk c ((dst, v) :: e) k (LConst true))
 
 let cast_shape_ok (op:castop) (from into:ty) : bool =
   (match from, into with
@@ -172,8 +189,8 @@ let cast_shape_ok (op:castop) (from into:ty) : bool =
    | Trunc -> lane_width into < lane_width from
    | _ -> lane_width from < lane_width into)
 
-(* `n` is the size of the buffer in bytes. *)
-let sexec_instr (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
+(* `sz` is the size of the buffer in bytes, as 64 bits. *)
+let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
   match i with
   | IBin dst op fl t a b ->
     (match seval_operand e t a, seval_operand e t b with
@@ -205,7 +222,7 @@ let sexec_instr (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
        (match ct, vc, t, va, vb with
         | TInt 1, SInt cd, TInt _, SInt x, SInt y ->
           let (c', r) = sselect c cd x y in
-          Some (SOk c' ((dst, SInt r) :: e) k)
+          Some (SOk c' ((dst, SInt r) :: e) k (LConst true))
         | TVec l 1, SVec cs, TVec l2 _, SVec xs, SVec ys ->
           if l <> l2 then None
           else
@@ -215,10 +232,19 @@ let sexec_instr (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
      | _ -> None)
   | IGep dst inbounds p off ->
     (match seval_operand e TPtr p with
-     | Some (SPtr None) -> Some (SOk c ((dst, SPtr None) :: e) k)
-     | Some (SPtr (Some o)) ->
-       if o + off >= pow2 64 || (inbounds && (o > n || o + off > n)) then Some (SOk c ((dst, SPtr None) :: e) k)
-       else Some (SOk c ((dst, SPtr (Some (o + off))) :: e) k)
+     | Some (SPtr x) ->
+       if length sz <> 64 then None
+       else
+         let (c', y) = sgep_const sz c inbounds x off in
+         Some (SOk c' ((dst, SPtr y) :: e) k (LConst true))
+     | _ -> None)
+  | IGepV dst inbounds nuw p it idx ->
+    (match it, seval_operand e TPtr p, seval_operand e it idx with
+     | TInt w, Some (SPtr x), Some (SInt y) ->
+       if length sz <> 64 || w > 64 then None
+       else
+         let (c', r) = sgep_var sz c inbounds nuw x y in
+         Some (SOk c' ((dst, SPtr r) :: e) k (LConst true))
      | _ -> None)
   | ICttz dst t a zip ar rr ->
     (match seval_operand e t a with
@@ -235,7 +261,7 @@ let sexec_instr (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
         | x :: tl ->
           (match sred_lanes op c x tl with
            | None -> None
-           | Some (c', r) -> Some (SOk c' ((dst, SInt r) :: e) k))
+           | Some (c', r) -> Some (SOk c' ((dst, SInt r) :: e) k (LConst true)))
         | [] -> None)
      | _ -> None)
   | _ -> None     (* load, bitcast, freeze: handled in PEquiv.Sym.Mem *)
@@ -244,17 +270,21 @@ let sres_spec (asg:assignment) (m:S.memory) (orc:S.oracle) (c:circuit) (e:senv) 
               (r:option sres) : prop =
   match r with
   | None -> True
-  | Some SUBad -> S.exec_instr m orc (senv_val asg c e) k i == S.Bad S.EUB
-  | Some (SOk c' e' k') ->
-    ext c c' /\ senv_ok c' e' /\
-    S.exec_instr m orc (senv_val asg c e) k i == S.Ok (senv_val asg c' e', k')
+  | Some SDrop -> True
+  | Some (SOk c' e' k' g) ->
+    ext c c' /\ senv_ok c' e' /\ wf c' g /\
+    (lval asg c' g ==> S.exec_instr m orc (senv_val asg c e) k i == S.Ok (senv_val asg c' e', k'))
+
+(* The buffer size the executor is given is the size of the concrete buffer. *)
+let size_ok (asg:assignment) (c:circuit) (sz:list lit) (m:S.memory) : prop =
+  wfs c sz /\ length sz == 64 /\ bval asg c sz == length m
 
 #push-options "--z3rlimit 80 --fuel 2 --ifuel 2"
-let sexec_bin_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_bin_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (op:binop) (fl:flags) (t:ty) (a b:operand)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (IBin dst op fl t a b)
-                             (sexec_instr n c e k (IBin dst op fl t a b))) =
+                             (sexec_instr sz c e k (IBin dst op fl t a b))) =
   seval_operand_ok asg c e t a;
   seval_operand_ok asg c e t b;
   match seval_operand e t a, seval_operand e t b with
@@ -273,11 +303,11 @@ let sexec_bin_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit
     end
   | _ -> ()
 
-let sexec_cmp_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_cmp_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (p:pred) (fl:flags) (t:ty) (a b:operand)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (ICmp dst p fl t a b)
-                             (sexec_instr n c e k (ICmp dst p fl t a b))) =
+                             (sexec_instr sz c e k (ICmp dst p fl t a b))) =
   seval_operand_ok asg c e t a;
   seval_operand_ok asg c e t b;
   match seval_operand e t a, seval_operand e t b with
@@ -296,11 +326,11 @@ let sexec_cmp_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit
     end
   | _ -> ()
 
-let sexec_cast_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_cast_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                   (dst:nat) (op:castop) (fl:flags) (from:ty) (a:operand) (into:ty)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (ICast dst op fl from a into)
-                             (sexec_instr n c e k (ICast dst op fl from a into))) =
+                             (sexec_instr sz c e k (ICast dst op fl from a into))) =
   seval_operand_ok asg c e from a;
   match seval_operand e from a with
   | Some va ->
@@ -317,11 +347,11 @@ let sexec_cast_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circui
     end
   | None -> ()
 
-let sexec_cttz_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_cttz_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                   (dst:nat) (t:ty) (a:operand) (zip:bool) (ar rr:range)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (ICttz dst t a zip ar rr)
-                             (sexec_instr n c e k (ICttz dst t a zip ar rr))) =
+                             (sexec_instr sz c e k (ICttz dst t a zip ar rr))) =
   seval_operand_ok asg c e t a;
   match seval_operand e t a with
   | Some va ->
@@ -337,11 +367,11 @@ let sexec_cttz_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circui
     end
   | None -> ()
 
-let sexec_select_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_select_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                     (dst:nat) (ct:ty) (cnd:operand) (t:ty) (a b:operand)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (ISelect dst ct cnd t a b)
-                             (sexec_instr n c e k (ISelect dst ct cnd t a b))) =
+                             (sexec_instr sz c e k (ISelect dst ct cnd t a b))) =
   seval_operand_ok asg c e ct cnd;
   seval_operand_ok asg c e t a;
   seval_operand_ok asg c e t b;
@@ -363,11 +393,11 @@ let sexec_select_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circ
      | _ -> ())
   | _ -> ()
 
-let sexec_reduce_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_reduce_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                     (dst:nat) (op:redop) (t:ty) (a:operand)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (IReduce dst op t a)
-                             (sexec_instr n c e k (IReduce dst op t a))) =
+                             (sexec_instr sz c e k (IReduce dst op t a))) =
   seval_operand_ok asg c e t a;
   match t, seval_operand e t a with
   | TVec _ _, Some va ->
@@ -382,23 +412,47 @@ let sexec_reduce_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circ
      | [] -> ())
   | _ -> ()
 
-let sexec_gep_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+let sexec_gep_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (inbounds:bool) (p:operand) (off:nat)
-  : Lemma (requires senv_ok c e /\ length m == n)
+  : Lemma (requires senv_ok c e /\ size_ok asg c sz m)
           (ensures sres_spec asg m orc c e k (IGep dst inbounds p off)
-                             (sexec_instr n c e k (IGep dst inbounds p off))) =
-  seval_operand_ok asg c e TPtr p
+                             (sexec_instr sz c e k (IGep dst inbounds p off))) =
+  seval_operand_ok asg c e TPtr p;
+  match seval_operand e TPtr p with
+  | Some (SPtr x) ->
+    sgep_const_ok asg sz c inbounds x off;
+    let (c', _) = sgep_const sz c inbounds x off in
+    ext_senv asg c c' e
+  | _ -> ()
+
+let sexec_gepv_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                  (dst:nat) (inbounds nuw:bool) (p:operand) (it:ty) (idx:operand)
+  : Lemma (requires senv_ok c e /\ size_ok asg c sz m)
+          (ensures sres_spec asg m orc c e k (IGepV dst inbounds nuw p it idx)
+                             (sexec_instr sz c e k (IGepV dst inbounds nuw p it idx))) =
+  seval_operand_ok asg c e TPtr p;
+  seval_operand_ok asg c e it idx;
+  match it, seval_operand e TPtr p, seval_operand e it idx with
+  | TInt w, Some (SPtr x), Some (SInt y) ->
+    if w > 64 then ()
+    else begin
+      sgep_var_ok asg sz c inbounds nuw w x y;
+      let (c', _) = sgep_var sz c inbounds nuw x y in
+      ext_senv asg c c' e
+    end
+  | _ -> ()
 #pop-options
 
-let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr)
-  : Lemma (requires senv_ok c e /\ length m == n)
-          (ensures sres_spec asg m orc c e k i (sexec_instr n c e k i)) =
+let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr)
+  : Lemma (requires senv_ok c e /\ size_ok asg c sz m)
+          (ensures sres_spec asg m orc c e k i (sexec_instr sz c e k i)) =
   match i with
-  | IBin dst op fl t a b -> sexec_bin_ok asg m orc n c e k dst op fl t a b
-  | ICmp dst p fl t a b -> sexec_cmp_ok asg m orc n c e k dst p fl t a b
-  | ICast dst op fl from a into -> sexec_cast_ok asg m orc n c e k dst op fl from a into
-  | ISelect dst ct cnd t a b -> sexec_select_ok asg m orc n c e k dst ct cnd t a b
-  | IGep dst inbounds p off -> sexec_gep_ok asg m orc n c e k dst inbounds p off
-  | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc n c e k dst t a zip ar rr
-  | IReduce dst op t a -> sexec_reduce_ok asg m orc n c e k dst op t a
+  | IBin dst op fl t a b -> sexec_bin_ok asg m orc sz c e k dst op fl t a b
+  | ICmp dst p fl t a b -> sexec_cmp_ok asg m orc sz c e k dst p fl t a b
+  | ICast dst op fl from a into -> sexec_cast_ok asg m orc sz c e k dst op fl from a into
+  | ISelect dst ct cnd t a b -> sexec_select_ok asg m orc sz c e k dst ct cnd t a b
+  | IGep dst inbounds p off -> sexec_gep_ok asg m orc sz c e k dst inbounds p off
+  | IGepV dst inbounds nuw p it idx -> sexec_gepv_ok asg m orc sz c e k dst inbounds nuw p it idx
+  | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc sz c e k dst t a zip ar rr
+  | IReduce dst op t a -> sexec_reduce_ok asg m orc sz c e k dst op t a
   | _ -> ()

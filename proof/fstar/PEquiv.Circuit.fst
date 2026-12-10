@@ -105,11 +105,18 @@ let mk_or (c:circuit) (a b:lit) : circuit & lit =
   let (c', r) = mk_and c (lnot a) (lnot b) in
   (c', lnot r)
 
-(* s ? a : b, as b xor (s and (a xor b)) *)
+(* s ? a : b, as b xor (s and (a xor b)); a constant selector or equal arms
+   add no gate. *)
 let mk_mux (c:circuit) (s a b:lit) : circuit & lit =
-  let (c1, d) = mk_xor c a b in
-  let (c2, m) = mk_and c1 s d in
-  mk_xor c2 b m
+  match s with
+  | LConst true -> (c, a)
+  | LConst false -> (c, b)
+  | _ ->
+    if a = b then (c, a)
+    else
+      let (c1, d) = mk_xor c a b in
+      let (c2, m) = mk_and c1 s d in
+      mk_xor c2 b m
 
 let lnot_ok (asg:assignment) (c:circuit) (l:lit)
   : Lemma (wf c (lnot l) == wf c l /\ lval asg c (lnot l) == not (lval asg c l)) = ()
@@ -138,16 +145,22 @@ let mk_mux_ok (asg:assignment) (c:circuit) (s a b:lit)
           (ensures (let (c', r) = mk_mux c s a b in
                     ext c c' /\ wf c' r /\
                     lval asg c' r == (if lval asg c s then lval asg c a else lval asg c b))) =
-  let (c1, d) = mk_xor c a b in
-  mk_xor_ok asg c a b;
-  ext_wf c c1 s; ext_lval asg c c1 s;
-  let (c2, m) = mk_and c1 s d in
-  mk_and_ok asg c1 s d;
-  ext_trans c c1 c2;
-  ext_wf c c2 b; ext_lval asg c c2 b;
-  mk_xor_ok asg c2 b m;
-  let (c3, _) = mk_xor c2 b m in
-  ext_trans c c2 c3
+  match s with
+  | LConst _ -> ()
+  | _ ->
+    if a = b then ()
+    else begin
+      let (c1, d) = mk_xor c a b in
+      mk_xor_ok asg c a b;
+      ext_wf c c1 s; ext_lval asg c c1 s;
+      let (c2, m) = mk_and c1 s d in
+      mk_and_ok asg c1 s d;
+      ext_trans c c1 c2;
+      ext_wf c c2 b; ext_lval asg c c2 b;
+      mk_xor_ok asg c2 b m;
+      let (c3, _) = mk_xor c2 b m in
+      ext_trans c c2 c3
+    end
 
 (* ---- words: lists of literals, least significant bit first ---- *)
 

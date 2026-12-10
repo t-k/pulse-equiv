@@ -27,23 +27,26 @@ module L = PEquiv.Sem.Lemmas
 type entry = { blk : nat; g : lit; env : senv; k : nat }
 type leaf = lit & sscalar
 
-(* The concrete world one assignment stands for. *)
-noeq type ctx = { f : func; m : S.memory; orc : S.oracle; args : list S.value }
+(* The concrete world one assignment stands for. `reach` says which outcomes
+   the run being explored has: for a whole function, those of PEquiv.Sem.run
+   on its arguments; for a stretch between cut points, those of the run from
+   the stretch's starting state. *)
+noeq type ctx = { f : func; m : S.memory; orc : S.oracle; reach : S.outcome -> prop }
 
-(* Whatever a run continued from here finishes with, the whole run finishes with. *)
+(* Whatever a run continued from here finishes with, the explored run has. *)
 let truth (x:ctx) (blk:nat) (e:S.env) (k:nat) : prop =
   forall (fuel:nat). L.finished (L.brun x.f x.m x.orc fuel blk e k) ==>
-                     L.reaches x.f x.m x.orc x.args (L.brun x.f x.m x.orc fuel blk e k)
+                     x.reach (L.brun x.f x.m x.orc fuel blk e k)
 
 let edge_truth (x:ctx) (blk target:nat) (e2:S.env) (k2:nat) : prop =
   forall (fuel:nat). L.finished (S.run_from x.f x.m x.orc fuel (Some blk) target e2 k2) ==>
-                     L.reaches x.f x.m x.orc x.args (S.run_from x.f x.m x.orc fuel (Some blk) target e2 k2)
+                     x.reach (S.run_from x.f x.m x.orc fuel (Some blk) target e2 k2)
 
 let truth_sub (x:ctx) (blk:nat) (e' e:S.env) (k:nat)
   : Lemma (requires L.sub e' e /\ truth x blk e k) (ensures truth x blk e' k) =
   let aux (fuel:nat)
     : Lemma (L.finished (L.brun x.f x.m x.orc fuel blk e' k) ==>
-             L.reaches x.f x.m x.orc x.args (L.brun x.f x.m x.orc fuel blk e' k)) =
+             x.reach (L.brun x.f x.m x.orc fuel blk e' k)) =
     if L.finished (L.brun x.f x.m x.orc fuel blk e' k) then L.brun_mono x.f x.m x.orc fuel blk e' e k in
   Classical.forall_intro aux
 
@@ -57,7 +60,7 @@ let rec front_ok (asg:assignment) (x:ctx) (c:circuit) (fr:list entry) : prop =
 
 let leaf_ok (asg:assignment) (x:ctx) (c:circuit) (l:leaf) : prop =
   wf c (fst l) /\ sc_ok c (snd l) /\
-  (lval asg c (fst l) ==> L.reaches x.f x.m x.orc x.args (S.Ret (S.VInt (sc_val asg c (snd l)))))
+  (lval asg c (fst l) ==> x.reach (S.Ret (S.VInt (sc_val asg c (snd l)))))
 
 let rec leaves_ok (asg:assignment) (x:ctx) (c:circuit) (ls:list leaf) : prop =
   match ls with
@@ -211,7 +214,7 @@ let mk_succ_ok (asg:assignment) (x:ctx) (c:circuit) (blk:nat) (e2:senv) (k2:nat)
           let ev3 = senv_val asg c e3 in
           let aux (fuel:nat)
             : Lemma (L.finished (L.brun x.f x.m x.orc fuel target ev3 k2) ==>
-                     L.reaches x.f x.m x.orc x.args (L.brun x.f x.m x.orc fuel target ev3 k2)) =
+                     x.reach (L.brun x.f x.m x.orc fuel target ev3 k2)) =
             L.run_from_unfold x.f x.m x.orc (fuel + 1) (Some blk) target ev2 k2;
             assert (S.run_from x.f x.m x.orc (fuel + 1) (Some blk) target ev2 k2 ==
                     L.brun x.f x.m x.orc fuel target ev3 k2) in
@@ -303,24 +306,24 @@ let rec sw_succ_ok (asg:assignment) (x:ctx) (blk:nat) (e2:senv) (ev2:S.env) (k2:
 
 (* ---- one block ---- *)
 
-let step (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (f:func) (c:circuit) (e:entry)
+let step (fvk:nat -> nat -> nat) (v:view) (f:func) (c:circuit) (e:entry)
   : option (circuit & list entry & list leaf) =
   match nth f.blocks e.blk with
   | None -> None
   | Some b ->
-    match sbody fvk n sm c e.env e.k b.body with
+    match sbody fvk v c e.env e.k e.g b.body with
     | None -> None
-    | Some SUBad -> Some (c, [], [])
-    | Some (SOk c2 e2 k2) ->
+    | Some SDrop -> Some (c, [], [])
+    | Some (SOk c2 e2 k2 gb) ->
       match b.term with
       | TRet t o ->
         (match t, seval_operand e2 t o with
          | TInt _, Some (SInt x) ->
            let (c3, y) = ret_sc f.ret_range c2 x in
-           Some (c3, [], [(e.g, y)])
+           Some (c3, [], [(gb, y)])
          | _ -> None)
       | TBr target ->
-        (match mk_succ f e.blk e2 k2 target e.g with
+        (match mk_succ f e.blk e2 k2 target gb with
          | None -> None
          | Some es -> Some (c2, es, []))
       | TCondBr cnd l1 l2 ->
@@ -328,7 +331,7 @@ let step (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (f:func) (c:circuit) (e:entry
          | Some (SInt x) ->
            (match x.bits with
             | [s] ->
-              let (c3, live) = mk_and c2 e.g (lnot x.poison) in
+              let (c3, live) = mk_and c2 gb (lnot x.poison) in
               let (c4, g1) = mk_and c3 live s in
               let (c5, g2) = mk_and c4 live (lnot s) in
               (match mk_succ f e.blk e2 k2 l1 g1, mk_succ f e.blk e2 k2 l2 g2 with
@@ -341,36 +344,35 @@ let step (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (f:func) (c:circuit) (e:entry
          | Some (SInt x) ->
            if not (cases_ok w cases) then None
            else
-             let (c3, live) = mk_and c2 e.g (lnot x.poison) in
+             let (c3, live) = mk_and c2 gb (lnot x.poison) in
              (match sw_succ f e.blk e2 k2 c3 live x.bits default cases with
               | None -> None
               | Some (c4, es) -> Some (c4, es, []))
          | _ -> None)
 
-let mworld (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (c:circuit) : prop =
-  smem_ok c sm /\ smem_val asg c sm == x.m /\ length sm == n /\ orc_agrees asg fvk x.orc
+let mworld (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (c:circuit) : prop =
+  view_ok c v /\ view_rel asg c v x.m /\ orc_agrees asg fvk x.orc
 
-let mworld_ext (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (c c':circuit)
-  : Lemma (requires ext c c' /\ mworld asg x fvk n sm c) (ensures mworld asg x fvk n sm c') =
-  ext_smem asg c c' sm
+let mworld_ext (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (c c':circuit)
+  : Lemma (requires ext c c' /\ mworld asg x fvk v c) (ensures mworld asg x fvk v c') =
+  ext_view asg c c' v x.m
 
 #push-options "--z3rlimit 300 --fuel 2 --ifuel 2"
-let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (c:circuit) (e:entry)
-  : Lemma (requires entry_ok asg x c e /\ mworld asg x fvk n sm c)
-          (ensures (match step fvk n sm x.f c e with
+let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (c:circuit) (e:entry)
+  : Lemma (requires entry_ok asg x c e /\ mworld asg x fvk v c)
+          (ensures (match step fvk v x.f c e with
                     | None -> True
                     | Some (c', es, ls) -> ext c c' /\ front_ok asg x c' es /\ leaves_ok asg x c' ls)) =
   let ev = senv_val asg c e.env in
   match nth x.f.blocks e.blk with
   | None -> ()
   | Some b ->
-    sbody_ok asg x.m x.orc fvk n sm c e.env e.k b.body;
-    match sbody fvk n sm c e.env e.k b.body with
+    sbody_ok asg x.m x.orc fvk v c e.env e.k e.g b.body;
+    match sbody fvk v c e.env e.k e.g b.body with
     | None -> ()
-    | Some SUBad -> ()
-    | Some (SOk c2 e2 k2) ->
+    | Some SDrop -> ()
+    | Some (SOk c2 e2 k2 gb) ->
       let ev2 = senv_val asg c2 e2 in
-      ext_wf c c2 e.g; ext_lval asg c c2 e.g;
       match b.term with
       | TRet t o ->
         seval_operand_ok asg c2 e2 t o;
@@ -379,22 +381,22 @@ let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (
            ret_sc_ok asg x.f.ret_range w c2 xr;
            let (c3, y) = ret_sc x.f.ret_range c2 xr in
            ext_trans c c2 c3;
-           ext_wf c2 c3 e.g; ext_lval asg c2 c3 e.g;
-           if lval asg c e.g then begin
+           ext_wf c2 c3 gb; ext_lval asg c2 c3 gb;
+           if lval asg c2 gb then begin
              assert (L.brun x.f x.m x.orc 0 e.blk ev e.k == S.Ret (S.VInt (sc_val asg c3 y)));
              assert (L.finished (L.brun x.f x.m x.orc 0 e.blk ev e.k))
            end
          | _ -> ())
       | TBr target ->
-        (if lval asg c e.g then begin
+        (if lval asg c2 gb then begin
            let aux (fuel:nat)
              : Lemma (L.finished (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2) ==>
-                      L.reaches x.f x.m x.orc x.args (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2)) =
+                      x.reach (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2)) =
              assert (L.brun x.f x.m x.orc fuel e.blk ev e.k ==
                      S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2) in
            Classical.forall_intro aux
          end);
-        mk_succ_ok asg x c2 e.blk e2 k2 target e.g
+        mk_succ_ok asg x c2 e.blk e2 k2 target gb
       | TCondBr cnd l1 l2 ->
         seval_operand_ok asg c2 e2 (TInt 1) cnd;
         (match seval_operand e2 (TInt 1) cnd with
@@ -402,8 +404,8 @@ let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (
            (match xc.bits with
             | [s] ->
               lnot_ok asg c2 xc.poison;
-              mk_and_ok asg c2 e.g (lnot xc.poison);
-              let (c3, live) = mk_and c2 e.g (lnot xc.poison) in
+              mk_and_ok asg c2 gb (lnot xc.poison);
+              let (c3, live) = mk_and c2 gb (lnot xc.poison) in
               ext_wf c2 c3 s; ext_lval asg c2 c3 s;
               mk_and_ok asg c3 live s;
               let (c4, g1) = mk_and c3 live s in
@@ -416,10 +418,10 @@ let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (
               ext_wf c4 c5 g1; ext_lval asg c4 c5 g1;
               ext_senv asg c2 c5 e2;
               let taken (target:nat) (fuel:nat)
-                : Lemma (requires lval asg c e.g /\ not (lval asg c2 xc.poison) /\
+                : Lemma (requires lval asg c2 gb /\ not (lval asg c2 xc.poison) /\
                                   target == (if lval asg c2 s then l1 else l2))
                         (ensures L.finished (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2) ==>
-                                 L.reaches x.f x.m x.orc x.args (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2)) =
+                                 x.reach (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2)) =
                 assert (bval asg c2 xc.bits == b2n (lval asg c2 s));
                 assert (L.brun x.f x.m x.orc fuel e.blk ev e.k ==
                         S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2) in
@@ -439,8 +441,8 @@ let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (
            if not (cases_ok w cases) then ()
            else begin
              lnot_ok asg c2 xc.poison;
-             mk_and_ok asg c2 e.g (lnot xc.poison);
-             let (c3, live) = mk_and c2 e.g (lnot xc.poison) in
+             mk_and_ok asg c2 gb (lnot xc.poison);
+             let (c3, live) = mk_and c2 gb (lnot xc.poison) in
              ext_trans c c2 c3;
              ext_senv asg c2 c3 e2;
              ext_wfs c2 c3 xc.bits; ext_bval asg c2 c3 xc.bits;
@@ -448,7 +450,7 @@ let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (
              (if lval asg c3 live then begin
                 let aux (fuel:nat)
                   : Lemma (L.finished (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2) ==>
-                           L.reaches x.f x.m x.orc x.args (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2)) =
+                           x.reach (S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2)) =
                   assert (L.brun x.f x.m x.orc fuel e.blk ev e.k ==
                           S.run_from x.f x.m x.orc fuel (Some e.blk) target ev2 k2) in
                 Classical.forall_intro aux
@@ -463,11 +465,29 @@ let step_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (
 
 (* ---- the loop ---- *)
 
-let rec srunm (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (f:func) (budget:nat)
-              (c:circuit) (fr:list entry) (leaves:list leaf)
-  : Tot (option (circuit & list leaf)) (decreases budget) =
+(* Successors at a cut point are set aside instead of being explored. *)
+let rec part (stop:nat -> bool) (es:list entry) : list entry & list entry =
+  match es with
+  | [] -> ([], [])
+  | e :: tl ->
+    let (a, b) = part stop tl in
+    if stop e.blk then (e :: a, b) else (a, e :: b)
+
+let rec part_ok (asg:assignment) (x:ctx) (c:circuit) (stop:nat -> bool) (es:list entry)
+  : Lemma (requires front_ok asg x c es)
+          (ensures (let (a, b) = part stop es in front_ok asg x c a /\ front_ok asg x c b)) =
+  match es with
+  | [] -> ()
+  | _ :: tl -> part_ok asg x c stop tl
+
+(* Explores the frontier until it is empty. Returns the leaves (returns) and
+   the entries that reached a cut point. The entries first given are run even
+   when they stand at a cut point. *)
+let rec srunm (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
+              (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : Tot (option (circuit & list leaf & list entry)) (decreases budget) =
   match fr with
-  | [] -> Some (c, leaves)
+  | [] -> Some (c, leaves, cuts)
   | e0 :: _ ->
     if budget = 0 then None
     else
@@ -479,18 +499,20 @@ let rec srunm (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (f:func) (budget:nat)
         | ([], _) -> None
         | (s0 :: stl, rest) ->
           let (c1, em) = merge_all c s0 stl in
-          match step fvk n sm f c1 em with
+          match step fvk v f c1 em with
           | None -> None
           | Some (c2, succs, newleaves) ->
-            srunm fvk n sm f (budget - 1) c2 (succs @ rest) (newleaves @ leaves)
+            let (here, go) = part stop succs in
+            srunm fvk v f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts)
 
 #push-options "--z3rlimit 150"
-let rec srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (budget:nat)
-                 (c:circuit) (fr:list entry) (leaves:list leaf)
-  : Lemma (requires front_ok asg x c fr /\ leaves_ok asg x c leaves /\ mworld asg x fvk n sm c)
-          (ensures (match srunm fvk n sm x.f budget c fr leaves with
+let rec srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
+                 (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : Lemma (requires front_ok asg x c fr /\ leaves_ok asg x c leaves /\ front_ok asg x c cuts /\
+                    mworld asg x fvk v c)
+          (ensures (match srunm fvk v x.f stop budget c fr leaves cuts with
                     | None -> True
-                    | Some (c', ls) -> ext c c' /\ leaves_ok asg x c' ls))
+                    | Some (c', ls, cs) -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs))
           (decreases budget) =
   match fr with
   | [] -> ()
@@ -507,20 +529,24 @@ let rec srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (n:nat) (sm:sm
         | (s0 :: stl, rest) ->
           merge_all_ok asg x c s0 stl;
           let (c1, em) = merge_all c s0 stl in
-          mworld_ext asg x fvk n sm c c1;
-          step_ok asg x fvk n sm c1 em;
-          match step fvk n sm x.f c1 em with
+          mworld_ext asg x fvk v c c1;
+          step_ok asg x fvk v c1 em;
+          match step fvk v x.f c1 em with
           | None -> ()
           | Some (c2, succs, newleaves) ->
             ext_trans c c1 c2;
             front_ext asg x c c2 rest;
+            front_ext asg x c c2 cuts;
             leaves_ext asg x c c2 leaves;
-            front_append asg x c2 succs rest;
+            part_ok asg x c2 stop succs;
+            let (here, go) = part stop succs in
+            front_append asg x c2 go rest;
+            front_append asg x c2 here cuts;
             leaves_append asg x c2 newleaves leaves;
-            mworld_ext asg x fvk n sm c1 c2;
-            srunm_ok asg x fvk n sm (budget - 1) c2 (succs @ rest) (newleaves @ leaves);
-            match srunm fvk n sm x.f (budget - 1) c2 (succs @ rest) (newleaves @ leaves) with
+            mworld_ext asg x fvk v c1 c2;
+            srunm_ok asg x fvk v stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts);
+            match srunm fvk v x.f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts) with
             | None -> ()
-            | Some (c3, _) -> ext_trans c c2 c3
+            | Some (c3, _, _) -> ext_trans c c2 c3
     end
 #pop-options

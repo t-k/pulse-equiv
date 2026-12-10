@@ -52,45 +52,63 @@ let rec sphis_ok (asg:assignment) (c:circuit) (old:senv) (pred:option nat) (ps:l
          | None -> ()
          | Some v -> sphis_ok asg c old pred tl ((p.phi_dst, v) :: acc))
 
-let rec sbody (fvk:nat -> nat -> nat) (n:nat) (sm:smem) (c:circuit) (e:senv) (k:nat) (is:list instr)
+(* The body of a block, under the guard g of the path that reaches it. The
+   result's guard is g and every condition the body added. *)
+let rec sbody (fvk:nat -> nat -> nat) (v:view) (c:circuit) (e:senv) (k:nat) (g:lit) (is:list instr)
   : Tot (option sres) (decreases is) =
   match is with
-  | [] -> Some (SOk c e k)
+  | [] -> Some (SOk c e k g)
   | i :: tl ->
-    match sstep fvk n sm c e k i with
+    match sstep fvk v c e k i with
     | None -> None
-    | Some SUBad -> Some SUBad
-    | Some (SOk c1 e1 k1) -> sbody fvk n sm c1 e1 k1 tl
+    | Some SDrop -> Some SDrop
+    | Some (SOk c1 e1 k1 g1) ->
+      let (c2, g2) = mk_and c1 g g1 in
+      match g2 with
+      | LConst false -> Some SDrop
+      | _ -> sbody fvk v c2 e1 k1 g2 tl
 
 (* What the symbolic runs assume about the assignment and the concrete world. *)
-let world (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat) (n:nat) (sm:smem)
+let world (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat) (v:view)
           (c:circuit) (e:senv) : prop =
-  senv_ok c e /\ smem_ok c sm /\ smem_val asg c sm == m /\ length sm == n /\ orc_agrees asg fvk orc
+  senv_ok c e /\ view_ok c v /\ view_rel asg c v m /\ orc_agrees asg fvk orc
 
-let rec sbody_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat) (n:nat) (sm:smem)
-                 (c:circuit) (e:senv) (k:nat) (is:list instr)
-  : Lemma (requires world asg m orc fvk n sm c e)
-          (ensures (match sbody fvk n sm c e k is with
+#push-options "--z3rlimit 80"
+let rec sbody_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat) (v:view)
+                 (c:circuit) (e:senv) (k:nat) (g:lit) (is:list instr)
+  : Lemma (requires world asg m orc fvk v c e /\ wf c g)
+          (ensures (match sbody fvk v c e k g is with
                     | None -> True
-                    | Some SUBad -> S.exec_body m orc (senv_val asg c e) k is == S.Bad S.EUB
-                    | Some (SOk c' e' k') ->
-                      ext c c' /\ world asg m orc fvk n sm c' e' /\
-                      S.exec_body m orc (senv_val asg c e) k is == S.Ok (senv_val asg c' e', k')))
+                    | Some SDrop -> True
+                    | Some (SOk c' e' k' g') ->
+                      ext c c' /\ world asg m orc fvk v c' e' /\ wf c' g' /\
+                      (lval asg c' g' ==>
+                         lval asg c g /\
+                         S.exec_body m orc (senv_val asg c e) k is == S.Ok (senv_val asg c' e', k'))))
           (decreases is) =
   match is with
   | [] -> ()
   | i :: tl ->
-    sstep_ok asg m orc fvk n sm c e k i;
-    match sstep fvk n sm c e k i with
+    sstep_ok asg m orc fvk v c e k i;
+    match sstep fvk v c e k i with
     | None -> ()
-    | Some SUBad -> ()
-    | Some (SOk c1 e1 k1) ->
-      ext_smem asg c c1 sm;
-      sbody_ok asg m orc fvk n sm c1 e1 k1 tl;
-      match sbody fvk n sm c1 e1 k1 tl with
-      | Some (SOk c' _ _) -> ext_trans c c1 c'
-      | _ -> ()
-
+    | Some SDrop -> ()
+    | Some (SOk c1 e1 k1 g1) ->
+      ext_view asg c c1 v m;
+      ext_wf c c1 g; ext_lval asg c c1 g;
+      mk_and_ok asg c1 g g1;
+      let (c2, g2) = mk_and c1 g g1 in
+      ext_view asg c1 c2 v m;
+      ext_senv asg c1 c2 e1;
+      ext_trans c c1 c2;
+      match g2 with
+      | LConst false -> ()
+      | _ ->
+        sbody_ok asg m orc fvk v c2 e1 k1 g2 tl;
+        match sbody fvk v c2 e1 k1 g2 tl with
+        | Some (SOk c' _ _ _) -> ext_trans c c2 c'
+        | _ -> ()
+#pop-options
 
 let rec cases_ok (w:pos) (cases:list (nat & nat)) : bool =
   match cases with

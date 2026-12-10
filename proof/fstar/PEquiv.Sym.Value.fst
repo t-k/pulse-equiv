@@ -1,8 +1,8 @@
 (* Symbolic values and environments, their meaning under an assignment, and
    symbolic operand evaluation proved against PEquiv.Sem.eval_operand.
 
-   Pointers stay concrete: the subset only moves them by constant offsets
-   inside one buffer. Types are checked here, widths included; where
+   A pointer is a 64-bit offset into the one buffer, with a poison bit, like
+   an i64 scalar. Types are checked here, widths included; where
    PEquiv.Sem would compute with an ill-typed value, this returns None and the
    checker refuses the function. *)
 module PEquiv.Sym.Value
@@ -16,7 +16,7 @@ module S = PEquiv.Sem
 type svalue =
   | SInt : sscalar -> svalue
   | SVec : list sscalar -> svalue
-  | SPtr : option nat -> svalue
+  | SPtr : sscalar -> svalue
 
 let sc_ok (c:circuit) (x:sscalar) : bool = wfs c x.bits && wf c x.poison
 
@@ -39,19 +39,19 @@ let sv_ok (c:circuit) (v:svalue) : bool =
   match v with
   | SInt x -> sc_ok c x
   | SVec xs -> scs_ok c xs
-  | SPtr _ -> true
+  | SPtr x -> sc_ok c x
 
 let sv_val (asg:assignment) (c:circuit) (v:svalue) : S.value =
   match v with
   | SInt x -> S.VInt (sc_val asg c x)
   | SVec xs -> S.VVec (scs_val asg c xs)
-  | SPtr p -> S.VPtr p
+  | SPtr x -> S.VPtr (sc_val asg c x)
 
 let sv_typed (t:ty) (v:svalue) : bool =
   match t, v with
   | TInt w, SInt x -> length x.bits = w
   | TVec l w, SVec xs -> length xs = l && widths_ok w xs
-  | TPtr, SPtr _ -> true
+  | TPtr, SPtr x -> length x.bits = 64
   | _ -> false
 
 let rec scs_val_length (asg:assignment) (c:circuit) (xs:list sscalar)
@@ -78,7 +78,7 @@ let ext_sv (asg:assignment) (c c':circuit) (v:svalue)
   match v with
   | SInt x -> ext_sc_ok asg c c' x
   | SVec xs -> ext_scs asg c c' xs
-  | SPtr _ -> ()
+  | SPtr x -> ext_sc_ok asg c c' x
 
 (* ---- environments ---- *)
 
