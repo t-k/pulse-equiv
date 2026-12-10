@@ -230,3 +230,22 @@ let rec svals_ext (asg:assignment) (c c':circuit) (vs:list svalue)
   match vs with
   | [] -> ()
   | v :: tl -> ext_sv asg c c' v; svals_ext asg c c' tl
+
+let rec senv_append (asg:assignment) (c:circuit) (a b:senv)
+  : Lemma (ensures senv_ok c (a @ b) == (senv_ok c a && senv_ok c b) /\
+                   senv_val asg c (a @ b) == senv_val asg c a @ senv_val asg c b)
+          (decreases a) =
+  match a with
+  | [] -> ()
+  | _ :: tl -> senv_append asg c tl b
+
+let rec assoc_append (r:nat) (a b:S.env)
+  : Lemma (ensures assoc r (a @ b) == (match assoc r a with Some v -> Some v | None -> assoc r b))
+          (decreases a) =
+  match a with
+  | [] -> ()
+  | _ :: tl -> assoc_append r tl b
+
+let sub_append (a b e:S.env)
+  : Lemma (requires L.sub a e /\ L.sub b e) (ensures L.sub (a @ b) e) =
+  Classical.forall_intro (fun (r:nat) -> assoc_append r a b)

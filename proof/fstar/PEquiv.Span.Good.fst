@@ -86,9 +86,21 @@ let rank_below_ok (asg:assignment) (c:circuit) (rb:option (list lit)) (bound:opt
   | None -> ()
   | Some bits -> if length bits = 64 && length rv.bits = 64 then ult_word_ok asg c rv.bits bits
 
+(* The arguments as the obligations bind them. Registers 0 and 1 are never
+   written in SSA form, and merging two equal values gives the same value, so a
+   reached state still holds these very values; anything else is refused. *)
+let sargs_ok (e:senv) (nb:list lit) : bool =
+  assoc 0 e = Some (SPtr ({ bits = zeros 64; poison = LConst false })) &&
+  assoc 1 e = Some (SInt ({ bits = nb; poison = LConst false }))
+
+let sargs_val (asg:assignment) (c:circuit) (e:senv) (nb:list lit) (n:nat)
+  : Lemma (requires senv_ok c e /\ sargs_ok e nb /\ wfs c nb /\ length nb == 64 /\ bval asg c nb == n)
+          (ensures args_hold (senv_val asg c e) n) =
+  senv_assoc asg c e 0; senv_assoc asg c e 1; zeros_ok asg c 64
+
 let pair_good (fvk:nat -> nat -> nat) (c:circuit) (ct:cut) (nb:list lit) (rb:option (list lit)) (ea eb:entry)
   : option (circuit & lit) =
-  if ea.blk <> ct.blk_a || eb.blk <> ct.blk_b then None
+  if ea.blk <> ct.blk_a || eb.blk <> ct.blk_b || not (sargs_ok ea.env nb) || not (sargs_ok eb.env nb) then None
   else
     match slive ea.env ct.live_a, slive eb.env ct.live_b with
     | Some va, Some vb ->
@@ -121,8 +133,10 @@ let pair_good_ok (asg:assignment) (xa xb:ctx) (fvk:nat -> nat -> nat) (c:circuit
           (ensures (match pair_good fvk c ct nb rb ea eb with
                     | None -> True
                     | Some (c', g) -> ext c c' /\ wf c' g /\ (lval asg c' g ==> concl xa xb))) =
-  if ea.blk <> ct.blk_a || eb.blk <> ct.blk_b then ()
+  if ea.blk <> ct.blk_a || eb.blk <> ct.blk_b || not (sargs_ok ea.env nb) || not (sargs_ok eb.env nb) then ()
   else begin
+    sargs_val asg c ea.env nb (length xa.m);
+    sargs_val asg c eb.env nb (length xa.m);
     slive_ok asg c ea.env ct.live_a;
     slive_ok asg c eb.env ct.live_b;
     match slive ea.env ct.live_a, slive eb.env ct.live_b with

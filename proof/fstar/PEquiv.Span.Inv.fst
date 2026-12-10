@@ -49,12 +49,19 @@ let inv_vals (m:S.memory) (ct:cut) (n:nat) (va vb:list S.value) (r p:nat) : prop
     assoc ct.org_reg ie == Some (S.VInt (Some p))
   | _ -> False
 
+(* Both runs still hold their arguments: the buffer at offset 0 in register 0
+   and its length in register 1. Nothing else can say so, since the invariant
+   program has no way to look at a pointer's offset. *)
+let args_hold (e:S.env) (n:nat) : prop =
+  assoc 0 e == Some (S.VPtr (Some 0)) /\ assoc 1 e == Some (S.VInt (Some n))
+
 (* The invariant of cut ct holds between the two states, with rank r and
    window origin p. *)
 let inv_holds (m:S.memory) (ct:cut) (n:nat) (ea eb:S.env) (r p:nat) : prop =
-  match lookup_live ea ct.live_a, lookup_live eb ct.live_b with
-  | Some va, Some vb -> inv_vals m ct n va vb r p
-  | _ -> False
+  args_hold ea n /\ args_hold eb n /\
+  (match lookup_live ea ct.live_a, lookup_live eb ct.live_b with
+   | Some va, Some vb -> inv_vals m ct n va vb r p
+   | _ -> False)
 
 (* ---- symbolic evaluation ---- *)
 

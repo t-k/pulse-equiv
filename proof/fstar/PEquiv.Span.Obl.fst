@@ -28,6 +28,20 @@ module SH = PEquiv.Sem.Shift
 
 (* ---- the symbolic starting point ---- *)
 
+let entry_vals (nb:list lit) : list svalue =
+  [SPtr ({ bits = zeros 64; poison = LConst false }); SInt ({ bits = nb; poison = LConst false })]
+
+#push-options "--fuel 3 --ifuel 1"
+let entry_vals_ok (asg:assignment) (c:circuit) (nb:list lit) (n:nat)
+  : Lemma (requires wfs c nb /\ length nb == 64 /\ bval asg c nb == n)
+          (ensures svals_ok c (entry_vals nb) /\
+                   svals asg c (entry_vals nb) == PEquiv.Equiv.Span.span_args n) =
+  zeros_ok asg c 64
+#pop-options
+
+(* The arguments: the buffer at offset 0 and its length. *)
+let entry_env (nb:list lit) : senv = sbind 0 (entry_vals nb)
+
 noeq type start = {
   nb : list lit;              (* the buffer size *)
   sa : senv;                  (* side A's state *)
@@ -66,12 +80,8 @@ let cut_start (ct:cut) (c:circuit) : option (circuit & start) =
       if ct.width >= pow2 64 then None
       else
         let (c5, win) = fresh_win l c4 0 ct.width in
-        Some (c5, { nb = nb; sa = sa; sb = sb; pre = li; rb = Some rv.bits;
+        Some (c5, { nb = nb; sa = sa @ entry_env nb; sb = sb @ entry_env nb; pre = li; rb = Some rv.bits;
                     view = { org = ov.bits; size = nb; win = win } })
-
-let entry_env (nb:list lit) : senv =
-  sbind 0 [SPtr ({ bits = zeros 64; poison = LConst false }); SInt ({ bits = nb; poison = LConst false })]
-
 
 let entry_start (w:nat) (c:circuit) : option (circuit & start) =
   let (c1, nb) = size_bits c in
@@ -231,8 +241,8 @@ let cut_start_ok (ct:cut) (m:S.memory) (oa ob:S.oracle) (va vb:list S.value) (ea
                     | None -> True
                     | Some (c', st) ->
                       start_ok asg m c' st (Some r) /\ lval asg c' st.pre /\
-                      senv_val asg c' st.sa == zip_env ct.live_a va /\
-                      senv_val asg c' st.sb == zip_env ct.live_b vb)) =
+                      senv_val asg c' st.sa == zip_env ct.live_a va @ S.bind_args 0 (PEquiv.Equiv.Span.span_args (length m)) /\
+                      senv_val asg c' st.sb == zip_env ct.live_b vb @ S.bind_args 0 (PEquiv.Equiv.Span.span_args (length m)))) =
   let n = length m in
   let l = lives_len ct in
   let w = ct.width in
@@ -264,19 +274,12 @@ let cut_start_ok (ct:cut) (m:S.memory) (oa ob:S.oracle) (va vb:list S.value) (ea
       ext_wf c4 c5 li; ext_lval asg c4 c5 li;
       ext_wfs c4 c5 rv.bits; ext_bval asg c4 c5 rv.bits;
       ext_wfs c4 c5 ov.bits; ext_bval asg c4 c5 ov.bits;
+      entry_vals_ok asg c5 nb n;
+      sbind_ok asg c5 0 (entry_vals nb);
+      senv_append asg c5 sa (entry_env nb);
+      senv_append asg c5 sb (entry_env nb);
       assert (p + 0 == p)
     end
-#pop-options
-
-let entry_vals (nb:list lit) : list svalue =
-  [SPtr ({ bits = zeros 64; poison = LConst false }); SInt ({ bits = nb; poison = LConst false })]
-
-#push-options "--fuel 3 --ifuel 1"
-let entry_vals_ok (asg:assignment) (c:circuit) (nb:list lit) (n:nat)
-  : Lemma (requires wfs c nb /\ length nb == 64 /\ bval asg c nb == n)
-          (ensures svals_ok c (entry_vals nb) /\
-                   svals asg c (entry_vals nb) == PEquiv.Equiv.Span.span_args n) =
-  zeros_ok asg c 64
 #pop-options
 
 #push-options "--z3rlimit 100 --fuel 1 --ifuel 1"
@@ -309,15 +312,23 @@ let entry_start_ok (m:S.memory) (oa ob:S.oracle) (w:nat) (c:circuit)
 let seg_ctx (f:func) (m:S.memory) (orc:S.oracle) (blk:nat) (e:S.env) : ctx =
   { f = f; m = m; orc = orc; reach = SH.sreach f m orc blk e 0 }
 
-let start_truth (f:func) (m:S.memory) (orc:S.oracle) (blk:nat) (live:list (nat & ty)) (vals:list S.value) (e:S.env)
-  : Lemma (requires lookup_live e live == Some vals)
-          (ensures truth (seg_ctx f m orc blk e) blk (zip_env live vals) 0) =
+#push-options "--fuel 3 --ifuel 1"
+let args_sub (e:S.env) (n:nat)
+  : Lemma (requires args_hold e n) (ensures L.sub (S.bind_args 0 (PEquiv.Equiv.Span.span_args n)) e) = ()
+#pop-options
+
+let start_truth (f:func) (m:S.memory) (orc:S.oracle) (blk:nat) (live:list (nat & ty)) (vals:list S.value)
+                (e:S.env) (n:nat)
+  : Lemma (requires lookup_live e live == Some vals /\ args_hold e n)
+          (ensures truth (seg_ctx f m orc blk e) blk
+                         (zip_env live vals @ S.bind_args 0 (PEquiv.Equiv.Span.span_args n)) 0) =
+  let e' = zip_env live vals @ S.bind_args 0 (PEquiv.Equiv.Span.span_args n) in
   zip_sub live vals e;
+  args_sub e n;
+  sub_append (zip_env live vals) (S.bind_args 0 (PEquiv.Equiv.Span.span_args n)) e;
   let aux (fuel:nat)
-    : Lemma (L.finished (L.brun f m orc fuel blk (zip_env live vals) 0) ==>
-             SH.sreach f m orc blk e 0 (L.brun f m orc fuel blk (zip_env live vals) 0)) =
-    if L.finished (L.brun f m orc fuel blk (zip_env live vals) 0)
-    then L.brun_mono f m orc fuel blk (zip_env live vals) e 0 in
+    : Lemma (L.finished (L.brun f m orc fuel blk e' 0) ==> SH.sreach f m orc blk e 0 (L.brun f m orc fuel blk e' 0)) =
+    if L.finished (L.brun f m orc fuel blk e' 0) then L.brun_mono f m orc fuel blk e' e 0 in
   Classical.forall_intro aux
 
 let goal_abs (fa fb:func) (m:S.memory) (oa ob:S.oracle) (ct:cut) (ea eb:S.env) (ka kb:nat) : prop =
@@ -386,8 +397,8 @@ let cut_point (fa fb:func) (cuts:list cut) (budget:nat) (ct:cut) (m:S.memory) (o
   | Some (c1, st) ->
     seg_orc l w n (va @ vb) m p oa' ob' 0;
     seg_orc l w n (va @ vb) m p oa' ob' 1;
-    start_truth fa m oa' ct.blk_a ct.live_a va ea;
-    start_truth fb m ob' ct.blk_b ct.live_b vb eb;
+    start_truth fa m oa' ct.blk_a ct.live_a va ea n;
+    start_truth fb m ob' ct.blk_b ct.live_b vb eb n;
     let ih = ih_shift fa fb m oa ob cuts (Some r) h ka kb xa xb in
     obligation_ok asg xa xb cuts budget l w ct.blk_a ct.blk_b (cut_start ct []) (Some r) ih;
     concl_goal fa fb m oa ob ct ea eb ka kb
