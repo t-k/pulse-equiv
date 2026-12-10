@@ -8,30 +8,52 @@ open PEquiv.Cnf
 
 (* ---- a map from clause ids to clauses ---- *)
 
+(* A key k > 0 goes to child k % 4 with key k / 4; key 0 is the node itself.
+   The tests are written with < rather than = and the digit as k - 4 * (k / 4),
+   because the extracted code then uses Zarith's inlined small-integer paths
+   instead of polymorphic equality and a second division. *)
+let pick (#a:Type) (d:nat) (c0 c1 c2 c3:a) : a =
+  if d < 1 then c0 else if d < 2 then c1 else if d < 3 then c2 else c3
+
 type trie =
   | Leaf : trie
-  | Node : option clause -> trie -> trie -> trie
+  | Node : option clause -> trie -> trie -> trie -> trie -> trie
 
 let rec find (t:trie) (k:nat) : Tot (option clause) (decreases k) =
   match t with
   | Leaf -> None
-  | Node v l r -> if k = 0 then v else find (if k % 2 = 0 then l else r) (k / 2)
+  | Node v c0 c1 c2 c3 ->
+    if k < 1 then v
+    else let q = k / 4 in find (pick (k - 4 * q) c0 c1 c2 c3) q
 
 let rec insert (t:trie) (k:nat) (cl:clause) : Tot trie (decreases k) =
-  let (v, l, r) = (match t with | Leaf -> (None, Leaf, Leaf) | Node v l r -> (v, l, r)) in
-  if k = 0 then Node (Some cl) l r
-  else if k % 2 = 0 then Node v (insert l (k / 2) cl) r
-  else Node v l (insert r (k / 2) cl)
+  let (v, c0, c1, c2, c3) =
+    (match t with | Leaf -> (None, Leaf, Leaf, Leaf, Leaf) | Node v c0 c1 c2 c3 -> (v, c0, c1, c2, c3)) in
+  if k < 1 then Node (Some cl) c0 c1 c2 c3
+  else
+    let q = k / 4 in
+    let d = k - 4 * q in
+    if d < 1 then Node v (insert c0 q cl) c1 c2 c3
+    else if d < 2 then Node v c0 (insert c1 q cl) c2 c3
+    else if d < 3 then Node v c0 c1 (insert c2 q cl) c3
+    else Node v c0 c1 c2 (insert c3 q cl)
 
 let rec find_insert (t:trie) (k:nat) (cl:clause) (k':nat)
   : Lemma (ensures find (insert t k cl) k' == (if k = k' then Some cl else find t k'))
           (decreases k) =
-  let (v, l, r) = (match t with | Leaf -> (None, Leaf, Leaf) | Node v l r -> (v, l, r)) in
-  if k = 0 || k' = 0 then ()
-  else if k % 2 = 0 then (if k' % 2 = 0 then find_insert l (k / 2) cl (k' / 2))
-  else (if k' % 2 <> 0 then find_insert r (k / 2) cl (k' / 2))
-
-(* ---- reverse unit propagation ---- *)
+  let (v, c0, c1, c2, c3) =
+    (match t with | Leaf -> (None, Leaf, Leaf, Leaf, Leaf) | Node v c0 c1 c2 c3 -> (v, c0, c1, c2, c3)) in
+  if k < 1 || k' < 1 then ()
+  else begin
+    let q = k / 4 in
+    let q' = k' / 4 in
+    let d = k - 4 * q in
+    let d' = k' - 4 * q' in
+    if d = d' then begin
+      find_insert (pick d c0 c1 c2 c3) q cl q';
+      assert (k = k' <==> q = q')
+    end
+  end
 
 type step = { id : nat; lits : clause; hints : list nat }
 
@@ -39,25 +61,42 @@ type step = { id : nat; lits : clause; hints : list nat }
 
 type lset =
   | SLeaf : lset
-  | SNode : bool -> lset -> lset -> lset
+  | SNode : bool -> lset -> lset -> lset -> lset -> lset
 
 let rec smem (s:lset) (k:nat) : Tot bool (decreases k) =
   match s with
   | SLeaf -> false
-  | SNode b l r -> if k = 0 then b else smem (if k % 2 = 0 then l else r) (k / 2)
+  | SNode b c0 c1 c2 c3 ->
+    if k < 1 then b
+    else let q = k / 4 in smem (pick (k - 4 * q) c0 c1 c2 c3) q
 
 let rec sadd (s:lset) (k:nat) : Tot lset (decreases k) =
-  let (b, l, r) = (match s with | SLeaf -> (false, SLeaf, SLeaf) | SNode b l r -> (b, l, r)) in
-  if k = 0 then SNode true l r
-  else if k % 2 = 0 then SNode b (sadd l (k / 2)) r
-  else SNode b l (sadd r (k / 2))
+  let (b, c0, c1, c2, c3) =
+    (match s with | SLeaf -> (false, SLeaf, SLeaf, SLeaf, SLeaf) | SNode b c0 c1 c2 c3 -> (b, c0, c1, c2, c3)) in
+  if k < 1 then SNode true c0 c1 c2 c3
+  else
+    let q = k / 4 in
+    let d = k - 4 * q in
+    if d < 1 then SNode b (sadd c0 q) c1 c2 c3
+    else if d < 2 then SNode b c0 (sadd c1 q) c2 c3
+    else if d < 3 then SNode b c0 c1 (sadd c2 q) c3
+    else SNode b c0 c1 c2 (sadd c3 q)
 
 let rec smem_sadd (s:lset) (k k':nat)
   : Lemma (ensures smem (sadd s k) k' == (k = k' || smem s k')) (decreases k) =
-  let (b, l, r) = (match s with | SLeaf -> (false, SLeaf, SLeaf) | SNode b l r -> (b, l, r)) in
-  if k = 0 || k' = 0 then ()
-  else if k % 2 = 0 then (if k' % 2 = 0 then smem_sadd l (k / 2) (k' / 2))
-  else (if k' % 2 <> 0 then smem_sadd r (k / 2) (k' / 2))
+  let (b, c0, c1, c2, c3) =
+    (match s with | SLeaf -> (false, SLeaf, SLeaf, SLeaf, SLeaf) | SNode b c0 c1 c2 c3 -> (b, c0, c1, c2, c3)) in
+  if k < 1 || k' < 1 then ()
+  else begin
+    let q = k / 4 in
+    let q' = k' / 4 in
+    let d = k - 4 * q in
+    let d' = k' - 4 * q' in
+    if d = d' then begin
+      smem_sadd (pick d c0 c1 c2 c3) q q';
+      assert (k = k' <==> q = q')
+    end
+  end
 
 let code (l:int) : nat = if l >= 0 then 2 * l else 2 * (- l) + 1
 
@@ -74,7 +113,7 @@ let lmem_ladd (s:lset) (u l:int)
 let rec reduce (alpha:lset) (d:clause) : clause =
   match d with
   | [] -> []
-  | l :: tl -> if l <> 0 && lmem (- l) alpha then reduce alpha tl else l :: reduce alpha tl
+  | l :: tl -> if (l < 0 || l > 0) && lmem (- l) alpha then reduce alpha tl else l :: reduce alpha tl
 
 let rec negs (cl:clause) (acc:lset) : lset =
   match cl with
@@ -108,7 +147,7 @@ let rec reduce_sat (t:model) (alpha:lset) (d:clause)
   match d with
   | [] -> ()
   | l :: tl ->
-    if l <> 0 && lmem (- l) alpha
+    if (l < 0 || l > 0) && lmem (- l) alpha
     then reduce_sat t alpha tl
     else if ilit_val t l then () else reduce_sat t alpha tl
 

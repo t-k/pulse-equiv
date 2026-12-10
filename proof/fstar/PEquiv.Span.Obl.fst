@@ -127,13 +127,13 @@ let obligation (fa fb:func) (cuts:list cut) (budget:nat) (l w ba bb:nat) (s:opti
           Some (mk_and c6 pre (lnot good))
 
 let obl_cut (fa fb:func) (cuts:list cut) (budget:nat) (ct:cut) : option (circuit & lit) =
-  obligation fa fb cuts budget (lives_len ct) ct.width ct.blk_a ct.blk_b (cut_start ct [])
+  obligation fa fb cuts budget (lives_len ct) ct.width ct.blk_a ct.blk_b (cut_start ct empty)
 
 let obl_entry (fa fb:func) (cuts:list cut) (budget:nat) (w:nat) : option (circuit & lit) =
   match nth fa.blocks 0, nth fb.blocks 0 with
   | Some b0a, Some b0b ->
     if Cons? b0a.phis || Cons? b0b.phis then None
-    else obligation fa fb cuts budget 0 w 0 0 (entry_start w [])
+    else obligation fa fb cuts budget 0 w 0 0 (entry_start w empty)
   | _ -> None
 
 (* ---- what an obligation shows, in general ---- *)
@@ -391,8 +391,8 @@ let cut_point (fa fb:func) (cuts:list cut) (budget:nat) (ct:cut) (m:S.memory) (o
   let asg = seg_asg l w n (va @ vb) m p oa' ob' in
   let xa = seg_ctx fa m oa' ct.blk_a ea in
   let xb = seg_ctx fb m ob' ct.blk_b eb in
-  cut_start_ok ct m oa' ob' va vb ea eb r p [];
-  match cut_start ct [] with
+  cut_start_ok ct m oa' ob' va vb ea eb r p empty;
+  match cut_start ct empty with
   | None -> ()
   | Some (c1, st) ->
     seg_orc l w n (va @ vb) m p oa' ob' 0;
@@ -400,7 +400,7 @@ let cut_point (fa fb:func) (cuts:list cut) (budget:nat) (ct:cut) (m:S.memory) (o
     start_truth fa m oa' ct.blk_a ct.live_a va ea n;
     start_truth fb m ob' ct.blk_b ct.live_b vb eb n;
     let ih = ih_shift fa fb m oa ob cuts (Some r) h ka kb xa xb in
-    obligation_ok asg xa xb cuts budget l w ct.blk_a ct.blk_b (cut_start ct []) (Some r) ih;
+    obligation_ok asg xa xb cuts budget l w ct.blk_a ct.blk_b (cut_start ct empty) (Some r) ih;
     concl_goal fa fb m oa ob ct ea eb ka kb
 #pop-options
 
@@ -456,8 +456,8 @@ let entry_point (fa fb:func) (cuts:list cut) (budget:nat) (w:nat) (m:S.memory) (
   | Some b0a, Some b0b ->
     if Cons? b0a.phis || Cons? b0b.phis then ()
     else begin
-      entry_start_ok m oa ob w [];
-      match entry_start w [] with
+      entry_start_ok m oa ob w empty;
+      match entry_start w empty with
       | None -> ()
       | Some (c1, st) ->
         seg_orc 0 w n [] m 0 oa ob 0;
@@ -465,7 +465,7 @@ let entry_point (fa fb:func) (cuts:list cut) (budget:nat) (w:nat) (m:S.memory) (
         entry_truth fa m oa args;
         entry_truth fb m ob args;
         let ih = ih_whole fa fb m oa ob args cuts h in
-        obligation_ok asg xa xb cuts budget 0 w 0 0 (entry_start w []) None ih;
+        obligation_ok asg xa xb cuts budget 0 w 0 0 (entry_start w empty) None ih;
         Classical.exists_elim
           (exists (fuel:nat). E.defined (S.run fa m oa fuel args) /\ S.run fa m oa fuel args == S.run fb m ob fuel args)
           #S.outcome #(fun o -> E.defined o /\ xa.reach o /\ xb.reach o) ()

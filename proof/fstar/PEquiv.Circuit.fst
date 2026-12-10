@@ -18,8 +18,15 @@ type gate =
   | GAnd : lit -> lit -> gate
   | GXor : lit -> lit -> gate
 
-(* Newest gate first. The id of a gate is the number of gates below it. *)
-type circuit = list gate
+(* Newest gate first. The id of a gate is the number of gates below it. The
+   number of gates is kept next to the list, so that adding a gate takes
+   constant time in the extracted checker (computing the length of the list
+   for every new gate made building a circuit quadratic). *)
+type circuit = { gates : list gate; size : n:nat{n == length gates} }
+
+let empty : circuit = { gates = []; size = 0 }
+
+let push (c:circuit) (g:gate) : circuit = { gates = g :: c.gates; size = c.size + 1 }
 
 type assignment = nat -> bool
 
@@ -39,46 +46,73 @@ let gate_val (asg:assignment) (vs:list bool) (g:gate) : bool =
   | GAnd a b -> lit_val vs a && lit_val vs b
   | GXor a b -> lit_val vs a <> lit_val vs b
 
-let rec eval (asg:assignment) (c:circuit) : list bool =
-  match c with
+(* The value of every gate of a list, newest first. *)
+let rec eval_g (asg:assignment) (gs:list gate) : list bool =
+  match gs with
   | [] -> []
-  | g :: tl -> let vs = eval asg tl in gate_val asg vs g :: vs
+  | g :: tl -> let vs = eval_g asg tl in gate_val asg vs g :: vs
+
+let eval (asg:assignment) (c:circuit) : list bool = eval_g asg c.gates
 
 let lval (asg:assignment) (c:circuit) (l:lit) : bool = lit_val (eval asg c) l
 
-let rec eval_length (asg:assignment) (c:circuit)
-  : Lemma (length (eval asg c) == length c) [SMTPat (eval asg c)] =
-  match c with
+let rec eval_g_length (asg:assignment) (gs:list gate)
+  : Lemma (length (eval_g asg gs) == length gs) [SMTPat (eval_g asg gs)] =
+  match gs with
   | [] -> ()
-  | _ :: tl -> eval_length asg tl
+  | _ :: tl -> eval_g_length asg tl
+
+let eval_length (asg:assignment) (c:circuit)
+  : Lemma (length (eval asg c) == c.size) [SMTPat (eval asg c)] =
+  eval_g_length asg c.gates
+
+let wf_g (gs:list gate) (l:lit) : bool =
+  match l with
+  | LConst _ -> true
+  | LNode id _ -> id < length gs
 
 let wf (c:circuit) (l:lit) : bool =
   match l with
   | LConst _ -> true
-  | LNode id _ -> id < length c
+  | LNode id _ -> id < c.size
 
-(* c' is c with zero or more gates added. *)
-let rec ext (c c':circuit) : Tot bool (decreases c') =
-  c = c' || (match c' with | [] -> false | _ :: tl -> ext c tl)
+(* gs' is gs with zero or more gates added. *)
+let rec ext_g (gs gs':list gate) : Tot bool (decreases gs') =
+  gs = gs' || (match gs' with | [] -> false | _ :: tl -> ext_g gs tl)
 
-let rec ext_length (c c':circuit)
-  : Lemma (requires ext c c') (ensures length c <= length c') (decreases c') =
-  if c = c' then () else match c' with | _ :: tl -> ext_length c tl
+let ext (c c':circuit) : bool = ext_g c.gates c'.gates
 
-let rec ext_trans (c1 c2 c3:circuit)
-  : Lemma (requires ext c1 c2 /\ ext c2 c3) (ensures ext c1 c3) (decreases c3) =
-  if c2 = c3 then () else match c3 with | _ :: tl -> ext_trans c1 c2 tl
+let rec ext_g_length (gs gs':list gate)
+  : Lemma (requires ext_g gs gs') (ensures length gs <= length gs') (decreases gs') =
+  if gs = gs' then () else match gs' with | _ :: tl -> ext_g_length gs tl
+
+let ext_length (c c':circuit)
+  : Lemma (requires ext c c') (ensures c.size <= c'.size) =
+  ext_g_length c.gates c'.gates
+
+let rec ext_g_trans (g1 g2 g3:list gate)
+  : Lemma (requires ext_g g1 g2 /\ ext_g g2 g3) (ensures ext_g g1 g3) (decreases g3) =
+  if g2 = g3 then () else match g3 with | _ :: tl -> ext_g_trans g1 g2 tl
+
+let ext_trans (c1 c2 c3:circuit)
+  : Lemma (requires ext c1 c2 /\ ext c2 c3) (ensures ext c1 c3) =
+  ext_g_trans c1.gates c2.gates c3.gates
 
 let ext_wf (c c':circuit) (l:lit)
   : Lemma (requires ext c c' /\ wf c l) (ensures wf c' l) =
   ext_length c c'
 
+let rec ext_g_lval (asg:assignment) (gs gs':list gate) (l:lit)
+  : Lemma (requires ext_g gs gs' /\ wf_g gs l)
+          (ensures lit_val (eval_g asg gs') l == lit_val (eval_g asg gs) l) (decreases gs') =
+  if gs = gs' then ()
+  else match gs' with
+       | _ :: tl -> ext_g_lval asg gs tl l; ext_g_length gs tl
+
 (* Adding gates never changes the value of an existing literal. *)
-let rec ext_lval (asg:assignment) (c c':circuit) (l:lit)
-  : Lemma (requires ext c c' /\ wf c l) (ensures lval asg c' l == lval asg c l) (decreases c') =
-  if c = c' then ()
-  else match c' with
-       | _ :: tl -> ext_lval asg c tl l; ext_length c tl
+let ext_lval (asg:assignment) (c c':circuit) (l:lit)
+  : Lemma (requires ext c c' /\ wf c l) (ensures lval asg c' l == lval asg c l) =
+  ext_g_lval asg c.gates c'.gates l
 
 (* ---- single gates, with constant folding ---- *)
 
@@ -87,19 +121,19 @@ let lnot (l:lit) : lit =
   | LConst b -> LConst (not b)
   | LNode id neg -> LNode id (not neg)
 
-let mk_in (c:circuit) (v:nat) : circuit & lit = (GIn v :: c, LNode (length c) false)
+let mk_in (c:circuit) (v:nat) : circuit & lit = (push c (GIn v), LNode c.size false)
 
 let mk_and (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> if x then (c, b) else (c, LConst false)
   | _, LConst y -> if y then (c, a) else (c, LConst false)
-  | _ -> if a = b then (c, a) else (GAnd a b :: c, LNode (length c) false)
+  | _ -> if a = b then (c, a) else (push c (GAnd a b), LNode c.size false)
 
 let mk_xor (c:circuit) (a b:lit) : circuit & lit =
   match a, b with
   | LConst x, _ -> (c, (if x then lnot b else b))
   | _, LConst y -> (c, (if y then lnot a else a))
-  | _ -> if a = b then (c, LConst false) else (GXor a b :: c, LNode (length c) false)
+  | _ -> if a = b then (c, LConst false) else (push c (GXor a b), LNode c.size false)
 
 let mk_or (c:circuit) (a b:lit) : circuit & lit =
   let (c', r) = mk_and c (lnot a) (lnot b) in

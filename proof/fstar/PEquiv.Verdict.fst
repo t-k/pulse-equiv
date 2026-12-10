@@ -17,13 +17,17 @@ let cnf_of (n:nat) (fa fb:func) (fuel:nat) : option cnf =
 
 (* (clause variable, input variable) for every input gate. Only used to read
    a witness out of the solver's assignment; nothing is proved about it. *)
-let rec in_gates (c:circuit) : list (nat & nat) =
-  match c with
+let rec in_gates_n (gs:list gate) (n:nat{n == length gs}) : list (nat & nat) =
+  match gs with
   | [] -> []
   | g :: tl ->
     (match g with
-     | GIn v -> (length tl + 1, v) :: in_gates tl
-     | _ -> in_gates tl)
+     | GIn v -> (n, v) :: in_gates_n tl (n - 1)
+     | _ -> in_gates_n tl (n - 1))
+
+(* n counts down from the number of gates: the clause variable of a gate is
+   its id plus one. *)
+let in_gates (c:circuit) : list (nat & nat) = in_gates_n c.gates c.size
 
 (* What the driver needs: the clauses and the input gates. *)
 let problem (n:nat) (fa fb:func) (fuel:nat) : option (cnf & list (nat & nat)) =

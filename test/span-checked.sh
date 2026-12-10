@@ -93,10 +93,12 @@ while IFS=$'\t' read -r pair sedit cedit solver; do
 done < "$C/span.cases.tsv"
 
 run_one() {
-  local n="$1" name want a b cert solver bin=cadical
+  local n="$1" name want a b cert solver
   IFS=$'\t' read -r name want a b cert solver < <(sed -n "${n}p" "$list")
-  [ "$solver" = lying ] && bin="$ROOT/test/fake-solver-unsat.sh"
-  PEQUIV_SOLVER="$bin" PEQUIV_TIME_LIMIT="${PEQUIV_TIME_LIMIT:-900}" \
+  # The honest solver is check-span.sh's default.
+  local env=()
+  [ "$solver" = lying ] && env=(PEQUIV_SOLVER="$ROOT/test/fake-solver-unsat.sh")
+  env ${env[@]+"${env[@]}"} PEQUIV_TIME_LIMIT="${PEQUIV_TIME_LIMIT:-900}" \
     "$ROOT/tools/check-span.sh" "$a" pequiv_entry "$b" pequiv_entry "$cert" > "$out/$n.log" 2>&1
   echo "exit status $?" >> "$out/$n.log"
   local got ok=0

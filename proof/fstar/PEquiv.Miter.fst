@@ -134,7 +134,7 @@ let whole_view (n:nat) (sm:smem) : view = { org = zeros 64; size = const_bits 64
 let miter (n:nat) (fa fb:func) (budget:nat) : option (circuit & lit) =
   if fa.params <> fb.params || n >= pow2 64 then None
   else
-    let (c0, sm) = init_mem n [] 0 in
+    let (c0, sm) = init_mem n empty 0 in
     let v = whole_view n sm in
     match init_args (8 * n) c0 fa.params 0 with
     | None -> None
@@ -233,9 +233,9 @@ let miter_point (n:nat) (fa fb:func) (budget:nat) (m:S.memory) (args:list S.valu
       assert ((8 * k + j) % 8 == j)
     end in
   Classical.forall_intro_2 bytes;
-  init_mem_ok asg (nth0 m) [] n 0;
+  init_mem_ok asg (nth0 m) empty n 0;
   mem_of_nth m (nth0 m) 0;
-  let (c0, sm) = init_mem n [] 0 in
+  let (c0, sm) = init_mem n empty 0 in
   let argbits (k j:nat) : Lemma (k < nargs /\ j < 64 ==> asg (arg_var (8 * n) k j) == bit_of (arg_num args k) j) =
     if k < nargs && j < 64 then begin
       assert ((64 * k + j) / 64 == k);

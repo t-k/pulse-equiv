@@ -6,7 +6,10 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FSTAR_HOME="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}"
-SOLVER="${PEQUIV_SOLVER:-cadical}"
+# CaDiCaL's --unsat preset: on the 16-byte loop of span_is_pure_ascii it took
+# 25 s instead of 41 s, and no longer on the satisfiable obligations of the
+# mutants (2026-12-10).
+SOLVER="${PEQUIV_SOLVER:-cadical --unsat}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-span.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 tag="$(cat "$1" "$3" "$5" | shasum -a 256 | cut -c1-16)$(printf '%s|%s' "$2" "$4" | shasum -a 256 | cut -c1-8)"
