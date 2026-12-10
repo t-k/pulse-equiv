@@ -1,6 +1,7 @@
 # Generated function pairs for the binary-operator slice of pequiv.
 # Expected verdict is derived by test/gen-binop-case.sh from the row alone.
-OP:    add, sub, mul, and, or, xor, shl, lshr, ashr
+# umax .. ssub_sat are the intrinsics llvm.<op> (llvm.uadd.sat for uadd_sat), which take no flags.
+OP:    add, sub, mul, and, or, xor, shl, lshr, ashr, umax, umin, smax, smin, uadd_sat, usub_sat, sadd_sat, ssub_sat
 SHAPE: i8, i32, i64, v16i8, v8i16
 FLAG:  none, nuw, nsw, exact, disjoint
 RHS:   input, const

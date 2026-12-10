@@ -7,3 +7,11 @@ add	v16i8	none	const	diamond	same
 mul	i64	nsw	input	straight	same
 or	i32	disjoint	const	diamond	same
 ashr	v16i8	exact	const	straight	mutated
+umax	i64	none	input	straight	same
+umin	i32	none	const	diamond	mutated
+smax	i8	none	input	straight	same
+smin	v8i16	none	input	straight	same
+uadd_sat	v16i8	none	input	straight	same
+usub_sat	i8	none	input	diamond	same
+sadd_sat	i64	none	input	straight	same
+ssub_sat	i64	none	const	straight	mutated

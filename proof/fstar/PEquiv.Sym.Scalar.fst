@@ -321,6 +321,152 @@ let sbin_ashr_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs y
   ext_trans c c4 c5
 #pop-options
 
+(* ---- the intrinsics: min, max, saturating add and sub ---- *)
+
+(* Shared tail: a mux on the word level, then the incoming poison. *)
+let pick_finish (c:circuit) (pin s:lit) (xs ys:list lit) : circuit & sscalar =
+  let (c1, rs) = mux_bits c s xs ys in
+  finish c1 pin (LConst false) rs
+
+let pick_finish_ok (asg:assignment) (w:nat) (c:circuit) (pin s:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wf c s /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w)
+          (ensures (let (c', r) = pick_finish c pin s xs ys in
+                    ext c c' /\ sc_wf c' w r /\
+                    sc_val asg c' r ==
+                    (if lval asg c pin then None
+                     else Some (if lval asg c s then bval asg c xs else bval asg c ys)))) =
+  mux_bits_ok asg c s xs ys;
+  let (c1, rs) = mux_bits c s xs ys in
+  ext_wf c c1 pin; ext_lval asg c c1 pin;
+  finish_ok asg c1 w pin (LConst false) rs;
+  let (c2, _) = finish c1 pin (LConst false) rs in
+  ext_trans c c1 c2
+
+let is_minmax (op:binop) : bool = op = UMax || op = UMin || op = SMax || op = SMin
+
+(* lt is a < b, unsigned or signed; max takes b when it holds, min takes a. *)
+let sbin_minmax (op:binop) (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let (c1, lt) = if op = UMax || op = UMin then ult_word c xs ys else slt_word c xs ys in
+  if op = UMax || op = SMax then pick_finish c1 pin lt ys xs else pick_finish c1 pin lt xs ys
+
+let sbin_minmax_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires is_minmax op /\ wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w)
+          (ensures op_spec asg op fl w c pin xs ys (sbin_minmax op c pin xs ys)) =
+  let uns = op = UMax || op = UMin in
+  (if uns then ult_word_ok asg c xs ys else slt_word_ok asg c xs ys);
+  let (c1, lt) = if uns then ult_word c xs ys else slt_word c xs ys in
+  ext_wfs c c1 xs; ext_wfs c c1 ys; ext_bval asg c c1 xs; ext_bval asg c c1 ys;
+  ext_wf c c1 pin; ext_lval asg c c1 pin;
+  (if op = UMax || op = SMax then pick_finish_ok asg w c1 pin lt ys xs
+   else pick_finish_ok asg w c1 pin lt xs ys);
+  let (c2, _) = sbin_minmax op c pin xs ys in
+  ext_trans c c1 c2;
+  bval_bound asg c xs; bval_bound asg c ys;
+  M.small_mod (bval asg c xs) (pow2 w); M.small_mod (bval asg c ys) (pow2 w)
+
+let sbin_uaddsat (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let (c1, rs, co) = add_word c xs ys in
+  pick_finish c1 pin co (const_bits (length xs) (pow2 (length xs) - 1)) rs
+
+let sbin_uaddsat_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w)
+          (ensures op_spec asg UAddSat fl w c pin xs ys (sbin_uaddsat c pin xs ys)) =
+  add_word_ok asg c xs ys;
+  let (c1, rs, co) = add_word c xs ys in
+  ext_wf c c1 pin; ext_lval asg c c1 pin;
+  const_bits_ok asg c1 w (pow2 w - 1);
+  pick_finish_ok asg w c1 pin co (const_bits w (pow2 w - 1)) rs;
+  let (c2, _) = sbin_uaddsat c pin xs ys in
+  ext_trans c c1 c2;
+  bval_bound asg c xs; bval_bound asg c ys;
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  M.small_mod a (pow2 w); M.small_mod b (pow2 w);
+  M.small_mod (pow2 w - 1) (pow2 w);
+  if a + b < pow2 w then M.small_mod (a + b) (pow2 w)
+
+let sbin_usubsat (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let (c1, rs, uov, _) = sub_flags c xs ys in
+  pick_finish c1 pin uov (zeros (length xs)) rs
+
+let sbin_usubsat_ok (asg:assignment) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w)
+          (ensures op_spec asg USubSat fl w c pin xs ys (sbin_usubsat c pin xs ys)) =
+  sub_flags_ok asg c xs ys;
+  let (c1, rs, uov, _) = sub_flags c xs ys in
+  ext_wf c c1 pin; ext_lval asg c c1 pin;
+  zeros_ok asg c1 w;
+  pick_finish_ok asg w c1 pin uov (zeros w) rs;
+  let (c2, _) = sbin_usubsat c pin xs ys in
+  ext_trans c c1 c2;
+  bval_bound asg c xs; bval_bound asg c ys;
+  let a = bval asg c xs in
+  let b = bval asg c ys in
+  M.small_mod a (pow2 w); M.small_mod b (pow2 w);
+  if a >= b then M.small_mod (a - b) (pow2 w)
+
+(* The two limits of a signed word, as values of the word. *)
+let smax_bits (w:nat) : list lit = if w = 0 then [] else const_bits w (pow2 (w - 1) - 1)
+let smin_bits (w:nat) : list lit = if w = 0 then [] else const_bits w (pow2 (w - 1))
+
+let limits_ok (asg:assignment) (c:circuit) (w:pos)
+  : Lemma (wfs c (smax_bits w) /\ length (smax_bits w) == w /\ bval asg c (smax_bits w) == pow2 (w - 1) - 1 /\
+           wfs c (smin_bits w) /\ length (smin_bits w) == w /\ bval asg c (smin_bits w) == pow2 (w - 1)) =
+  const_bits_ok asg c w (pow2 (w - 1) - 1);
+  const_bits_ok asg c w (pow2 (w - 1));
+  M.pow2_double_mult (w - 1);
+  M.small_mod (pow2 (w - 1) - 1) (pow2 w);
+  M.small_mod (pow2 (w - 1)) (pow2 w)
+
+(* Signed saturation from the wrapped result and the overflow flag: on
+   overflow the operand a has the sign of the true result. *)
+let ssat_arith (w:pos) (add:bool) (a b:nat)
+  : Lemma (requires a < pow2 w /\ b < pow2 w)
+          (ensures (let sa = S.to_signed w a in
+                    let sb = S.to_signed w b in
+                    let v = if add then sa + sb else sa - sb in
+                    S.sat w v ==
+                    (if S.in_srange w v then S.wrap w (if add then a + b else a - b)
+                     else if a >= pow2 (w - 1) then pow2 (w - 1) else pow2 (w - 1) - 1))) =
+  let p = pow2 (w - 1) in
+  M.pow2_double_mult (w - 1);
+  M.small_mod a (pow2 w); M.small_mod b (pow2 w);
+  let ka : int = if a >= p then -1 else 0 in
+  let kb : int = if b >= p then -1 else 0 in
+  let k : int = if add then ka + kb else ka - kb in
+  let r : int = if add then a + b else a - b in
+  assert ((if add then S.to_signed w a + S.to_signed w b else S.to_signed w a - S.to_signed w b) == r + k * pow2 w);
+  M.lemma_mod_plus r k (pow2 w)
+
+let sbin_ssat (add:bool) (c:circuit) (pin:lit) (xs ys:list lit) : circuit & sscalar =
+  let (c1, rs, _, sov) = if add then add_flags c xs ys else sub_flags c xs ys in
+  let w = length xs in
+  let (c2, lim) = mux_bits c1 (msb xs) (smin_bits w) (smax_bits w) in
+  pick_finish c2 pin sov lim rs
+
+#push-options "--z3rlimit 40"
+let sbin_ssat_ok (asg:assignment) (add:bool) (fl:flags) (w:pos) (c:circuit) (pin:lit) (xs ys:list lit)
+  : Lemma (requires wf c pin /\ wfs c xs /\ wfs c ys /\ length xs == w /\ length ys == w)
+          (ensures op_spec asg (if add then SAddSat else SSubSat) fl w c pin xs ys (sbin_ssat add c pin xs ys)) =
+  (if add then add_flags_ok asg c xs ys else sub_flags_ok asg c xs ys);
+  let (c1, rs, _, sov) = if add then add_flags c xs ys else sub_flags c xs ys in
+  ext_wf c c1 pin; ext_lval asg c c1 pin;
+  ext_wfs c c1 xs; ext_bval asg c c1 xs;
+  msb_ok asg c1 xs;
+  limits_ok asg c1 w;
+  mux_bits_ok asg c1 (msb xs) (smin_bits w) (smax_bits w);
+  let (c2, lim) = mux_bits c1 (msb xs) (smin_bits w) (smax_bits w) in
+  ext_trans c c1 c2;
+  ext_wf c c2 pin; ext_lval asg c c2 pin;
+  ext_wf c1 c2 sov; ext_lval asg c1 c2 sov;
+  ext_wfs c1 c2 rs; ext_bval asg c1 c2 rs;
+  pick_finish_ok asg w c2 pin sov lim rs;
+  let (c3, _) = sbin_ssat add c pin xs ys in
+  ext_trans c c2 c3;
+  bval_bound asg c xs; bval_bound asg c ys;
+  ssat_arith w add (bval asg c xs) (bval asg c ys)
+#pop-options
+
 let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : option (circuit & sscalar) =
   match op with
   | Add -> Some (sbin_add fl c pin xs ys)
@@ -332,6 +478,11 @@ let sbin_core (op:binop) (fl:flags) (c:circuit) (pin:lit) (xs ys:list lit) : opt
   | LShr -> if fl.exact then None else Some (sbin_lshr c pin xs ys)
   | AShr -> if fl.exact then None else Some (sbin_ashr c pin xs ys)
   | Mul -> None      (* no circuit yet *)
+  | UMax | UMin | SMax | SMin -> Some (sbin_minmax op c pin xs ys)
+  | UAddSat -> Some (sbin_uaddsat c pin xs ys)
+  | USubSat -> Some (sbin_usubsat c pin xs ys)
+  | SAddSat -> Some (sbin_ssat true c pin xs ys)
+  | SSubSat -> Some (sbin_ssat false c pin xs ys)
 
 let sbin (op:binop) (fl:flags) (c:circuit) (x y:sscalar) : option (circuit & sscalar) =
   let (c0, pin) = mk_or c x.poison y.poison in
@@ -359,7 +510,12 @@ let sbin_ok (asg:assignment) (op:binop) (fl:flags) (w:pos) (c:circuit) (x y:ssca
    | Shl -> if fl.nuw || fl.nsw then () else sbin_shl_ok asg fl w c0 pin xs ys
    | LShr -> if fl.exact then () else sbin_lshr_ok asg fl w c0 pin xs ys
    | AShr -> if fl.exact then () else sbin_ashr_ok asg fl w c0 pin xs ys
-   | Mul -> ());
+   | Mul -> ()
+   | UMax | UMin | SMax | SMin -> sbin_minmax_ok asg op fl w c0 pin xs ys
+   | UAddSat -> sbin_uaddsat_ok asg fl w c0 pin xs ys
+   | USubSat -> sbin_usubsat_ok asg fl w c0 pin xs ys
+   | SAddSat -> sbin_ssat_ok asg true fl w c0 pin xs ys
+   | SSubSat -> sbin_ssat_ok asg false fl w c0 pin xs ys);
   match sbin_core op fl c0 pin xs ys with
   | None -> ()
   | Some (c', _) -> ext_trans c c0 c'

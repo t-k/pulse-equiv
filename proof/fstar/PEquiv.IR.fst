@@ -10,7 +10,10 @@ type ty =
   | TVec : lanes:pos -> w:pos -> ty
   | TPtr : ty
 
+(* The last eight are the intrinsics llvm.{u,s}{max,min} and
+   llvm.{u,s}{add,sub}.sat, which take no flags. *)
 type binop = | Add | Sub | Mul | And | Or | Xor | Shl | LShr | AShr
+             | UMax | UMin | SMax | SMin | UAddSat | USubSat | SAddSat | SSubSat
 
 (* Poison-generating flags. A flag that does not apply to an opcode is ignored. *)
 type flags = {

@@ -22,6 +22,19 @@ case "$shape" in
 esac
 flag_text=""
 [ "$flag" = none ] || flag_text="$flag "
+# The intrinsics are calls: umax_sat-style names map to llvm.<op> with the dot restored,
+# and the type suffix is the shape (i8, v16i8, ...).
+intrinsic=""
+case "$op" in
+  umax|umin|smax|smin|uadd_sat|usub_sat|sadd_sat|ssub_sat) intrinsic="llvm.${op/_/.}.$shape" ;;
+esac
+apply() { # DST OPERAND
+  if [ -n "$intrinsic" ]; then
+    echo "  $1 = call $ty @$intrinsic($ty %x, $ty $2)"
+  else
+    echo "  $1 = $op $flag_text$ty %x, $2"
+  fi
+}
 
 emit() { # $1 = mutated|same
   echo 'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"'
@@ -42,13 +55,13 @@ emit() { # $1 = mutated|same
     echo '  br i1 %c, label %then, label %join'
     echo
     echo 'then:'
-    echo "  %r = $op $flag_text$ty %x, $operand"
+    apply %r "$operand"
     echo '  br label %join'
     echo
     echo 'join:'
     echo "  %m = phi $ty [ %r, %then ], [ %x, %1 ]"
   else
-    echo "  %m = $op $flag_text$ty %x, $operand"
+    apply %m "$operand"
   fi
   case "$shape" in
     i8) echo '  %o = zext i8 %m to i32' ;;
@@ -66,6 +79,10 @@ emit() { # $1 = mutated|same
     echo '  ret i32 %o'
   fi
   echo '}'
+  if [ -n "$intrinsic" ]; then
+    echo
+    echo "declare $ty @$intrinsic($ty, $ty)"
+  fi
 }
 
 emit same > "$out_a"

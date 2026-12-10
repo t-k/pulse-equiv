@@ -40,6 +40,12 @@ let to_signed (w:pos) (x:nat) : int =
 
 let in_srange (w:pos) (v:int) : bool = - (pow2 (w - 1)) <= v && v < pow2 (w - 1)
 
+(* A signed result clamped to the range of width w, as a value of width w. *)
+let sat (w:pos) (v:int) : nat =
+  if v >= pow2 (w - 1) then pow2 (w - 1) - 1
+  else if v < - (pow2 (w - 1)) then pow2 (w - 1)
+  else wrap w v
+
 let rec bitwise (f:bool -> bool -> bool) (w:nat) (a b:nat) : Tot nat (decreases w) =
   if w = 0 then 0
   else (if f (a % 2 = 1) (b % 2 = 1) then 1 else 0) + 2 * bitwise f (w - 1) (a / 2) (b / 2)
@@ -76,6 +82,14 @@ let bin_scalar (op:binop) (fl:flags) (w:pos) (a b:nat) : sval =
     if b >= w then None
     else if fl.exact && a % pow2 b <> 0 then None
     else Some (wrap w (sa / pow2 b))
+  | UMax -> Some (if wrap w a >= wrap w b then wrap w a else wrap w b)
+  | UMin -> Some (if wrap w a <= wrap w b then wrap w a else wrap w b)
+  | SMax -> Some (if sa >= sb then wrap w a else wrap w b)
+  | SMin -> Some (if sa <= sb then wrap w a else wrap w b)
+  | UAddSat -> Some (if wrap w a + wrap w b >= pow2 w then pow2 w - 1 else wrap w a + wrap w b)
+  | USubSat -> Some (if wrap w a < wrap w b then 0 else wrap w a - wrap w b)
+  | SAddSat -> Some (sat w (sa + sb))
+  | SSubSat -> Some (sat w (sa - sb))
 
 let cmp_scalar (p:pred) (fl:flags) (w:pos) (a b:nat) : sval =
   let sa = to_signed w a in

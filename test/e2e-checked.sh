@@ -37,6 +37,20 @@ for f in tmt_ascii_line_run tmt_ascii_line_count tmt_ident_run tmt_template_run 
   add "$f neon=sse2" "Equal (checked)" "$E/$f.neon.ll" "$E/$f.sse2.ll"
 done
 
+# fireemu: the extracted saturating add against its C specification in 128-bit arithmetic,
+# which clang turns into llvm.sadd.sat.i64; integer parameters, no buffer.
+S="$E/scalar"
+if [ -f "$S/tx_agg.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    add "tx_i64_saturating_add = spec ($tag)" "Equal (checked)" "$S/tx_agg.$tag.ll" "$S/tx_agg_spec.$tag.ll" - \
+      FemuTxAggSpec_tx_i64_saturating_add spec_sat_add 0
+  done
+  add "mutant sat-limit != spec" "NotEqual (replayed)" "$S/mutant-sat-limit/tx_agg.arm64.ll" "$S/tx_agg_spec.arm64.ll" - \
+    FemuTxAggSpec_tx_i64_saturating_add spec_sat_add 0
+  add "lying solver, sat-limit" "Unknown (the proof was rejected)" "$S/mutant-sat-limit/tx_agg.arm64.ll" "$S/tx_agg_spec.arm64.ll" \
+    "$ROOT/test/fake-solver-unsat.sh" FemuTxAggSpec_tx_i64_saturating_add spec_sat_add 0
+fi
+
 # Vector reductions against scalar folds written by hand (4 bytes).
 R="$ROOT/test/fixtures/reduce.ll"
 for op in add and or xor umax umin smax smin; do

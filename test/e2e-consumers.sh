@@ -122,5 +122,30 @@ else
   skipped=$((skipped + 1))
 fi
 
+# Scalar functions against C specifications (test/specs), for the checked path only: the
+# unchecked path takes one pointer parameter, these take integers. test/e2e-checked.sh runs them.
+txagg=${FIREEMU_DIR:-../fireemu-fstar}/native/services/generated/FemuTxAggSpec.c
+if [ -f "$txagg" ]; then
+  mkdir -p "$work/scalar/mutant-sat-limit"
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  runtime="$(dirname "$txagg")/../../runtime"
+  # The saturating branch returns one below the maximum.
+  perl -0pe 's/\? 9223372036854775807LL : a \+ b/? 9223372036854775806LL : a + b/' "$txagg" > "$work/scalar/mutant-sat-limit/FemuTxAggSpec.c"
+  if cmp -s "$txagg" "$work/scalar/mutant-sat-limit/FemuTxAggSpec.c"; then
+    echo "FAIL mutant sat-limit: substitution did not change the source"
+    fail=$((fail + 1))
+  fi
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source "$txagg" --target "$t" --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/tx_agg.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-agg.c --target "$t" -o "$work/scalar/tx_agg_spec.$tag.ll"
+  done
+  scripts/emit-fn-ir.sh --source "$work/scalar/mutant-sat-limit/FemuTxAggSpec.c" --target "$arm" \
+    --include-dir "$(dirname "$txagg")" --include-dir "$runtime" --include-dir "$krml_inc" -o "$work/scalar/mutant-sat-limit/tx_agg.arm64.ll"
+else
+  echo "SKIP fireemu-fstar scalar specs: $txagg not found"
+  skipped=$((skipped + 1))
+fi
+
 echo "consumer checks passed: $pass, failed: $fail, repositories skipped: $skipped"
 [ "$fail" -eq 0 ]

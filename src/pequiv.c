@@ -199,6 +199,16 @@ typedef enum {
   OP_SHL,
   OP_LSHR,
   OP_ASHR,
+  /* llvm.{u,s}{max,min} and llvm.{u,s}{add,sub}.sat: binary operators without flags.
+     They follow OP_ASHR so that the binary-operator tables index them too. */
+  OP_UMAX,
+  OP_UMIN,
+  OP_SMAX,
+  OP_SMIN,
+  OP_UADDSAT,
+  OP_USUBSAT,
+  OP_SADDSAT,
+  OP_SSUBSAT,
   OP_ICMP,
   OP_ZEXT,
   OP_SEXT,
@@ -852,7 +862,56 @@ static void parse_reduce(cur_t *cur, ins_t *ins, const char *name) {
   ins->op = OP_REDUCE;
 }
 
-/* Modelled calls: llvm.cttz.iN on scalars and llvm.vector.reduce.<op> on integer vectors. */
+/* The binary intrinsics, by the name between "@llvm." and the type suffix. */
+static const struct {
+  const char *name;
+  op_t op;
+} intrinsic_binops[] = {{"umax", OP_UMAX},         {"umin", OP_UMIN},         {"smax", OP_SMAX},
+                        {"smin", OP_SMIN},         {"uadd.sat", OP_UADDSAT}, {"usub.sat", OP_USUBSAT},
+                        {"sadd.sat", OP_SADDSAT}, {"ssub.sat", OP_SSUBSAT}};
+
+/* The type suffix of an overloaded intrinsic: iW for a scalar, vNiW for a vector. */
+static const char *type_suffix(ty_t ty) {
+  return ty.kind == TY_VEC ? fmt_text("v%ui%u", ty.lanes, ty.bits) : fmt_text("i%u", ty.bits);
+}
+
+/* `call T @llvm.<op>.<suffix>(T a, T b)`, with the callee already read. Returns false
+   when the callee is not one of these intrinsics. */
+static bool parse_intrinsic_binop(cur_t *cur, ins_t *ins, const char *callee) {
+  if (ins->ty.kind == TY_PTR) {
+    return false;
+  }
+  for (size_t i = 0; i < sizeof(intrinsic_binops) / sizeof(intrinsic_binops[0]); i++) {
+    if (strcmp(callee, fmt_text("@llvm.%s.%s", intrinsic_binops[i].name, type_suffix(ins->ty))) != 0) {
+      continue;
+    }
+    if (ins->result_range.present) {
+      unsupported(cur->line, "range attribute on '%s' is not supported", callee);
+    }
+    expect(cur, "(");
+    opnd_t args[2];
+    for (int k = 0; k < 2; k++) {
+      if (k > 0) {
+        expect(cur, ",");
+      }
+      if (!ty_eq(parse_type(cur), ins->ty)) {
+        unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
+      }
+      while (accept(cur, "noundef")) {
+      }
+      args[k] = parse_operand(cur, ins->ty);
+    }
+    expect(cur, ")");
+    ins->op = intrinsic_binops[i].op;
+    ins->a = args[0];
+    ins->b = args[1];
+    return true;
+  }
+  return false;
+}
+
+/* Modelled calls: llvm.cttz.iN on scalars, llvm.vector.reduce.<op> on integer vectors,
+   and the binary intrinsics above on scalars and integer vectors. */
 static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
@@ -865,6 +924,9 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   const char *callee = next_tok(cur);
   if (strncmp(callee, "@llvm.vector.reduce.", 20) == 0) {
     parse_reduce(cur, ins, callee + 20);
+    return;
+  }
+  if (parse_intrinsic_binop(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -1361,9 +1423,50 @@ static const char *range_violation(range_t range, const char *term) {
 }
 
 /* Value of one lane of a binary operator, and the condition under which its flags make it poison. */
+/* Value of one lane of a binary intrinsic; these never make poison themselves. */
+static const char *intrinsic_lane(const ins_t *ins, const char *x, const char *y) {
+  uint32_t n = ins->ty.bits;
+  const char *ones = fmt_text("(bvnot %s)", bv_lit(n, 0));
+  const char *smax = fmt_text("(bvlshr %s %s)", ones, bv_lit(n, 1));
+  const char *smin = fmt_text("(bvnot %s)", smax);
+  const char *sum = fmt_text("(bvadd %s %s)", x, y);
+  const char *diff = fmt_text("(bvsub %s %s)", x, y);
+  const char *sx = sign_bit(n, x);
+  const char *sy = sign_bit(n, y);
+  switch (ins->op) {
+  case OP_UMAX:
+    return fmt_text("(ite (bvuge %s %s) %s %s)", x, y, x, y);
+  case OP_UMIN:
+    return fmt_text("(ite (bvule %s %s) %s %s)", x, y, x, y);
+  case OP_SMAX:
+    return fmt_text("(ite (bvsge %s %s) %s %s)", x, y, x, y);
+  case OP_SMIN:
+    return fmt_text("(ite (bvsle %s %s) %s %s)", x, y, x, y);
+  case OP_UADDSAT:
+    return fmt_text("(ite (bvult %s %s) %s %s)", sum, x, ones, sum);
+  case OP_USUBSAT:
+    return fmt_text("(ite (bvult %s %s) %s %s)", x, y, bv_lit(n, 0), diff);
+  case OP_SADDSAT:
+    /* Overflow: the operands agree in sign and the wrapped sum does not. */
+    return fmt_text("(ite (and (= %s %s) (not (= %s %s))) (ite (= %s #b1) %s %s) %s)", sx, sy, sx, sign_bit(n, sum), sx,
+                    smin, smax, sum);
+  case OP_SSUBSAT:
+    /* Overflow: the operands differ in sign and the wrapped difference leaves x's. */
+    return fmt_text("(ite (and (not (= %s %s)) (not (= %s %s))) (ite (= %s #b1) %s %s) %s)", sx, sy, sx,
+                    sign_bit(n, diff), sx, smin, smax, diff);
+  default:
+    fprintf(stderr, "internal: not a binary intrinsic\n");
+    fail_exit();
+    return NULL;
+  }
+}
+
 static const char *binop_lane(const ins_t *ins, const char *x, const char *y, sb_t *violation) {
   static const char *const smt_name[] = {"bvadd", "bvsub", "bvmul", "bvand", "bvor", "bvxor", "bvshl", "bvlshr", "bvashr"};
   uint32_t n = ins->ty.bits;
+  if (ins->op >= OP_UMAX && ins->op <= OP_SSUBSAT) {
+    return intrinsic_lane(ins, x, y);
+  }
   const char *r = fmt_text("(%s %s %s)", smt_name[ins->op], x, y);
   const char *sx = sign_bit(n, x);
   const char *sy = sign_bit(n, y);
@@ -1893,7 +1996,9 @@ static const char *dump_pred(const char *pred) {
 }
 
 static void dump_body_instr(const dump_t *d, const ins_t *ins) {
-  static const char *const binop[] = {"Add", "Sub", "Mul", "And", "Or", "Xor", "Shl", "LShr", "AShr"};
+  static const char *const binop[] = {"Add",  "Sub",  "Mul",  "And",     "Or",      "Xor",     "Shl",    "LShr",
+                                      "AShr", "UMax", "UMin", "SMax",    "SMin",    "UAddSat", "USubSat", "SAddSat",
+                                      "SSubSat"};
   int dst = dump_reg(d, ins->dst, ins->line);
   ty_t ptr_ty = {TY_PTR, 1, 0};
   switch (ins->op) {

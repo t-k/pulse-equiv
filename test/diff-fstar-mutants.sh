@@ -29,3 +29,6 @@ run addnuw '(fl.nuw && a + b >= pow2 w) || (fl.nsw && not (in_srange w (sa + sb)
 run retrange 'if in_range w f.ret_range x then Ret (VInt (Some x)) else Ret (VInt None)' 'Ret (VInt (Some x))'
 run phi 'let? v = eval_operand old p.phi_ty o in' 'let? v = eval_operand acc p.phi_ty o in'
 run brpoison '| Ok (VInt None) -> UB      (* branching on poison *)' '| Ok (VInt None) -> Stuck'
+run smin-unsigned '| SMin -> Some (if sa <= sb then wrap w a else wrap w b)' '| SMin -> Some (if wrap w a <= wrap w b then wrap w a else wrap w b)'
+run usubsat-wraps '| USubSat -> Some (if wrap w a < wrap w b then 0 else wrap w a - wrap w b)' '| USubSat -> Some (wrap w (a - b))'
+run ssat-min '  else if v < - (pow2 (w - 1)) then pow2 (w - 1)' '  else if v < - (pow2 (w - 1)) then pow2 (w - 1) + 1'
