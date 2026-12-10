@@ -4,8 +4,9 @@
 For every function of the diff-fstar corpus, PEquiv.Decode.func_of_tokens must turn the list into
 exactly the term (assert_norm), and the list with one more number must not decode. This is the
 decoding half of test/diff-fstar.py without the semantics runs, so it takes seconds; it is the
-Layer 2 test of the mutation run on PEquiv.Decode. PEquiv.Decode is checked from its source each
-time (the cache directory is fresh), so a changed decoder is the one that runs.
+Layer 2 test of the mutation run on PEquiv.Decode. F* works on a copy of build/fstar-cache and
+rechecks PEquiv.Decode whenever its source differs from the checked file, so a changed decoder is
+the one that runs and build/fstar-cache is left as it was (checked at the end).
 """
 import concurrent.futures
 import importlib.util
@@ -129,13 +130,39 @@ let _ = assert_norm (D.func_of_tokens [] = None)
 """
 
 
+def cache_state():
+    """The name, size and modification time of every file in build/fstar-cache."""
+    base = os.path.join(ROOT, "build/fstar-cache")
+    return {name: (os.stat(os.path.join(base, name)).st_size, os.stat(os.path.join(base, name)).st_mtime_ns)
+            for name in os.listdir(base)}
+
+
 def main():
+    before = cache_state()
+    status = check()
+    # The check runs inside mutation campaigns while make and other checks use build/fstar-cache;
+    # writing a mutant's checked file there breaks them, so it is an error here.
+    changed = sorted(name for name in set(before) | set(cache_state())
+                     if before.get(name) != cache_state().get(name))
+    if changed:
+        print("decode-check: build/fstar-cache changed: %s" % ", ".join(changed))
+        return 1
+    return status
+
+
+def check():
     functions = sorted({(path, fn) for path, fn, _ in diff_fstar.corpus()})
     items = [(target, translate(*target)) for target in functions]
     items = [(target, item) for target, item in items if item is not None]
     work = tempfile.mkdtemp(prefix="pequiv-decode-")
+    # F* writes a checked file it rebuilds next to the stale one it found, also when that one came
+    # through --include, so it gets a copy of build/fstar-cache (an APFS clone where cp -c works)
+    # as its only cache.
     cache = os.path.join(work, "cache")
-    os.makedirs(cache)
+    if subprocess.run(["cp", "-c", "-R", os.path.join(ROOT, "build/fstar-cache"), cache],
+                      capture_output=True).returncode != 0:
+        shutil.rmtree(cache, ignore_errors=True)
+        shutil.copytree(os.path.join(ROOT, "build/fstar-cache"), cache)
     # PEQUIV_DECODE_FILE (the mutation run's $TMT_MUTANT_FILE) replaces PEquiv.Decode in a copy of
     # the proof directory; the other modules keep their checked files, whose digests still match.
     proof = os.path.join(ROOT, "proof/fstar")
@@ -167,14 +194,13 @@ def main():
     modules.append(forms)
 
     def verify(module_path):
-        done = subprocess.run([FSTAR, "--use_nbe", "true", "--include", proof,
-                               "--include", os.path.join(ROOT, "build/fstar-cache"), "--cache_dir", cache,
+        done = subprocess.run([FSTAR, "--use_nbe", "true", "--include", proof, "--cache_dir", cache,
                                module_path], capture_output=True, text=True)
         return done.returncode == 0 and "Verified module" in done.stdout, done.stdout + done.stderr
 
     # PEquiv.Decode first, from its source, so that the parallel runs below do not all check it.
-    first = subprocess.run([FSTAR, "--include", proof, "--include", os.path.join(ROOT, "build/fstar-cache"),
-                            "--cache_dir", cache, "--cache_checked_modules", os.path.join(proof, "PEquiv.Decode.fst")],
+    first = subprocess.run([FSTAR, "--include", proof, "--cache_dir", cache,
+                            "--cache_checked_modules", os.path.join(proof, "PEquiv.Decode.fst")],
                            capture_output=True, text=True)
     if first.returncode != 0:
         print(first.stdout + first.stderr)
