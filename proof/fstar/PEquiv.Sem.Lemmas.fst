@@ -22,6 +22,15 @@ let eval_mono (e' e:env) (t:ty) (o:operand)
                     | Ok v -> eval_operand e t o == Ok v
                     | Bad err -> err == EStuck)) = ()
 
+let rec eval_tables_mono (e' e:env) (ts:list operand)
+  : Lemma (requires sub e' e)
+          (ensures (match eval_tables e' ts with
+                    | Ok v -> eval_tables e ts == Ok v
+                    | Bad err -> err == EStuck)) =
+  match ts with
+  | [] -> ()
+  | o :: tl -> eval_mono e' e tbl_ty o; eval_tables_mono e' e tl
+
 let not_stuck (#a:Type) (r:res a) : bool =
   match r with
   | Bad EStuck -> false
@@ -88,6 +97,9 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
   | IDiv dst _ _ _ t a b ->
     eval_mono e' e t a; eval_mono e' e t b;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | ITbl dst t ts idx ->
+    eval_tables_mono e' e ts; eval_mono e' e t idx;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
 #pop-options
 

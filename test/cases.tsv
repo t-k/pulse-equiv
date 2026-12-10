@@ -174,3 +174,12 @@ div_read_srem_m1_i8	test/fixtures/div.ll:buf_srem_m1_i8	test/fixtures/div.ll:buf
 call_range_violated	test/fixtures/div.ll:buf_abs8_range_100	test/fixtures/div.ll:buf_abs8	16	UndefinedA	-
 call_range_respected	test/fixtures/div.ll:buf_abs8_range_all	test/fixtures/div.ll:buf_abs8	16	OracleEqual	-
 call_range_poison_in_b	test/fixtures/div.ll:buf_abs8	test/fixtures/div.ll:buf_abs8_range_100	16	UndefinedB	-
+tbl2_one_table_at_a_time	test/fixtures/tbl.ll:tbl2	test/fixtures/tbl.ll:tbl2_split	48	OracleEqual	-
+tbl2_split_off_by_one	test/fixtures/tbl.ll:tbl2	test/fixtures/tbl.ll:tbl2_split_off	48	NotEqual	-
+tbl_past_end_is_zero	test/fixtures/tbl.ll:tbl1_d_high	test/fixtures/tbl.ll:zero64	24	OracleEqual	-
+tbl_high_index_differs	test/fixtures/tbl.ll:tbl1_d	test/fixtures/tbl.ll:tbl1_d_high	24	NotEqual	-
+tbl_poison_table	test/fixtures/tbl.ll:tbl1_d_poison_table	test/fixtures/tbl.ll:tbl1_d	24	UndefinedA	-
+tbl_poison_table_in_b	test/fixtures/tbl.ll:tbl1_d	test/fixtures/tbl.ll:tbl1_d_poison_table	24	UndefinedB	-
+unsupported_tbx	test/fixtures/tbl.ll:tbx1_d	test/fixtures/tbl.ll:tbl1_d	24	Unsupported	call to '@llvm.aarch64.neon.tbx1.v8i8' is not supported
+unsupported_tbl_v4	test/fixtures/tbl.ll:tbl1_v4	test/fixtures/tbl.ll:tbl1_v4	24	Unsupported	call to '@llvm.aarch64.neon.tbl1.v4i8' is not supported
+unsupported_tbl5	test/fixtures/tbl.ll:tbl5_d	test/fixtures/tbl.ll:tbl1_d	24	Unsupported	call to '@llvm.aarch64.neon.tbl5.v8i8' is not supported

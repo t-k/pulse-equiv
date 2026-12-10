@@ -190,6 +190,9 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
   | 16 ->
     let? t = ty_ r in let? a = operand_ fuel (snd t) in let? rg = range_ (snd a) in
     Some (IRange dst (fst t) (fst a) (fst rg), snd rg)
+  | 17 ->
+    let? t = ty_ r in let? ts = counted operand_ fuel (snd t) in let? idx = operand_ fuel (snd ts) in
+    Some (ITbl dst (fst t) (fst ts) (fst idx), snd idx)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

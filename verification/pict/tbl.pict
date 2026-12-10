@@ -1,0 +1,10 @@
+# NEON TBL in the F* semantics (PEquiv.Sem.tbl_lanes), as rows of PEquiv.Sem.TestTbl written by
+# test/gen-tbl-pict.py. TABLES: how many 16-byte tables. LANES: index lanes (8: vqtblN_u8,
+# 16: vqtblNq_u8). INDEX: the index lanes all inside the tables, all past their end but below
+# 128, or all 128 and above (the hardware's sign bit), with one lane at each edge. POISON: none,
+# one lane of the first or the last table, or one index lane. Defined rows give the table bytes
+# or 0; any poison gives poison in every lane.
+TABLES: 1, 2, 3, 4
+LANES:  8, 16
+INDEX:  inside, past_end, high
+POISON: none, table_first, table_last, index

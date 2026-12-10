@@ -20,6 +20,7 @@ open PEquiv.Sym.Ptr
 open PEquiv.Sym.Intr
 open PEquiv.Sym.Crc
 open PEquiv.Sym.Div
+open PEquiv.Sym.Tbl
 module S = PEquiv.Sem
 
 type sres =
@@ -346,6 +347,14 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
          let (c', rs) = smap1 (srange r) c (slanes va) in
          bind_result c' e k dst (srebuild t rs)
      | None -> None)
+  | ITbl dst t ts idx ->
+    if not (S.tbl_shape_ok t (length ts)) then None
+    else
+      (match seval_tables e ts, seval_operand e t idx with
+       | Some table, Some vi ->
+         let (c', rs) = stbl c table (slanes vi) in
+         bind_result c' e k dst (Some (SVec rs))
+       | _ -> None)
   | IReduce dst op t a ->
     (match t, seval_operand e t a with
      | TVec _ _, Some va ->
@@ -520,6 +529,30 @@ let sexec_range_some (sz:list lit) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty)
   smap1_ok asg w w (srange r) (S.range_scalar w r) c (slanes va);
   let (c', rs) = smap1 (srange r) c (slanes va) in
   srebuild_ok asg c' t w rs
+
+let sexec_tbl_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                 (dst:nat) (t:ty) (ts:list operand) (idx:operand)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (ITbl dst t ts idx)
+                             (sexec_instr sz c e k (ITbl dst t ts idx))) =
+  if not (S.tbl_shape_ok t (length ts)) then ()
+  else begin
+    seval_tables_ok asg c e ts;
+    seval_operand_ok asg c e t idx;
+    match seval_tables e ts, seval_operand e t idx with
+    | Some table, Some vi ->
+      slanes_ok asg c t vi;
+      stbl_ok asg c table (slanes vi);
+      let (c', rs) = stbl c table (slanes vi) in
+      ext_senv asg c c' e
+    | _ -> ()
+  end
+
+(* The table lookup is taken whenever its operands evaluate: refusing would be sound, but every
+   function that uses it would then be refused. *)
+let sexec_tbl_some (sz:list lit) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (ts:list operand) (idx:operand)
+  : Lemma (requires S.tbl_shape_ok t (length ts) /\ Some? (seval_tables e ts) /\ Some? (seval_operand e t idx))
+          (ensures Some? (sexec_instr sz c e k (ITbl dst t ts idx))) = ()
 
 let sexec_cttz_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                   (dst:nat) (t:ty) (a:operand) (zip:bool) (ar rr:range)
@@ -711,6 +744,7 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
   | IGepV dst inbounds nuw p it idx -> sexec_gepv_ok asg m orc sz c e k dst inbounds nuw p it idx
   | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc sz c e k dst t a zip ar rr
   | IRange dst t a r -> sexec_range_ok asg m orc sz c e k dst t a r
+  | ITbl dst t ts idx -> sexec_tbl_ok asg m orc sz c e k dst t ts idx
   | IReduce dst op t a -> sexec_reduce_ok asg m orc sz c e k dst op t a
   | IUn dst op t a -> sexec_un_ok asg m orc sz c e k dst op t a
   | IFsh dst left t a b z -> sexec_fsh_ok asg m orc sz c e k dst left t a b z

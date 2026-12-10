@@ -15,10 +15,10 @@ fail=0
 skipped=0
 
 # expect NAME VERDICT FILE_A FILE_B
-expect() {
+expect() { # name verdict A B [function [bytes]]
   local output verdict
   set +e
-  output=$(scripts/pequiv-check --a "$3" pequiv_entry --b "$4" pequiv_entry --bytes 16 2>&1)
+  output=$(scripts/pequiv-check --a "$3" "${5:-pequiv_entry}" --b "$4" "${5:-pequiv_entry}" --bytes "${6:-16}" 2>&1)
   set -e
   verdict=$(printf '%s\n' "$output" | sed -n 's/^verdict: \([A-Za-z]*\).*/\1/p' | tail -n 1)
   if [ "$verdict" = "$2" ]; then
@@ -130,6 +130,30 @@ if [ -f "$pulsec" ]; then
   fi
   scripts/emit-ir.sh --header "$work/mutant-ident-alpha/tmt_simd_scan.h" --fn tmt_ident_run --include-dir "$(dirname "$pulsec")" \
     --target "$arm" -o "$work/mutant-ident-alpha/neon.ll"
+  # The analyzer body scanner (static in native/compiler/analyzer.c; verify_analyzer_simd.smt2 parts
+  # 1-4) in its four configurations through test/specs/pulsec-analyzer-body.c: NEON (nibble tables
+  # through TBL) against SSE2 here, and both against the scalar build on the checked path
+  # (test/e2e-checked.sh). Mutant: the NEON table for JSX loses '{' (TSX has its own table).
+  analyzer=$(dirname "$pulsec")/../compiler/analyzer.c
+  an_inc=(--include-dir "$(dirname "$analyzer")" --include-dir "$(dirname "$pulsec")")
+  scripts/emit-fn-ir.sh --source test/specs/pulsec-analyzer-body.c --target "$arm" "${an_inc[@]}" -o "$work/an_body.neon.ll"
+  scripts/emit-fn-ir.sh --source test/specs/pulsec-analyzer-body.c --target "$x86" "${an_inc[@]}" -o "$work/an_body.sse2.ll"
+  scripts/emit-fn-ir.sh --source test/specs/pulsec-analyzer-body.c --target "$arm" --define TMT_SCALAR_SCANS "${an_inc[@]}" \
+    -o "$work/an_body.scalar.ll"
+  grep -q 'llvm.aarch64.neon.tbl1.v16i8' "$work/an_body.neon.ll"
+  mkdir -p "$work/mutant-an-brace"
+  perl -0pe 's#  /\* 11: \x27\[\x27, \x27\{\x27 \*/ \(1U << 5\) \| \(1U << 7\),#  /* 11: \x27[\x27, \x27{\x27 */ (1U << 5),#' \
+    "$analyzer" > "$work/mutant-an-brace/analyzer.c"
+  if cmp -s "$analyzer" "$work/mutant-an-brace/analyzer.c"; then
+    echo "FAIL pulsec mutant an-brace: the substitution did not change the source"; fail=$((fail + 1))
+  fi
+  scripts/emit-fn-ir.sh --source test/specs/pulsec-analyzer-body.c --target "$arm" --include-dir "$work/mutant-an-brace" \
+    "${an_inc[@]}" -o "$work/mutant-an-brace/neon.ll"
+  for f in body_cjs_jsx body_esm_jsx body_cjs_tsx body_esm_tsx; do
+    expect "analyzer $f neon=sse2" OracleEqual "$work/an_body.neon.ll" "$work/an_body.sse2.ll" "$f" 17
+  done
+  expect "analyzer mutant an-brace (jsx) != sse2" NotEqual "$work/mutant-an-brace/neon.ll" "$work/an_body.sse2.ll" body_cjs_jsx 17
+  expect "analyzer mutant an-brace (tsx) = sse2" OracleEqual "$work/mutant-an-brace/neon.ll" "$work/an_body.sse2.ll" body_cjs_tsx 17
 else
   echo "SKIP pulsec: $pulsec not found"
   skipped=$((skipped + 1))

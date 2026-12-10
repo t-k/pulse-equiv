@@ -374,6 +374,49 @@ let load (m:memory) (t:ty) (p:value) : res value =
   | VPtr None -> Bad EUB
   | _ -> Bad EStuck
 
+(* ---- NEON TBL ---- *)
+
+(* The byte at position j of a table, or 0 past its end. *)
+let tbl_byte (table:list nat) (j:nat) : nat = if j < length table then index table j else 0
+
+let rec defined_lanes (xs:list sval) : option (list nat) =
+  match xs with
+  | [] -> Some []
+  | Some x :: tl -> (match defined_lanes tl with | Some r -> Some (x :: r) | None -> None)
+  | None :: _ -> None
+
+let rec tbl_pick (table:list nat) (idx:list nat) : list sval =
+  match idx with
+  | [] -> []
+  | j :: tl -> Some (tbl_byte table j) :: tbl_pick table tl
+
+let rec all_poison (xs:list sval) : list sval =
+  match xs with
+  | [] -> []
+  | _ :: tl -> None :: all_poison tl
+
+(* A poison lane anywhere in the operands poisons every lane of the result: LLVM treats the
+   call as opaque, and on defined operands this is what the instruction computes (the rows of
+   PEquiv.Sem.TestTbl were printed by the instruction itself, test/gen-tbl-rows.c). *)
+let tbl_lanes (table idx:list sval) : list sval =
+  match defined_lanes table, defined_lanes idx with
+  | Some tb, Some ix -> tbl_pick tb ix
+  | _ -> all_poison idx
+
+let tbl_ty : ty = TVec 16 8
+
+let tbl_shape_ok (t:ty) (n:nat) : bool =
+  (t = TVec 8 8 || t = TVec 16 8) && 1 <= n && n <= 4
+
+let rec eval_tables (e:env) (ts:list operand) : res (list sval) =
+  match ts with
+  | [] -> Ok []
+  | o :: tl ->
+    let? v = eval_operand e tbl_ty o in
+    let? (_, xs) = lanes_res tbl_ty v in
+    let? rest = eval_tables e tl in
+    Ok (xs @ rest)
+
 (* ---- instructions ---- *)
 
 (* The result of moving a pointer from offset o to offset r, or poison. A
@@ -518,6 +561,13 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let? (w, xs) = lanes_res t va in
     let? v = rebuild t (map (lift1 (range_scalar w r)) xs) in
     Ok ((dst, v) :: e, k)
+  | ITbl dst t ts idx ->
+    if not (tbl_shape_ok t (length ts)) then Bad EStuck
+    else
+      let? table = eval_tables e ts in
+      let? vi = eval_operand e t idx in
+      let? (_, xs) = lanes_res t vi in
+      Ok ((dst, VVec (tbl_lanes table xs)) :: e, k)
   | IFreeze dst t a ->
     let? va = eval_operand e t a in
     let? (w, xs) = lanes_res t va in

@@ -233,6 +233,7 @@ typedef enum {
   OP_CMP3, /* llvm.ucmp and llvm.scmp (cmp3_signed): src_ty operands, ty result */
   OP_CRC,  /* llvm.aarch64.crc32[c]{b,h,w,x}, llvm.x86.sse42.crc32.*: a of type ty, b of type src_ty */
   OP_DIV,  /* udiv, sdiv, urem, srem (div_signed, div_rem; exact) on scalar integers */
+  OP_TBL,  /* llvm.aarch64.neon.tbl1..tbl4: tables tbl[0..tbl_count) of <16 x i8>, index a of type ty */
   OP_FREEZE,
   OP_BR,
   OP_CONDBR,
@@ -271,6 +272,8 @@ typedef struct {
   uint64_t gep_offset;
   bool gep_var; /* variable index (operand b, type src_ty), element type i8 */
   bool inbounds;
+  opnd_t tbl[4];
+  int tbl_count;
   int incoming_count;
   opnd_t *incoming;
   const char **incoming_label;
@@ -1152,6 +1155,46 @@ static bool parse_intrinsic_crc(cur_t *cur, ins_t *ins, const char *callee) {
   return true;
 }
 
+/* NEON TBL: `call <L x i8> @llvm.aarch64.neon.tblN.vLi8(<16 x i8> t1, .., <16 x i8> tN, <L x i8> idx)`
+   for N in 1..4 and L in 8, 16. The tables read as one table of 16 N bytes; a lane of idx selects
+   a byte of it, or 0 past its end. */
+static bool parse_intrinsic_tbl(cur_t *cur, ins_t *ins, const char *callee) {
+  static const char prefix[] = "@llvm.aarch64.neon.tbl";
+  if (strncmp(callee, prefix, sizeof prefix - 1) != 0) {
+    return false;
+  }
+  const char *rest = callee + sizeof prefix - 1;
+  int n = rest[0] >= '1' && rest[0] <= '4' ? rest[0] - '0' : 0;
+  ty_t vec16 = {TY_VEC, 16, 8};
+  ty_t vec8 = {TY_VEC, 8, 8};
+  bool shape = n > 0 && ((strcmp(rest + 1, ".v16i8") == 0 && ty_eq(ins->ty, vec16)) ||
+                         (strcmp(rest + 1, ".v8i8") == 0 && ty_eq(ins->ty, vec8)));
+  if (!shape) {
+    unsupported(cur->line, "call to '%s' is not supported", callee);
+  }
+  check_call_range(cur, ins, callee);
+  expect(cur, "(");
+  for (int k = 0; k < n; k++) {
+    if (!ty_eq(parse_type(cur), vec16)) {
+      unsupported(cur->line, "a table of '%s' is not <16 x i8>", callee);
+    }
+    while (accept(cur, "noundef")) {
+    }
+    ins->tbl[k] = parse_operand(cur, vec16);
+    expect(cur, ",");
+  }
+  if (!ty_eq(parse_type(cur), ins->ty)) {
+    unsupported(cur->line, "the index of '%s' does not match its result type", callee);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  expect(cur, ")");
+  ins->op = OP_TBL;
+  ins->tbl_count = n;
+  return true;
+}
+
 /* Modelled calls: llvm.cttz.iN on scalars, llvm.vector.reduce.<op> on integer vectors,
    the binary intrinsics above and llvm.bswap/ctpop/abs on scalars and integer vectors,
    llvm.fshl/fshr and llvm.ucmp/scmp on scalars, and the CRC instructions (checked path only). */
@@ -1171,7 +1214,7 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   }
   if (parse_intrinsic_binop(cur, ins, callee) || parse_intrinsic_unop(cur, ins, callee) ||
       parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee) ||
-      parse_intrinsic_crc(cur, ins, callee)) {
+      parse_intrinsic_crc(cur, ins, callee) || parse_intrinsic_tbl(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -1947,6 +1990,31 @@ static void emit_fsh(emit_t *em, const ins_t *ins) {
 }
 
 /* ucmp/scmp: -1 (all ones), 0 or 1 at the result width. */
+/* NEON TBL, as PEquiv.Sem.tbl_lanes: lane i is the byte idx_i of the tables put end to end (the
+   first in the low bits), which is the table shifted right by 8 idx_i bits: past the end the
+   shift empties it, and the lane is 0. Poison in any operand poisons the result. */
+static void emit_tbl(emit_t *em, const ins_t *ins) {
+  ty_t vec16 = {TY_VEC, 16, 8};
+  uint32_t width = 128u * (uint32_t)ins->tbl_count;
+  sb_t table = {0};
+  sb_t poison = {0};
+  for (int k = ins->tbl_count - 1; k >= 0; k--) {
+    const char *t = val(em, ins->tbl[k], vec16, ins->line);
+    sb_add(&table, k == ins->tbl_count - 1 ? "%s" : " %s", t);
+    sb_add(&poison, " %s", poi(em, ins->tbl[k]));
+  }
+  const char *joined = ins->tbl_count == 1 ? sb_text(&table) : fmt_text("(concat %s)", sb_text(&table));
+  const char *idx = val(em, ins->a, ins->ty, ins->line);
+  sb_t value = {0};
+  sb_add(&value, "(let ((tbl %s) (idx %s)) (concat", joined, idx);
+  for (uint32_t i = ins->ty.lanes; i-- > 0;) {
+    sb_add(&value, " ((_ extract 7 0) (bvlshr tbl (bvshl ((_ zero_extend %u) %s) %s)))", width - 8, lane(ins->ty, "idx", i),
+           bv_lit(width, 3));
+  }
+  sb_add(&value, "))");
+  emit_def(em, ins, sb_text(&value), fmt_text("(or%s %s)", sb_text(&poison), poi(em, ins->a)));
+}
+
 static void emit_cmp3(emit_t *em, const ins_t *ins) {
   uint32_t r = ins->ty.bits;
   const char *a = val(em, ins->a, ins->src_ty, ins->line);
@@ -2247,6 +2315,9 @@ static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reac
     case OP_CRC:
       unsupported(ins->line, "the CRC instructions are only supported by the checked path (pequiv fstar)");
       break;
+    case OP_TBL:
+      emit_tbl(em, ins);
+      break;
     case OP_DIV:
       emit_div(em, ins, reach);
       break;
@@ -2446,6 +2517,15 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
     sb_add(d->out, "ICrc %d %u %s %s %s %s %u", dst, ins->crc_poly, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
            dump_ty(ins->src_ty), dump_opnd(d, ins->b, ins->src_ty, ins->line), ins->crc_fed);
     break;
+  case OP_TBL: {
+    ty_t vec16 = {TY_VEC, 16, 8};
+    sb_add(d->out, "ITbl %d %s [", dst, dump_ty(ins->ty));
+    for (int k = 0; k < ins->tbl_count; k++) {
+      sb_add(d->out, "%s%s", k ? "; " : "", dump_opnd(d, ins->tbl[k], vec16, ins->line));
+    }
+    sb_add(d->out, "] %s", dump_opnd(d, ins->a, ins->ty, ins->line));
+    break;
+  }
   case OP_DIV:
     sb_add(d->out, "IDiv %d %s %s %s %s %s %s", dst, ins->div_signed ? "true" : "false", ins->div_rem ? "true" : "false",
            ins->exact ? "true" : "false", dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
@@ -2709,6 +2789,17 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
     tok_opnd(d, ins->b, ins->src_ty, ins->line);
     sb_add(out, " %u", ins->crc_fed);
     break;
+  case OP_TBL: {
+    ty_t vec16 = {TY_VEC, 16, 8};
+    sb_add(out, " 17 %d", dst);
+    tok_ty(out, ins->ty);
+    sb_add(out, " %d", ins->tbl_count);
+    for (int k = 0; k < ins->tbl_count; k++) {
+      tok_opnd(d, ins->tbl[k], vec16, ins->line);
+    }
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    break;
+  }
   case OP_DIV:
     sb_add(out, " 15 %d", dst);
     tok_bool(out, ins->div_signed);

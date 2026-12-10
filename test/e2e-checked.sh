@@ -413,6 +413,33 @@ add "reduce over a poison lane" "NotEqual (replayed)" "$R" "$R" - red_umax_poiso
 # Lane poison is tracked per lane: masking the poison lane off makes the result defined.
 add "reduce with the poison lane masked off" "Equal (checked)" "$R" "$R" - red_umax_poison_masked chain_umax_013 4
 
+# NEON TBL: two tables against one at a time (test/fixtures/tbl.ll), and every form against a
+# byte loop that reads the table at a variable index (test/specs/neon-tbl.c, arm64).
+T="$ROOT/test/fixtures/tbl.ll"
+add "tbl2 = tbl1 on each table" "Equal (checked)" "$T" "$T" - tbl2 tbl2_split 48
+add "tbl2 != tbl1 on each table, off by one" "NotEqual (replayed)" "$T" "$T" - tbl2 tbl2_split_off 48
+add "tbl past the end = 0" "Equal (checked)" "$T" "$T" - tbl1_d_high zero64 24
+add "tbl with a poison table" "NotEqual (replayed)" "$T" "$T" - tbl1_d_poison_table tbl1_d 24
+N="$out/neon-tbl.ll"
+"$ROOT/scripts/emit-fn-ir.sh" --source "$ROOT/test/specs/neon-tbl.c" --target arm64-apple-macos14 -o "$N" \
+  || { echo "FAIL: test/specs/neon-tbl.c did not compile"; exit 1; }
+for n in 1 2 3 4; do
+  add "tbl$n = byte loop" "Equal (checked)" "$N" "$N" - "tbl$n" "ref$n" $((16 * n + 16))
+done
+add "tbl1 on 8 lanes = byte loop" "Equal (checked)" "$N" "$N" - tbl1d ref1d 24
+add "tbl2 != byte loop reading one past the end" "NotEqual (replayed)" "$N" "$N" - tbl2 ref2_past 48
+
+# pulsec's analyzer body scanner (verify_analyzer_simd.smt2 parts 1-4): NEON (TBL nibble tables)
+# and SSE2 against the scalar build, in its four configurations, 17 bytes (test/e2e-consumers.sh
+# builds them).
+[ -f "$E/an_body.scalar.ll" ] || { echo "FAIL: $E/an_body.scalar.ll is missing; run test/e2e-consumers.sh first"; exit 1; }
+for f in body_cjs_jsx body_esm_jsx body_cjs_tsx body_esm_tsx; do
+  add "analyzer $f neon = scalar" "Equal (checked)" "$E/an_body.neon.ll" "$E/an_body.scalar.ll" - "$f" "$f" 17
+  add "analyzer $f sse2 = scalar" "Equal (checked)" "$E/an_body.sse2.ll" "$E/an_body.scalar.ll" - "$f" "$f" 17
+done
+add "mutant an-brace != scalar" "NotEqual (replayed)" "$E/mutant-an-brace/neon.ll" "$E/an_body.scalar.ll" - \
+  body_cjs_jsx body_cjs_jsx 17
+
 # fshl/fshr, bswap, ctpop, abs, ucmp/scmp against open-coded forms (integer parameters).
 I="$ROOT/test/fixtures/intr3.ll"
 add "shl i64 by 13 = (x + x) << 12" "Equal (checked)" "$I" "$I" - shl13 dbl_shl12 0
