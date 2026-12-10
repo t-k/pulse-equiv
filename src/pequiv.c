@@ -223,6 +223,9 @@ typedef enum {
   OP_PHI,
   OP_CTTZ,
   OP_REDUCE,
+  OP_UN,   /* llvm.bswap, llvm.ctpop, llvm.abs: un_op indexes un_names */
+  OP_FSH,  /* llvm.fshl (fsh_left) and llvm.fshr on scalars: a, b, c */
+  OP_CMP3, /* llvm.ucmp and llvm.scmp (cmp3_signed): src_ty operands, ty result */
   OP_FREEZE,
   OP_BR,
   OP_CONDBR,
@@ -247,8 +250,11 @@ typedef struct {
   opnd_t a, b, c;
   bool nuw, nsw, exact, disjoint, nneg, samesign;
   const char *pred;
-  bool zero_is_poison;
+  bool zero_is_poison; /* also is_int_min_poison of llvm.abs */
   int reduce_op; /* index into reduce_names */
+  int un_op;     /* index into un_names */
+  bool fsh_left;
+  bool cmp3_signed;
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
@@ -929,8 +935,123 @@ static bool parse_intrinsic_binop(cur_t *cur, ins_t *ins, const char *callee) {
   return false;
 }
 
+/* llvm.bswap, llvm.ctpop and llvm.abs, on scalars and integer vectors. */
+static const char *const un_names[] = {"bswap", "ctpop", "abs"};
+#define UN_OPS ((int)(sizeof un_names / sizeof un_names[0]))
+
+/* `call T @llvm.<op>.<suffix>(T a)`, or `(T a, i1 flag)` for abs, with the callee already read. */
+static bool parse_intrinsic_unop(cur_t *cur, ins_t *ins, const char *callee) {
+  if (ins->ty.kind == TY_PTR) {
+    return false;
+  }
+  int op = -1;
+  for (int i = 0; i < UN_OPS; i++) {
+    if (strcmp(callee, fmt_text("@llvm.%s.%s", un_names[i], type_suffix(ins->ty))) == 0) {
+      op = i;
+    }
+  }
+  if (op < 0) {
+    return false;
+  }
+  if (ins->result_range.present) {
+    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
+  }
+  if (op == 0 && ins->ty.bits % 16 != 0) {
+    unsupported(cur->line, "llvm.bswap needs a multiple of 16 bits");
+  }
+  expect(cur, "(");
+  if (!ty_eq(parse_type(cur), ins->ty)) {
+    unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  ins->zero_is_poison = false;
+  if (op == 2) {
+    expect(cur, ",");
+    expect(cur, "i1");
+    ins->zero_is_poison = parse_int_const(cur, 1) == 1;
+  }
+  expect(cur, ")");
+  ins->op = OP_UN;
+  ins->un_op = op;
+  return true;
+}
+
+/* `call iN @llvm.fsh{l,r}.iN(iN a, iN b, iN c)` on scalars. */
+static bool parse_intrinsic_fsh(cur_t *cur, ins_t *ins, const char *callee) {
+  bool left = strncmp(callee, "@llvm.fshl.", 11) == 0;
+  if (!left && strncmp(callee, "@llvm.fshr.", 11) != 0) {
+    return false;
+  }
+  if (ins->ty.kind != TY_INT || strcmp(callee + 11, type_suffix(ins->ty)) != 0) {
+    unsupported(cur->line, "call to '%s' is not supported (funnel shifts are modelled on scalars only)", callee);
+  }
+  if (ins->result_range.present) {
+    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
+  }
+  expect(cur, "(");
+  opnd_t args[3];
+  for (int k = 0; k < 3; k++) {
+    if (k > 0) {
+      expect(cur, ",");
+    }
+    if (!ty_eq(parse_type(cur), ins->ty)) {
+      unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
+    }
+    while (accept(cur, "noundef")) {
+    }
+    args[k] = parse_operand(cur, ins->ty);
+  }
+  expect(cur, ")");
+  ins->op = OP_FSH;
+  ins->fsh_left = left;
+  ins->a = args[0];
+  ins->b = args[1];
+  ins->c = args[2];
+  return true;
+}
+
+/* `call iR @llvm.{u,s}cmp.iR.iW(iW a, iW b)` on scalars, R at least 2. */
+static bool parse_intrinsic_cmp3(cur_t *cur, ins_t *ins, const char *callee) {
+  bool is_signed = strncmp(callee, "@llvm.scmp.", 11) == 0;
+  if (!is_signed && strncmp(callee, "@llvm.ucmp.", 11) != 0) {
+    return false;
+  }
+  if (ins->ty.kind != TY_INT) {
+    unsupported(cur->line, "call to '%s' is not supported (three-way compares are modelled on scalars only)", callee);
+  }
+  if (ins->ty.bits < 2) {
+    unsupported(cur->line, "the result of '%s' needs at least 2 bits", callee);
+  }
+  if (ins->result_range.present) {
+    unsupported(cur->line, "range attribute on '%s' is not supported", callee);
+  }
+  expect(cur, "(");
+  ty_t src = parse_type(cur);
+  if (src.kind != TY_INT || strcmp(callee + 11, fmt_text("i%u.i%u", ins->ty.bits, src.bits)) != 0) {
+    unsupported(cur->line, "call to '%s' does not match its argument and result types", callee);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->a = parse_operand(cur, src);
+  expect(cur, ",");
+  if (!ty_eq(parse_type(cur), src)) {
+    unsupported(cur->line, "the arguments of '%s' differ in type", callee);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->b = parse_operand(cur, src);
+  expect(cur, ")");
+  ins->op = OP_CMP3;
+  ins->cmp3_signed = is_signed;
+  ins->src_ty = src;
+  return true;
+}
+
 /* Modelled calls: llvm.cttz.iN on scalars, llvm.vector.reduce.<op> on integer vectors,
-   and the binary intrinsics above on scalars and integer vectors. */
+   the binary intrinsics above and llvm.bswap/ctpop/abs on scalars and integer vectors,
+   and llvm.fshl/fshr and llvm.ucmp/scmp on scalars. */
 static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
@@ -945,7 +1066,8 @@ static void parse_call(cur_t *cur, ins_t *ins) {
     parse_reduce(cur, ins, callee + 20);
     return;
   }
-  if (parse_intrinsic_binop(cur, ins, callee)) {
+  if (parse_intrinsic_binop(cur, ins, callee) || parse_intrinsic_unop(cur, ins, callee) ||
+      parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -1663,6 +1785,71 @@ static void emit_cttz(emit_t *em, const ins_t *ins) {
   emit_def(em, ins, sb_text(&value), sb_text(&poison));
 }
 
+/* llvm.bswap, llvm.ctpop and llvm.abs, lane by lane. Only abs with is_int_min_poison
+   adds poison: on the most negative value. */
+static void emit_un(emit_t *em, const ins_t *ins) {
+  uint32_t n = ins->ty.bits;
+  const char *a = val(em, ins->a, ins->ty, ins->line);
+  sb_t value = {0};
+  sb_t violation = {0};
+  bool many = ins->ty.lanes > 1;
+  sb_add(&value, many ? "(concat" : "");
+  for (uint32_t i = ins->ty.lanes; i > 0; i--) {
+    const char *x = lane(ins->ty, a, i - 1);
+    sb_t r = {0};
+    if (ins->un_op == 0) {
+      /* the low byte of x becomes the high byte of the result */
+      sb_add(&r, "(concat");
+      for (uint32_t byte = 0; byte < n / 8; byte++) {
+        sb_add(&r, " ((_ extract %u %u) %s)", 8 * byte + 7, 8 * byte, x);
+      }
+      sb_add(&r, ")");
+    } else if (ins->un_op == 1) {
+      if (n == 1) {
+        sb_add(&r, "%s", x);
+      } else {
+        sb_add(&r, "(bvadd");
+        for (uint32_t bit = 0; bit < n; bit++) {
+          sb_add(&r, " ((_ zero_extend %u) ((_ extract %u %u) %s))", n - 1, bit, bit, x);
+        }
+        sb_add(&r, ")");
+      }
+    } else {
+      sb_add(&r, "(ite (= %s #b1) (bvneg %s) %s)", sign_bit(n, x), x, x);
+      if (ins->zero_is_poison) {
+        sb_add(&violation, " (= %s (bvnot (bvlshr (bvnot %s) %s)))", x, bv_lit(n, 0), bv_lit(n, 1));
+      }
+    }
+    sb_add(&value, many ? " %s" : "%s", sb_text(&r));
+  }
+  sb_add(&value, many ? ")" : "");
+  emit_def(em, ins, sb_text(&value), fmt_text("(or %s%s)", poi(em, ins->a), sb_text(&violation)));
+}
+
+/* fshl: the high half of (a:b) << (c mod n); fshr: the low half of (a:b) >> (c mod n). */
+static void emit_fsh(emit_t *em, const ins_t *ins) {
+  uint32_t n = ins->ty.bits;
+  const char *a = val(em, ins->a, ins->ty, ins->line);
+  const char *b = val(em, ins->b, ins->ty, ins->line);
+  const char *c = val(em, ins->c, ins->ty, ins->line);
+  const char *amount = fmt_text("((_ zero_extend %u) (bvurem %s %s))", n, c, bv_lit(n, n));
+  const char *value =
+      ins->fsh_left ? fmt_text("((_ extract %u %u) (bvshl (concat %s %s) %s))", 2 * n - 1, n, a, b, amount)
+                    : fmt_text("((_ extract %u 0) (bvlshr (concat %s %s) %s))", n - 1, a, b, amount);
+  emit_def(em, ins, value, fmt_text("(or %s %s %s)", poi(em, ins->a), poi(em, ins->b), poi(em, ins->c)));
+}
+
+/* ucmp/scmp: -1 (all ones), 0 or 1 at the result width. */
+static void emit_cmp3(emit_t *em, const ins_t *ins) {
+  uint32_t r = ins->ty.bits;
+  const char *a = val(em, ins->a, ins->src_ty, ins->line);
+  const char *b = val(em, ins->b, ins->src_ty, ins->line);
+  emit_def(em, ins,
+           fmt_text("(ite (%s %s %s) (bvnot %s) (ite (= %s %s) %s %s))", ins->cmp3_signed ? "bvslt" : "bvult", a, b,
+                    bv_lit(r, 0), a, b, bv_lit(r, 0), bv_lit(r, 1)),
+           fmt_text("(or %s %s)", poi(em, ins->a), poi(em, ins->b)));
+}
+
 /* A left fold over the lanes, lane 0 first, as PEquiv.Sem.red_lanes. Each step
    is let-bound so the min/max forms do not duplicate the accumulator. Any poison
    in the operand poisons the result. */
@@ -1896,6 +2083,15 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
     case OP_REDUCE:
       emit_reduce(em, ins);
       break;
+    case OP_UN:
+      emit_un(em, ins);
+      break;
+    case OP_FSH:
+      emit_fsh(em, ins);
+      break;
+    case OP_CMP3:
+      emit_cmp3(em, ins);
+      break;
     case OP_FREEZE:
       emit_freeze(em, ins);
       break;
@@ -2071,6 +2267,21 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
     break;
   case OP_FREEZE:
     sb_add(d->out, "IFreeze %d %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line));
+    break;
+  case OP_UN:
+    sb_add(d->out, "IUn %d %s %s %s", dst,
+           ins->un_op == 0 ? "Bswap" : ins->un_op == 1 ? "Ctpop" : ins->zero_is_poison ? "(Abs true)" : "(Abs false)",
+           dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line));
+    break;
+  case OP_FSH:
+    sb_add(d->out, "IFsh %d %s %s %s %s %s", dst, ins->fsh_left ? "true" : "false", dump_ty(ins->ty),
+           dump_opnd(d, ins->a, ins->ty, ins->line), dump_opnd(d, ins->b, ins->ty, ins->line),
+           dump_opnd(d, ins->c, ins->ty, ins->line));
+    break;
+  case OP_CMP3:
+    sb_add(d->out, "ICmp3 %d %s %s %s %s %s", dst, ins->cmp3_signed ? "true" : "false", dump_ty(ins->src_ty),
+           dump_opnd(d, ins->a, ins->src_ty, ins->line), dump_opnd(d, ins->b, ins->src_ty, ins->line),
+           dump_ty(ins->ty));
     break;
   default:
     sb_add(d->out, "IBin %d %s %s %s %s %s", dst, binop[ins->op], dump_flags(ins), dump_ty(ins->ty),

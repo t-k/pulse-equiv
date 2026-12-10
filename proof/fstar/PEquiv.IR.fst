@@ -35,6 +35,10 @@ type redop = | RAdd | RAnd | ROr | RXor | RUMax | RUMin | RSMax | RSMin
 
 type castop = | ZExt | SExt | Trunc
 
+(* Integer intrinsics with one operand: llvm.bswap, llvm.ctpop and llvm.abs, whose
+   flag is is_int_min_poison. *)
+type unop = | Bswap | Ctpop | Abs : int_min_poison:bool -> unop
+
 type operand =
   | OReg : nat -> operand
   | OInt : nat -> operand            (* scalar constant, or a splat at a vector type *)
@@ -60,6 +64,11 @@ type instr =
   | IFreeze : dst:nat -> t:ty -> a:operand -> instr
   (* Folds the lanes of a vector of type t into one scalar of the lane width. *)
   | IReduce : dst:nat -> op:redop -> t:ty -> a:operand -> instr
+  | IUn : dst:nat -> op:unop -> t:ty -> a:operand -> instr
+  (* llvm.fshl (left) and llvm.fshr on a scalar: the funnel a:b shifted by c mod w. *)
+  | IFsh : dst:nat -> left:bool -> t:ty -> a:operand -> b:operand -> c:operand -> instr
+  (* llvm.ucmp and llvm.scmp: -1, 0 or 1 at type into, comparing scalars of type from. *)
+  | ICmp3 : dst:nat -> signed:bool -> from:ty -> a:operand -> b:operand -> into:ty -> instr
 
 type phi = {
   phi_dst : nat;

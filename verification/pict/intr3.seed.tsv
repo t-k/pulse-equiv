@@ -1,0 +1,14 @@
+OP	SHAPE	ARG	CFG	REL
+fshl	i64	const	straight	same
+fshl	i32	rot	straight	same
+fshr	i64	input	straight	same
+bswap	i64	input	straight	same
+ctpop	i64	input	straight	same
+abs_false	i64	input	straight	same
+abs_true	i64	input	straight	same
+abs_true	i32	const	straight	same
+ucmp	i64	input	straight	same
+ucmp	i128	input	straight	same
+scmp	i32	input	straight	same
+fshl	i64	const	straight	mutated
+ucmp	i64	input	diamond	mutated

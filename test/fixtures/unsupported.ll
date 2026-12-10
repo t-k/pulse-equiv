@@ -311,3 +311,43 @@ define i32 @ptr_phi(ptr %0) {
   %6 = zext i8 %5 to i32
   ret i32 %6
 }
+
+define i32 @bswap_i8(ptr %0) {
+  %2 = load i8, ptr %0, align 1
+  %3 = call i8 @llvm.bswap.i8(i8 %2)
+  %4 = zext i8 %3 to i32
+  ret i32 %4
+}
+
+define i32 @ctpop_range(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = call range(i32 0, 33) i32 @llvm.ctpop.i32(i32 %2)
+  ret i32 %3
+}
+
+define i32 @fshl_vector(ptr %0) {
+  %2 = load <4 x i32>, ptr %0, align 1
+  %3 = call <4 x i32> @llvm.fshl.v4i32(<4 x i32> %2, <4 x i32> %2, <4 x i32> splat (i32 3))
+  %4 = extractelement <4 x i32> %3, i64 0
+  ret i32 %4
+}
+
+define i32 @ucmp_i1(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = call i1 @llvm.ucmp.i1.i32(i32 %2, i32 7)
+  %4 = zext i1 %3 to i32
+  ret i32 %4
+}
+
+define i32 @ucmp_wrong_suffix(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = call i32 @llvm.ucmp.i32.i64(i32 %2, i32 7)
+  ret i32 %3
+}
+
+define i32 @fshl_arg_type(ptr %0) {
+  %2 = load i32, ptr %0, align 1
+  %3 = zext i32 %2 to i64
+  %4 = call i32 @llvm.fshl.i32(i32 %2, i64 %3, i32 3)
+  ret i32 %4
+}

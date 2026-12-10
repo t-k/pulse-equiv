@@ -116,6 +116,49 @@ let cast_scalar (op:castop) (fl:flags) (wf wt:pos) (a:nat) : sval =
 let rec cttz_count (w:nat) (a:nat) : Tot nat (decreases w) =
   if w = 0 then 0 else if a % 2 = 1 then 0 else 1 + cttz_count (w - 1) (a / 2)
 
+(* ---- llvm.bswap, llvm.ctpop, llvm.abs, llvm.fshl/fshr, llvm.ucmp/scmp (LangRef) ---- *)
+
+(* The nb bytes of x in reverse order. *)
+let rec bswap_nat (nb:nat) (x:nat) : Tot nat (decreases nb) =
+  if nb = 0 then 0 else (x % 256) * pow2 (8 * (nb - 1)) + bswap_nat (nb - 1) (x / 256)
+
+let rec popcount (w:nat) (x:nat) : Tot nat (decreases w) =
+  if w = 0 then 0 else x % 2 + popcount (w - 1) (x / 2)
+
+(* bswap needs a whole, even number of bytes; LLVM rejects other widths. *)
+let un_width_ok (op:unop) (w:pos) : bool =
+  match op with
+  | Bswap -> w % 16 = 0
+  | _ -> true
+
+(* abs of the most negative value is that value, or poison with is_int_min_poison. *)
+let un_scalar (op:unop) (w:pos) (a:nat) : sval =
+  match op with
+  | Bswap -> Some (bswap_nat (w / 8) a)
+  | Ctpop -> Some (popcount w a)
+  | Abs p ->
+    let sa = to_signed w a in
+    if sa = - (pow2 (w - 1)) then (if p then None else Some (wrap w a))
+    else Some (if sa < 0 then - sa else sa)
+
+(* The funnel a:b (a in the high half) shifted left by c mod w, high half kept
+   (fshl), or right by c mod w, low half kept (fshr). *)
+let fsh_scalar (left:bool) (w:pos) (a b c:nat) : nat =
+  let s = c % w in
+  let x = wrap w a * pow2 w + wrap w b in
+  if left then (x * pow2 s / pow2 w) % pow2 w else (x / pow2 s) % pow2 w
+
+(* -1 (all ones at width wt), 0 or 1. *)
+let cmp3_scalar (signed:bool) (wf wt:pos) (a b:nat) : nat =
+  let x = if signed then to_signed wf a else wrap wf a in
+  let y = if signed then to_signed wf b else wrap wf b in
+  if x < y then pow2 wt - 1 else if x = y then 0 else 1
+
+let lift3 (f:nat -> nat -> nat -> nat) (a b c:sval) : sval =
+  match a, b, c with
+  | Some x, Some y, Some z -> Some (f x y z)
+  | _ -> None
+
 let in_range (w:pos) (r:range) (x:nat) : bool =
   match r with
   | None -> true
@@ -438,6 +481,35 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
        (match xs with
         | x :: tl -> Ok ((dst, VInt (red_lanes op w x tl)) :: e, k)
         | [] -> Bad EStuck)
+     | _ -> Bad EStuck)
+  | IUn dst op t a ->
+    let? va = eval_operand e t a in
+    let? (w, xs) = lanes_res t va in
+    if not (un_width_ok op w) then Bad EStuck
+    else
+      let? r = rebuild t (map (lift1 (un_scalar op w)) xs) in
+      Ok ((dst, r) :: e, k)
+  | IFsh dst left t a b c ->
+    (match t with
+     | TInt w ->
+       (match eval_operand e t a, eval_operand e t b, eval_operand e t c with
+        | Ok (VInt x), Ok (VInt y), Ok (VInt z) -> Ok ((dst, VInt (lift3 (fsh_scalar left w) x y z)) :: e, k)
+        | Bad err, _, _ -> Bad err
+        | _, Bad err, _ -> Bad err
+        | _, _, Bad err -> Bad err
+        | _ -> Bad EStuck)
+     | _ -> Bad EStuck)
+  | ICmp3 dst signed from a b into ->
+    (match from, into with
+     | TInt wf, TInt wt ->
+       if wt < 2 then Bad EStuck
+       else
+         (match eval_operand e from a, eval_operand e from b with
+          | Ok (VInt x), Ok (VInt y) ->
+            Ok ((dst, VInt (lift2 (fun p q -> Some (cmp3_scalar signed wf wt p q)) x y)) :: e, k)
+          | Bad err, _ -> Bad err
+          | _, Bad err -> Bad err
+          | _ -> Bad EStuck)
      | _ -> Bad EStuck)
 
 let rec exec_body (m:memory) (orc:oracle) (e:env) (k:nat) (is:list instr) : Tot (res (env & nat)) (decreases is) =

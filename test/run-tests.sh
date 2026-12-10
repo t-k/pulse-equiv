@@ -44,6 +44,18 @@ while IFS=$'\t' read -r op shape flag rhs cfg rel; do
   generated=$((generated + 1))
 done < verification/pict/binop_pairs.tsv
 
+while IFS=$'\t' read -r op shape arg cfg rel; do
+  [ "$op" = OP ] && continue
+  name="intr3_${op}_${shape}_${arg}_${cfg}_${rel}"
+  expected=$(test/gen-intr3-case.sh "$op" "$shape" "$arg" "$cfg" "$rel" "$work/$name.a.ll" "$work/$name.b.ll")
+  if [ -x "$llvm_as" ] && [ -z "${TEST_SKIP_LLVM_AS:-}" ]; then
+    "$llvm_as" "$work/$name.a.ll" -o /dev/null
+    "$llvm_as" "$work/$name.b.ll" -o /dev/null
+  fi
+  job "$name" "$expected" - "$work/$name.a.ll" f "$work/$name.b.ll" f 48
+  generated=$((generated + 1))
+done < verification/pict/intr3.tsv
+
 tr '\037\n' '\0\0' < "$jobs_file" | xargs -0 -n 8 -P "${TEST_JOBS:-8}" test/run-case.sh > "$work/results.txt"
 # A solver error must never be read as an equal verdict, whatever the answers say.
 set +e

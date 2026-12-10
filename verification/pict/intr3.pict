@@ -1,0 +1,14 @@
+# Generated function pairs for llvm.bswap, llvm.ctpop, llvm.abs, llvm.fshl/fshr and llvm.ucmp/scmp.
+# Expected verdict is derived by test/gen-intr3-case.sh from the row alone.
+# abs_true is llvm.abs with is_int_min_poison set. ARG: input = every operand is read from
+# the buffer; const = the last operand is a constant; rot = fshl/fshr with the same value in
+# both halves (a rotation by a read amount).
+OP:    bswap, ctpop, abs_false, abs_true, fshl, fshr, ucmp, scmp
+SHAPE: i8, i16, i32, i64, i128, v8i16, v4i32
+ARG:   input, const, rot
+CFG:   straight, diamond
+REL:   same, mutated
+
+IF [OP] = "bswap" THEN [SHAPE] <> "i8";
+IF [OP] in {"fshl", "fshr", "ucmp", "scmp"} THEN [SHAPE] in {"i8", "i16", "i32", "i64", "i128"};
+IF [OP] not in {"fshl", "fshr"} THEN [ARG] <> "rot";

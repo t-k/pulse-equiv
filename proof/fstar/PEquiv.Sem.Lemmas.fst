@@ -71,6 +71,15 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | IReduce dst _ t a ->
     eval_mono e' e t a;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | IUn dst _ t a ->
+    eval_mono e' e t a;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | IFsh dst _ t a b c ->
+    eval_mono e' e t a; eval_mono e' e t b; eval_mono e' e t c;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | ICmp3 dst _ from a b _ ->
+    eval_mono e' e from a; eval_mono e' e from b;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
 #pop-options
 
 let rec exec_body_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (is:list instr)

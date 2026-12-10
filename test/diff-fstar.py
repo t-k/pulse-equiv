@@ -45,11 +45,12 @@ def corpus():
                 path, _, fn = side.rpartition(":")
                 if fields[3].isdigit():
                     add(path, fn, int(fields[3]))
-    for sub, fn, size in (("build/test", "f", 32), ("build/e2e", "pequiv_entry", 16)):
+    for sub, prefix, fn, size in (("build/test", "binop_", "f", 32), ("build/test", "intr3_", "f", 48),
+                                  ("build/e2e", "", "pequiv_entry", 16)):
         folder = os.path.join(ROOT, sub)
         if os.path.isdir(folder):
             for name in sorted(os.listdir(folder)):
-                if name.endswith(".ll") and (sub != "build/test" or name.startswith("binop_")):
+                if name.endswith(".ll") and name.startswith(prefix):
                     add(os.path.join(sub, name), fn, size)
     return out
 

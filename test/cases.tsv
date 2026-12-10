@@ -142,3 +142,9 @@ unsupported_ptr_icmp_unchecked	test/fixtures/unsupported.ll:ptr_icmp	test/fixtur
 unsupported_ptr_icmp_signed	test/fixtures/unsupported.ll:ptr_icmp_signed	test/fixtures/unsupported.ll:ok	16	Unsupported	signed or samesign icmp on pointers
 unsupported_ptr_icmp_samesign	test/fixtures/unsupported.ll:ptr_icmp_samesign	test/fixtures/unsupported.ll:ok	16	Unsupported	signed or samesign icmp on pointers
 unsupported_ptr_phi_unchecked	test/fixtures/unsupported.ll:ptr_phi	test/fixtures/unsupported.ll:ok	16	Unsupported	a phi of pointers is only supported by the checked path
+unsupported_bswap_i8	test/fixtures/unsupported.ll:bswap_i8	test/fixtures/unsupported.ll:ok	16	Unsupported	llvm.bswap needs a multiple of 16 bits
+unsupported_ctpop_range	test/fixtures/unsupported.ll:ctpop_range	test/fixtures/unsupported.ll:ok	16	Unsupported	range attribute on '@llvm.ctpop.i32' is not supported
+unsupported_fshl_vector	test/fixtures/unsupported.ll:fshl_vector	test/fixtures/unsupported.ll:ok	16	Unsupported	funnel shifts are modelled on scalars only
+unsupported_ucmp_i1	test/fixtures/unsupported.ll:ucmp_i1	test/fixtures/unsupported.ll:ok	16	Unsupported	needs at least 2 bits
+unsupported_ucmp_suffix	test/fixtures/unsupported.ll:ucmp_wrong_suffix	test/fixtures/unsupported.ll:ok	16	Unsupported	does not match its argument and result types
+unsupported_fshl_arg_type	test/fixtures/unsupported.ll:fshl_arg_type	test/fixtures/unsupported.ll:ok	16	Unsupported	argument type of '@llvm.fshl.i32' differs from its result type

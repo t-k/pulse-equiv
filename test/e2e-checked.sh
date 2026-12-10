@@ -80,6 +80,38 @@ add "reduce over a poison lane" "NotEqual (replayed)" "$R" "$R" - red_umax_poiso
 # Lane poison is tracked per lane: masking the poison lane off makes the result defined.
 add "reduce with the poison lane masked off" "Equal (checked)" "$R" "$R" - red_umax_poison_masked chain_umax_013 4
 
+# fshl/fshr, bswap, ctpop, abs, ucmp/scmp against open-coded forms (integer parameters).
+I="$ROOT/test/fixtures/intr3.ll"
+add "shl i64 by 13 = (x + x) << 12" "Equal (checked)" "$I" "$I" - shl13 dbl_shl12 0
+add "fshl(x, x, 13) = rotate by shifts" "Equal (checked)" "$I" "$I" - rotl13 rotl13_open 0
+add "fshl(x, x, 13) != rotate by 12" "NotEqual (replayed)" "$I" "$I" - rotl13 rotl12_open 0
+add "fshr(x, x, n) = fshl(x, x, -n)" "Equal (checked)" "$I" "$I" - rotr_var rotl_neg 0
+add "fshl(a, b, n) = shifts with the zero case" "Equal (checked)" "$I" "$I" - fshl_var fshl_var_open 0
+add "fshl(a, b, n) != shifts without the zero case" "NotEqual (replayed)" "$I" "$I" - fshl_var fshl_var_nozero 0
+add "fshl on i24" "Refused (outside the checked fragment)" "$I" "$I" - fshl_i24 fshl_i24 0
+add "bswap(bswap(x)) = x" "Equal (checked)" "$I" "$I" - bswap_twice ident64 0
+add "bswap.i32 = shifts and masks" "Equal (checked)" "$I" "$I" - bswap32 bswap32_open 0
+add "bswap.v8i16 = rotate each lane by 8" "Equal (checked)" "$I" "$I" - bswap_v8 rot8_v8 16
+add "ctpop.i8 = SWAR count" "Equal (checked)" "$I" "$I" - ctpop8 ctpop8_open 0
+add "ctpop.i64 = 64 - ctpop of the complement" "Equal (checked)" "$I" "$I" - ctpop64 ctpop64_not 0
+add "abs = select on the sign" "Equal (checked)" "$I" "$I" - abs_wrap abs_open 0
+add "abs with int-min poison != abs" "NotEqual (replayed)" "$I" "$I" - abs_poison abs_wrap 0
+add "abs with int-min poison, guarded = abs" "Equal (checked)" "$I" "$I" - abs_poison_guarded abs_wrap 0
+add "ucmp.i32.i64 = selects" "Equal (checked)" "$I" "$I" - ucmp64 ucmp64_open 0
+add "scmp.i32.i64 = gt - lt" "Equal (checked)" "$I" "$I" - scmp64 scmp64_open 0
+add "scmp.i8.i128 = selects" "Equal (checked)" "$I" "$I" - scmp128 scmp128_open 32
+add "ucmp != scmp" "NotEqual (replayed)" "$I" "$I" - ucmp64 scmp64 0
+
+# The PICT pairs of verification/pict/intr3.tsv, as `make test` wrote them to build/test.
+# abs with int-min poison on a read value can be poison, which no equal pair may be.
+while IFS=$'\t' read -r op shape arg cfg rel; do
+  [ "$op" = OP ] && continue
+  name="intr3_${op}_${shape}_${arg}_${cfg}_${rel}"
+  [ -f "$ROOT/build/test/$name.a.ll" ] || { echo "FAIL: build/test/$name.a.ll is missing; run make test first"; exit 1; }
+  if [ "$rel" = mutated ] || { [ "$op" = abs_true ] && [ "$arg" = input ]; }; then want="NotEqual (replayed)"; else want="Equal (checked)"; fi
+  add "$name" "$want" "$ROOT/build/test/$name.a.ll" "$ROOT/build/test/$name.b.ll" - f f 48
+done < "$ROOT/verification/pict/intr3.tsv"
+
 run_one() {
   local n="$1" name want a b solver fa fb bytes
   IFS=$'\t' read -r name want a b solver fa fb bytes < <(sed -n "${n}p" "$list")
