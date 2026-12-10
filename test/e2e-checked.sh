@@ -46,6 +46,21 @@ if "$ROOT/build/pair-checker" "$out" cadical 0 10 "$out/la.tokens" > /dev/null 2
 fi
 [ "$lists_fail" = 0 ] || exit 1
 
+# A run stopped at the time limit is Unknown, and the solver it started stops with it (it once
+# kept running with no parent and held the caller's pipe open).
+mkdir "$out/limit"
+got="$(TMPDIR="$out/limit" PEQUIV_TIME_LIMIT=2 "$ROOT/tools/check-pair.sh" "$ROOT/test/fixtures/mul.ll" mul_ab64 \
+        "$ROOT/test/fixtures/mul.ll" mul_ba64 0 4000 2>&1 | grep '^verdict:' || true)"
+if [ "$got" != "verdict: Unknown (no answer within 2s)" ]; then
+  echo "FAIL time limit: got '$got'"; exit 1
+fi
+left="$(pgrep -f "$out/limit/pequiv-pair" || true)"
+if [ -n "$left" ]; then
+  echo "FAIL time limit: a solver outlived the checker"
+  for pid in $left; do ps -o pid=,args= -p "$pid"; kill "$pid" 2> /dev/null || true; done
+  exit 1
+fi
+
 for f in ptok_simd_ascii_alpha_run16 ptok_simd_ascii_lower_run16 ptok_simd_ascii_space_run16 ptok_simd_first_non_ascii16 \
          femu_simd_first_json_special16 femu_simd_first_non_ascii16 femu_simd_first_zero_or_slash16 femu_simd_first_zero16; do
   [ -f "$E/$f.neon.ll" ] || { echo "FAIL: $E/$f.neon.ll is missing; run test/e2e-consumers.sh first"; exit 1; }

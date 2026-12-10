@@ -136,3 +136,14 @@ define i8 @mul_nuw_only_over(i8 %a, i8 %b) {
   ret i8 %r
 }
 
+; a * b = b * a at 64 bits: the shift-and-add circuits differ, and no CDCL solver proves this in
+; seconds (test/e2e-checked.sh uses it for a run that must stop at the time limit)
+define i64 @mul_ab64(i64 %a, i64 %b) {
+  %r = mul i64 %a, %b
+  ret i64 %r
+}
+
+define i64 @mul_ba64(i64 %a, i64 %b) {
+  %r = mul i64 %b, %a
+  ret i64 %r
+}

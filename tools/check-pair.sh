@@ -45,6 +45,6 @@ translate "$3" "$4" "$work/b.tokens" B
 # A run that exceeds the limit proves nothing: report it as Unknown.
 limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
-perl -e 'alarm shift; exec @ARGV' "$limit" "$CHECKER" "$work" "$SOLVER" "$5" "$6" "$work/a.tokens" "$work/b.tokens" || rc=$?
+perl "$ROOT/tools/run-limited.pl" "$limit" "$CHECKER" "$work" "$SOLVER" "$5" "$6" "$work/a.tokens" "$work/b.tokens" || rc=$?
 if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
 exit "$rc"

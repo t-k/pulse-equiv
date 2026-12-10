@@ -54,6 +54,6 @@ PATH="/usr/bin:$PATH" OCAMLPATH="$FSTAR_HOME/lib" opam exec --switch pequiv -- \
   ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml span-driver.ml -o checker > build.log 2>&1 || { cat build.log; exit 4; }
 limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
-perl -e 'alarm shift; exec @ARGV' "$limit" ./checker "$work" "$SOLVER" || rc=$?
+perl "$ROOT/tools/run-limited.pl" "$limit" ./checker "$work" "$SOLVER" || rc=$?
 if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
 exit "$rc"
