@@ -71,9 +71,7 @@ type circuit = {
   xors : t:trie2 nat{tab_ok false t gates}
 }
 
-let tab_empty (is_and:bool) : Lemma (tab_ok is_and Leaf []) = ()
-
-let empty : circuit = tab_empty true; tab_empty false; { gates = []; size = 0; ands = Leaf; xors = Leaf }
+let empty : circuit = { gates = []; size = 0; ands = Leaf; xors = Leaf }
 
 let entry_push (is_and:bool) (gs:list gate) (g:gate) (ka kb id:nat)
   : Lemma (requires entry is_and gs ka kb id) (ensures entry is_and (g :: gs) ka kb id) = ()
@@ -261,14 +259,12 @@ let hit_ok (asg:assignment) (is_and:bool) (c:circuit) (x y:lit) (id:nat)
 
 let order (a b:lit) : lit & lit = if enc a <= enc b then (a, b) else (b, a)
 
-let plain (l:lit) : lit =
+let plain (l:lit{LNode? l}) : lit =
   match l with
-  | LConst b -> LConst b
   | LNode id _ -> LNode id false
 
-let neg_of (l:lit) : bool =
+let neg_of (l:lit{LNode? l}) : bool =
   match l with
-  | LConst _ -> false
   | LNode _ n -> n
 
 (* ---- single gates, with constant folding ---- *)

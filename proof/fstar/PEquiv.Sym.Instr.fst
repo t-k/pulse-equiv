@@ -506,6 +506,21 @@ let sexec_range_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
     end
   | None -> ()
 
+(* The range of a call result is taken on every integer and vector operand: refusing one would be
+   sound, but every call with a range attribute would then be refused. *)
+let sexec_range_some (sz:list lit) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (a:operand) (r:range)
+  : Lemma (requires senv_ok c e /\ Some? (seval_operand e t a) /\ t <> TPtr)
+          (ensures Some? (sexec_instr sz c e k (IRange dst t a r))) =
+  let asg : assignment = fun _ -> false in
+  seval_operand_ok asg c e t a;
+  let Some va = seval_operand e t a in
+  let w = lane_width t in
+  slanes_ok asg c t va;
+  srange_spec asg r w;
+  smap1_ok asg w w (srange r) (S.range_scalar w r) c (slanes va);
+  let (c', rs) = smap1 (srange r) c (slanes va) in
+  srebuild_ok asg c' t w rs
+
 let sexec_cttz_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                   (dst:nat) (t:ty) (a:operand) (zip:bool) (ar rr:range)
   : Lemma (requires senv_ok c e)
