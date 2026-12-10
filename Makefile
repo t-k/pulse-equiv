@@ -83,6 +83,12 @@ build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	  || { cat build.log; exit 1; }
 	@mv build/pair-checker.tmp/checker $@ && rm -rf build/pair-checker.tmp
 
+# The number lists of `pequiv tokens` decode to the terms of `pequiv fstar` on the whole corpus,
+# through F* alone (about 25 s; test/diff-fstar.py checks the same and runs the semantics too).
+.PHONY: test-decode
+test-decode: build/pequiv verify-fstar
+	DECODE_MIN_FUNCTIONS=600 python3 test/decode-check.py
+
 # The verified path on the consumer kernels (needs build/e2e and verify-fstar).
 .PHONY: test-e2e-checked
 test-e2e-checked: build/pequiv build/pair-checker
