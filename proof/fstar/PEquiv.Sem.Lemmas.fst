@@ -65,6 +65,9 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | IFreeze dst t a ->
     eval_mono e' e t a;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | IReduce dst _ t a ->
+    eval_mono e' e t a;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
 #pop-options
 
 let rec exec_body_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (is:list instr)

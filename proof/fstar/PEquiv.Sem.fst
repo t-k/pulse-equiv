@@ -215,6 +215,32 @@ let lift1 (f:nat -> sval) (a:sval) : sval =
 let lift2 (f:nat -> nat -> sval) (a b:sval) : sval =
   match a, b with | Some x, Some y -> f x y | _ -> None
 
+(* One step of a reduction. A poison lane poisons the result, as it would in
+   the chain of scalar operations the reduction stands for. *)
+let red_step (op:redop) (w:pos) (x y:sval) : sval =
+  match op with
+  | RAdd -> lift2 (bin_scalar Add no_flags w) x y
+  | RAnd -> lift2 (bin_scalar And no_flags w) x y
+  | ROr -> lift2 (bin_scalar Or no_flags w) x y
+  | RXor -> lift2 (bin_scalar Xor no_flags w) x y
+  | _ ->
+    (match x, y with
+     | Some a, Some b ->
+       let take_b =
+         match op with
+         | RUMax -> a < b
+         | RUMin -> b < a
+         | RSMax -> to_signed w a < to_signed w b
+         | _ -> to_signed w b < to_signed w a
+       in
+       Some (if take_b then b else a)
+     | _ -> None)
+
+let rec red_lanes (op:redop) (w:pos) (acc:sval) (xs:list sval) : Tot sval (decreases xs) =
+  match xs with
+  | [] -> acc
+  | x :: tl -> red_lanes op w (red_step op w acc x) tl
+
 let rec map2 (f:sval -> sval -> sval) (xs ys:list sval) : list sval =
   match xs, ys with
   | x :: xt, y :: yt -> f x y :: map2 f xt yt
@@ -338,6 +364,15 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let (ys, k') = freeze_lanes orc k w xs in
     let? r = rebuild t ys in
     Ok ((dst, r) :: e, k')
+  | IReduce dst op t a ->
+    (match t with
+     | TVec _ _ ->
+       let? va = eval_operand e t a in
+       let? (w, xs) = lanes_res t va in
+       (match xs with
+        | x :: tl -> Ok ((dst, VInt (red_lanes op w x tl)) :: e, k)
+        | [] -> Bad EStuck)
+     | _ -> Bad EStuck)
 
 let rec exec_body (m:memory) (orc:oracle) (e:env) (k:nat) (is:list instr) : Tot (res (env & nat)) (decreases is) =
   match is with

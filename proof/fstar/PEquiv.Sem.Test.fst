@@ -128,6 +128,53 @@ let _ = assert_norm (run f_mask [1; 2; 10; 10] orc0 1 ptr0 == Ret (VInt (Some 2)
 (* No match: cttz of zero with the poison flag returns poison, not UB. *)
 let _ = assert_norm (run f_mask [1; 2; 3; 4] orc0 1 ptr0 == Ret (VInt None))
 
+(* llvm.vector.reduce.*: lanes [5; 200; 3; 7]; 200 is -56 as a signed byte. *)
+let f_red (op:redop) : func = {
+  ret_range = None;
+  params = [TPtr];
+  blocks = [{
+    phis = [];
+    body = [ILoad 1 (TVec 4 8) (OReg 0);
+            IReduce 2 op (TVec 4 8) (OReg 1)];
+    term = TRet (TInt 8) (OReg 2) }] }
+
+let red_mem : memory = [5; 200; 3; 7]
+let _ = assert_norm (run (f_red RUMax) red_mem orc0 1 ptr0 == Ret (VInt (Some 200)))
+let _ = assert_norm (run (f_red RUMin) red_mem orc0 1 ptr0 == Ret (VInt (Some 3)))
+let _ = assert_norm (run (f_red RSMax) red_mem orc0 1 ptr0 == Ret (VInt (Some 7)))
+let _ = assert_norm (run (f_red RSMin) red_mem orc0 1 ptr0 == Ret (VInt (Some 200)))
+let _ = assert_norm (run (f_red RAdd) red_mem orc0 1 ptr0 == Ret (VInt (Some 215)))
+let _ = assert_norm (run (f_red RAnd) red_mem orc0 1 ptr0 == Ret (VInt (Some 0)))
+let _ = assert_norm (run (f_red ROr) red_mem orc0 1 ptr0 == Ret (VInt (Some 207)))
+let _ = assert_norm (run (f_red RXor) red_mem orc0 1 ptr0 == Ret (VInt (Some 201)))
+(* The sum wraps at the lane width. *)
+let _ = assert_norm (run (f_red RAdd) [255; 1; 0; 2] orc0 1 ptr0 == Ret (VInt (Some 2)))
+
+(* One poison lane (a shift by 9 >= 8) poisons the whole reduction. *)
+let f_red_poison : func = {
+  ret_range = None;
+  params = [TPtr];
+  blocks = [{
+    phis = [];
+    body = [ILoad 1 (TVec 4 8) (OReg 0);
+            IBin 2 Shl no_flags (TVec 4 8) (OReg 1) (OVec [0; 0; 9; 0]);
+            IReduce 3 RUMax (TVec 4 8) (OReg 2)];
+    term = TRet (TInt 8) (OReg 3) }] }
+
+let _ = assert_norm (run f_red_poison red_mem orc0 1 ptr0 == Ret (VInt None))
+
+(* A reduction over a scalar is not in the subset. *)
+let f_red_scalar : func = {
+  ret_range = None;
+  params = [TPtr];
+  blocks = [{
+    phis = [];
+    body = [ILoad 1 (TInt 8) (OReg 0);
+            IReduce 2 RUMax (TInt 8) (OReg 1)];
+    term = TRet (TInt 8) (OReg 2) }] }
+
+let _ = assert_norm (run f_red_scalar red_mem orc0 1 ptr0 == Stuck)
+
 (* A loop: sum the first three bytes. Block 1 is the loop header. *)
 let f_loop : func = {
   ret_range = None;

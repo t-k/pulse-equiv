@@ -106,5 +106,21 @@ else
   skipped=$((skipped + 1))
 fi
 
+# pulsec ships NEON and SSE2 only (no scalar fallback under a macro), so the pair is NEON=SSE2.
+pulsec=${PULSEC_DIR:-../pulsec}/native/runtime/tmt_simd_scan.h
+if [ -f "$pulsec" ]; then
+  for fn in tmt_ascii_line_run tmt_ascii_line_count tmt_ident_run tmt_template_run tmt_hspace_run tmt_jsx_text_run; do
+    prefix="$work/$fn"
+    scripts/emit-ir.sh --header "$pulsec" --fn "$fn" --include-dir "$(dirname "$pulsec")" --target "$arm" -o "$prefix.neon.ll"
+    scripts/emit-ir.sh --header "$pulsec" --fn "$fn" --include-dir "$(dirname "$pulsec")" --target "$x86" -o "$prefix.sse2.ll"
+    grep -q '<16 x i8>' "$prefix.neon.ll"
+    grep -q '<16 x i8>' "$prefix.sse2.ll"
+    expect "$fn neon=sse2" OracleEqual "$prefix.neon.ll" "$prefix.sse2.ll"
+  done
+else
+  echo "SKIP pulsec: $pulsec not found"
+  skipped=$((skipped + 1))
+fi
+
 echo "consumer checks passed: $pass, failed: $fail, repositories skipped: $skipped"
 [ "$fail" -eq 0 ]

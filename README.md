@@ -38,7 +38,7 @@ The contract is: the single pointer parameter addresses `--bytes N` readable, in
 ## Accepted IR
 
 - Types: `i1`..`i64`, fixed vectors of up to 64 lanes, `ptr` (one parameter, constant offsets only).
-- Instructions: `add sub mul and or xor shl lshr ashr`, `icmp`, `zext sext trunc bitcast`, `select`, `load` (align 1), `getelementptr` (constant index), `phi`, `freeze`, `llvm.cttz` on scalars, `br`, `switch`, `ret`.
+- Instructions: `add sub mul and or xor shl lshr ashr`, `icmp`, `zext sext trunc bitcast`, `select`, `load` (align 1), `getelementptr` (constant index), `phi`, `freeze`, `llvm.cttz` on scalars, `llvm.vector.reduce.{add,and,or,xor,umax,umin,smax,smin}` on integer vectors, `br`, `switch`, `ret`.
 - Poison: `nuw nsw exact disjoint nneg samesign`, oversized shifts, `cttz` with zero-is-poison, and `range` on returns, call results and call arguments are all tracked. A poison value is fine as long as it is not observed (an unselected `select` arm, for example).
 - Control flow must be acyclic. clang unrolls the fixed 16-iteration scalar loops at `-O2`.
 - Little-endian only. Loops, stores, `undef`, other intrinsics and unknown attributes are refused.
@@ -47,15 +47,15 @@ The contract is: the single pointer parameter addresses `--bytes N` readable, in
 
 - The claim is about the IR pair. Extending it to the C source or to the shipped binary trusts clang's front end, optimizer and back end. `emit-ir.sh` appends the compiler version, target, header hash and flags to each IR file.
 - Undefined behaviour that the C front end already resolved is invisible. On AArch64 clang emits a count-trailing-zeros that is defined at zero, so removing the zero guard from the NEON kernel yields equal IR; on x86 the same edit is reported as `UndefinedA`. Both are in `test/e2e-consumers.sh`.
-- Vector poison is one flag per value, not per lane. This can only turn an equal verdict into an undefined one.
+- On the Z3 path, vector poison is one flag per value, not per lane. This can only turn an equal verdict into an undefined one: masking a poison lane off with a vector `select` and then reducing is reported as `UndefinedA`. The checked path tracks poison per lane and proves the same pair equal (`test/e2e-checked.sh`).
 - Two functions that each `freeze` a poison value are not equal to each other, because the frozen values are independent.
 
 ## Tests
 
 ```sh
-make test            # 119 hand-written cases + 48 pairs generated from a PICT table
+make test            # 139 hand-written cases + 48 pairs generated from a PICT table
 make test-asan       # the same under ASan + UBSan
-make test-consumers  # real kernels from ../pulsetok and ../fireemu-fstar, plus header mutations
+make test-consumers  # real kernels from ../pulsetok, ../fireemu-fstar and ../pulsec, plus header mutations
 ```
 
 ## F* core
@@ -67,16 +67,16 @@ make test-consumers  # real kernels from ../pulsetok and ../fireemu-fstar, plus 
 - `PEquiv.Equiv`: what "equivalent" means: for every buffer, argument list and freeze choice, both functions terminate with the same fully defined value.
 - `PEquiv.Circuit`: Boolean circuits with sharing, and word operations (add, subtract, bitwise, equality, select) each proved against the arithmetic it stands for.
 
-`make verify-fstar` checks them. `pequiv fstar --fn FILE FUNCTION` prints a parsed function as a term of `PEquiv.IR.func`, and `make test-diff-fstar` runs the translator (through Z3) and the F* semantics on the same functions and concrete inputs and requires the same result.
+`make -j8 verify-fstar` checks them; each module is a make target that depends on the modules it names (`tools/fstar-deps.py`), so independent modules run in parallel and an edit re-checks only what depends on it. `pequiv fstar --fn FILE FUNCTION` prints a parsed function as a term of `PEquiv.IR.func`, and `make test-diff-fstar` runs the translator (through Z3) and the F* semantics on the same functions and concrete inputs and requires the same result.
 
-The verified checker is not there yet: `OracleEqual` still trusts the translator and Z3. The differential check is evidence that the two agree, not a proof.
+`OracleEqual` (the Z3 path) trusts the translator's SMT encoding and Z3. The differential check is evidence that the encoding and the F* semantics agree, not a proof. The checked path below does not use the SMT encoding.
 
 ## Roadmap
 
-1. M1 (this): automatic comparison from real C, Z3 as an unverified oracle.
-2. M2: core IR semantics in F*, bit-blasting to AIG/CNF, and a checker with a soundness theorem that connects the two functions and the contract to the CNF, so a correct UNSAT proof of the wrong formula cannot yield `CheckedEqual`.
+1. M1 (done): automatic comparison from real C, Z3 as an unverified oracle.
+2. M2 (done): core IR semantics in F*, bit-blasting to circuits and CNF, and a checker with a soundness theorem that connects the two functions and the contract to the CNF, so a correct UNSAT proof of the wrong formula cannot yield `Equal (checked)`.
 3. M3: one arbitrary-length loop (`span_is_pure_ascii` in `pulsetok`) from the 16-byte lemma, with initial, preserved, early-exit, tail and progress obligations tied to the real CFG.
-4. Later: target intrinsics (`llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32cx`, `llvm.vector.reduce.*`), rewrite-based preprocessing, function contracts.
+4. Later: target intrinsics (`llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32cx`), rewrite-based preprocessing, function contracts.
 
 ## The checked path
 

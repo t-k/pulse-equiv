@@ -75,6 +75,87 @@ let scttz_spec (asg:assignment) (zip:bool) (ar rr:range) (w:pos)
   in
   FStar.Classical.forall_intro_2 (fun c0 -> FStar.Classical.move_requires (aux c0))
 
+(* ---- reductions ---- *)
+
+(* One step of llvm.vector.reduce: the bitwise and additive forms are the
+   binary operators, the min/max forms a compare and a select. *)
+let sred_step (op:redop) (c:circuit) (x y:sscalar) : option (circuit & sscalar) =
+  match op with
+  | RAdd -> sbin Add no_flags c x y
+  | RAnd -> sbin And no_flags c x y
+  | ROr -> sbin Or no_flags c x y
+  | RXor -> sbin Xor no_flags c x y
+  | RUMax -> let (c1, t) = scmp Ult no_flags c x y in Some (sselect c1 t y x)
+  | RUMin -> let (c1, t) = scmp Ult no_flags c y x in Some (sselect c1 t y x)
+  | RSMax -> let (c1, t) = scmp Slt no_flags c x y in Some (sselect c1 t y x)
+  | RSMin -> let (c1, t) = scmp Slt no_flags c y x in Some (sselect c1 t y x)
+
+(* compare (u, v), then keep y when the compare holds and x otherwise *)
+let spick_ok (asg:assignment) (p:pred) (w:pos) (c:circuit) (x y u v:sscalar)
+  : Lemma (requires sc_wf c w x /\ sc_wf c w y /\ sc_wf c w u /\ sc_wf c w v)
+          (ensures (let (c1, t) = scmp p no_flags c u v in
+                    let (c2, r) = sselect c1 t y x in
+                    ext c c2 /\ sc_wf c2 w r /\
+                    sc_val asg c2 r ==
+                    (match S.lift2 (S.cmp_scalar p no_flags w) (sc_val asg c u) (sc_val asg c v) with
+                     | None -> None
+                     | Some cv -> if cv % 2 = 1 then sc_val asg c y else sc_val asg c x))) =
+  scmp_ok asg p no_flags w c u v;
+  let (c1, t) = scmp p no_flags c u v in
+  ext_sc asg c c1 w x; ext_sc asg c c1 w y;
+  sselect_ok asg w c1 t y x;
+  let (c2, _) = sselect c1 t y x in
+  ext_trans c c1 c2
+
+#push-options "--z3rlimit 60 --fuel 1 --ifuel 1"
+let sred_step_ok (asg:assignment) (op:redop) (w:pos) (c:circuit) (x y:sscalar)
+  : Lemma (requires sc_wf c w x /\ sc_wf c w y)
+          (ensures (match sred_step op c x y with
+                    | None -> True
+                    | Some (c', r) ->
+                      ext c c' /\ sc_wf c' w r /\
+                      sc_val asg c' r == S.red_step op w (sc_val asg c x) (sc_val asg c y))) =
+  match op with
+  | RAdd -> sbin_ok asg Add no_flags w c x y
+  | RAnd -> sbin_ok asg And no_flags w c x y
+  | ROr -> sbin_ok asg Or no_flags w c x y
+  | RXor -> sbin_ok asg Xor no_flags w c x y
+  | RUMax -> spick_ok asg Ult w c x y x y
+  | RUMin -> spick_ok asg Ult w c x y y x
+  | RSMax -> spick_ok asg Slt w c x y x y
+  | RSMin -> spick_ok asg Slt w c x y y x
+#pop-options
+
+let rec sred_lanes (op:redop) (c:circuit) (acc:sscalar) (xs:list sscalar)
+  : Tot (option (circuit & sscalar)) (decreases xs) =
+  match xs with
+  | [] -> Some (c, acc)
+  | x :: tl ->
+    (match sred_step op c acc x with
+     | None -> None
+     | Some (c1, acc1) -> sred_lanes op c1 acc1 tl)
+
+let rec sred_lanes_ok (asg:assignment) (op:redop) (w:pos) (c:circuit) (acc:sscalar) (xs:list sscalar)
+  : Lemma (requires sc_wf c w acc /\ scs_ok c xs /\ widths_ok w xs)
+          (ensures (match sred_lanes op c acc xs with
+                    | None -> True
+                    | Some (c', r) ->
+                      ext c c' /\ sc_wf c' w r /\
+                      sc_val asg c' r == S.red_lanes op w (sc_val asg c acc) (scs_val asg c xs)))
+          (decreases xs) =
+  match xs with
+  | [] -> ()
+  | x :: tl ->
+    sred_step_ok asg op w c acc x;
+    (match sred_step op c acc x with
+     | None -> ()
+     | Some (c1, acc1) ->
+       ext_scs asg c c1 tl;
+       sred_lanes_ok asg op w c1 acc1 tl;
+       (match sred_lanes op c1 acc1 tl with
+        | None -> ()
+        | Some (c', _) -> ext_trans c c1 c'))
+
 (* ---- instructions ---- *)
 
 let bind_result (c:circuit) (e:senv) (k:nat) (dst:nat) (v:option svalue) : option sres =
@@ -147,7 +228,17 @@ let sexec_instr (n:nat) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
          let (c', rs) = smap1 (scttz zip ar rr) c (slanes va) in
          bind_result c' e k dst (srebuild t rs)
      | None -> None)
-  | _ -> None     (* load, bitcast, freeze: not yet *)
+  | IReduce dst op t a ->
+    (match t, seval_operand e t a with
+     | TVec _ _, Some va ->
+       (match slanes va with
+        | x :: tl ->
+          (match sred_lanes op c x tl with
+           | None -> None
+           | Some (c', r) -> Some (SOk c' ((dst, SInt r) :: e) k))
+        | [] -> None)
+     | _ -> None)
+  | _ -> None     (* load, bitcast, freeze: handled in PEquiv.Sym.Mem *)
 
 let sres_spec (asg:assignment) (m:S.memory) (orc:S.oracle) (c:circuit) (e:senv) (k:nat) (i:instr)
               (r:option sres) : prop =
@@ -272,6 +363,25 @@ let sexec_select_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circ
      | _ -> ())
   | _ -> ()
 
+let sexec_reduce_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
+                    (dst:nat) (op:redop) (t:ty) (a:operand)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (IReduce dst op t a)
+                             (sexec_instr n c e k (IReduce dst op t a))) =
+  seval_operand_ok asg c e t a;
+  match t, seval_operand e t a with
+  | TVec _ _, Some va ->
+    let w = lane_width t in
+    slanes_ok asg c t va;
+    (match slanes va with
+     | x :: tl ->
+       sred_lanes_ok asg op w c x tl;
+       (match sred_lanes op c x tl with
+        | None -> ()
+        | Some (c', _) -> ext_senv asg c c' e)
+     | [] -> ())
+  | _ -> ()
+
 let sexec_gep_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (inbounds:bool) (p:operand) (off:nat)
   : Lemma (requires senv_ok c e /\ length m == n)
@@ -290,4 +400,5 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (n:nat) (c:circu
   | ISelect dst ct cnd t a b -> sexec_select_ok asg m orc n c e k dst ct cnd t a b
   | IGep dst inbounds p off -> sexec_gep_ok asg m orc n c e k dst inbounds p off
   | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc n c e k dst t a zip ar rr
+  | IReduce dst op t a -> sexec_reduce_ok asg m orc n c e k dst op t a
   | _ -> ()

@@ -27,6 +27,9 @@ let no_flags : flags =
 
 type pred = | Eq | Ne | Ugt | Uge | Ult | Ule | Sgt | Sge | Slt | Sle
 
+(* The operation of llvm.vector.reduce.<op> on integer vectors. *)
+type redop = | RAdd | RAnd | ROr | RXor | RUMax | RUMin | RSMax | RSMin
+
 type castop = | ZExt | SExt | Trunc
 
 type operand =
@@ -49,6 +52,8 @@ type instr =
   | IGep : dst:nat -> inbounds:bool -> p:operand -> off:nat -> instr
   | ICttz : dst:nat -> t:ty -> a:operand -> zero_is_poison:bool -> arg_range:range -> res_range:range -> instr
   | IFreeze : dst:nat -> t:ty -> a:operand -> instr
+  (* Folds the lanes of a vector of type t into one scalar of the lane width. *)
+  | IReduce : dst:nat -> op:redop -> t:ty -> a:operand -> instr
 
 type phi = {
   phi_dst : nat;

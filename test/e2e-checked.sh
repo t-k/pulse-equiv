@@ -11,7 +11,10 @@ out="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-e2e-checked.XXXXXX")"
 trap 'rm -rf "$out"' EXIT
 list="$out/list.tsv"
 : > "$list"
-add() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:-}" >> "$list"; }
+# add NAME WANT FILE_A FILE_B [SOLVER] [FN_A FN_B BYTES]
+add() {
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:--}" "${6:-pequiv_entry}" "${7:-pequiv_entry}" "${8:-16}" >> "$list"
+}
 for f in ptok_simd_ascii_alpha_run16 ptok_simd_ascii_lower_run16 ptok_simd_ascii_space_run16 ptok_simd_first_non_ascii16 \
          femu_simd_first_json_special16 femu_simd_first_non_ascii16 femu_simd_first_zero_or_slash16 femu_simd_first_zero16; do
   [ -f "$E/$f.neon.ll" ] || { echo "FAIL: $E/$f.neon.ll is missing; run test/e2e-consumers.sh first"; exit 1; }
@@ -28,11 +31,30 @@ add "mutant scalar-threshold" "NotEqual (replayed)" "$E/$g.neon.ll" "$E/mutant-s
 add "lying solver, equal pair" "Unknown (the proof was rejected)" "$E/$g.sse2.ll" "$E/$g.scalar-x86.ll" "$ROOT/test/fake-solver-unsat.sh"
 add "lying solver, unequal pair" "Unknown (the proof was rejected)" "$E/mutant-zero-result/neon.ll" "$E/$g.scalar.ll" "$ROOT/test/fake-solver-unsat.sh"
 
+# pulsec: NEON against SSE2 (two of them reduce with llvm.vector.reduce.umax on NEON).
+for f in tmt_ascii_line_run tmt_ascii_line_count tmt_ident_run tmt_template_run tmt_hspace_run tmt_jsx_text_run; do
+  [ -f "$E/$f.neon.ll" ] || { echo "FAIL: $E/$f.neon.ll is missing; run test/e2e-consumers.sh first"; exit 1; }
+  add "$f neon=sse2" "Equal (checked)" "$E/$f.neon.ll" "$E/$f.sse2.ll"
+done
+
+# Vector reductions against scalar folds written by hand (4 bytes).
+R="$ROOT/test/fixtures/reduce.ll"
+for op in add and or xor umax umin smax smin; do
+  add "reduce.$op = scalar fold" "Equal (checked)" "$R" "$R" - "red_$op" "chain_$op" 4
+done
+add "reduce.smax = umax with the sign bit flipped" "Equal (checked)" "$R" "$R" - red_smax flip_smax 4
+add "reduce.smin = umin with the sign bit flipped" "Equal (checked)" "$R" "$R" - red_smin flip_smin 4
+add "reduce.umax != reduce.umin" "NotEqual (replayed)" "$R" "$R" - red_umax red_umin 4
+add "reduce.umax != reduce.smax" "NotEqual (replayed)" "$R" "$R" - red_umax red_smax 4
+add "reduce over a poison lane" "NotEqual (replayed)" "$R" "$R" - red_umax_poison_lane red_umax 4
+# Lane poison is tracked per lane: masking the poison lane off makes the result defined.
+add "reduce with the poison lane masked off" "Equal (checked)" "$R" "$R" - red_umax_poison_masked chain_umax_013 4
+
 run_one() {
-  local n="$1" name want a b solver
-  IFS=$'\t' read -r name want a b solver < <(sed -n "${n}p" "$list")
+  local n="$1" name want a b solver fa fb bytes
+  IFS=$'\t' read -r name want a b solver fa fb bytes < <(sed -n "${n}p" "$list")
   local got
-  PEQUIV_SOLVER="${solver:-cadical}" "$ROOT/tools/check-pair.sh" "$a" pequiv_entry "$b" pequiv_entry 16 4000 > "$out/$n.log" 2>&1
+  [ "$solver" = - ] && solver=cadical; PEQUIV_SOLVER="$solver" "$ROOT/tools/check-pair.sh" "$a" "$fa" "$b" "$fb" "$bytes" 4000 > "$out/$n.log" 2>&1
   echo "exit status $?" >> "$out/$n.log"
   got="$(grep '^verdict:' "$out/$n.log" | sed 's/^verdict: //')"
   case "$got" in

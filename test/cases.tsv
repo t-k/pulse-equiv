@@ -105,3 +105,23 @@ limit_last_byte_out	test/fixtures/basic.ll:last_byte	test/fixtures/basic.ll:last
 witness_prints_int_arg	test/fixtures/basic.ll:pick_select	test/fixtures/basic.ll:pick_branch_inverted	2	NotEqual	arg.1 = #b
 bad_function_name	test/fixtures/basic.ll:ret|b0	test/fixtures/basic.ll:ret_b0	16	Unsupported	usage
 switch_single_case	test/fixtures/basic.ll:switch_single_case	test/fixtures/basic.ll:is_nine	1	OracleEqual	-
+reduce_add_equals_chain	test/fixtures/reduce.ll:red_add	test/fixtures/reduce.ll:chain_add	4	OracleEqual	-
+reduce_and_equals_chain	test/fixtures/reduce.ll:red_and	test/fixtures/reduce.ll:chain_and	4	OracleEqual	-
+reduce_or_equals_chain	test/fixtures/reduce.ll:red_or	test/fixtures/reduce.ll:chain_or	4	OracleEqual	-
+reduce_xor_equals_chain	test/fixtures/reduce.ll:red_xor	test/fixtures/reduce.ll:chain_xor	4	OracleEqual	-
+reduce_umax_equals_chain	test/fixtures/reduce.ll:red_umax	test/fixtures/reduce.ll:chain_umax	4	OracleEqual	-
+reduce_umin_equals_chain	test/fixtures/reduce.ll:red_umin	test/fixtures/reduce.ll:chain_umin	4	OracleEqual	-
+reduce_smax_equals_chain	test/fixtures/reduce.ll:red_smax	test/fixtures/reduce.ll:chain_smax	4	OracleEqual	-
+reduce_smin_equals_chain	test/fixtures/reduce.ll:red_smin	test/fixtures/reduce.ll:chain_smin	4	OracleEqual	-
+reduce_smax_via_flip	test/fixtures/reduce.ll:red_smax	test/fixtures/reduce.ll:flip_smax	4	OracleEqual	-
+reduce_smin_via_flip	test/fixtures/reduce.ll:red_smin	test/fixtures/reduce.ll:flip_smin	4	OracleEqual	-
+reduce_umax_not_umin	test/fixtures/reduce.ll:red_umax	test/fixtures/reduce.ll:red_umin	4	NotEqual	-
+reduce_umax_not_smax	test/fixtures/reduce.ll:red_umax	test/fixtures/reduce.ll:red_smax	4	NotEqual	-
+reduce_or_not_xor	test/fixtures/reduce.ll:red_or	test/fixtures/reduce.ll:red_xor	4	NotEqual	-
+reduce_add_not_xor	test/fixtures/reduce.ll:red_add	test/fixtures/reduce.ll:red_xor	4	NotEqual	-
+reduce_poison_lane	test/fixtures/reduce.ll:red_umax_poison_lane	test/fixtures/reduce.ll:red_umax	4	UndefinedA	-
+reduce_too_few_bytes	test/fixtures/reduce.ll:red_umax	test/fixtures/reduce.ll:chain_umax	3	UndefinedA	-
+unsupported_reduce_mul	test/fixtures/unsupported.ll:reduce_mul	test/fixtures/unsupported.ll:ok	16	Unsupported	reduce.mul
+unsupported_reduce_suffix	test/fixtures/unsupported.ll:reduce_wrong_suffix	test/fixtures/unsupported.ll:ok	16	Unsupported	reduce.umax.v8i8
+unsupported_reduce_range	test/fixtures/unsupported.ll:reduce_ranged	test/fixtures/unsupported.ll:ok	16	Unsupported	range attribute on a vector reduction
+unsupported_reduce_width	test/fixtures/unsupported.ll:reduce_wider_result	test/fixtures/unsupported.ll:ok	16	Unsupported	must map <N x iW> to iW

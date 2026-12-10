@@ -220,3 +220,32 @@ define i32 @trailing_garbage(ptr %0) {
   %2 = load i8, ptr %0, align 1 extra
   ret i32 5
 }
+
+; Vector reductions the semantics does not model, and malformed ones.
+define i32 @reduce_mul(ptr %0) {
+  %2 = load <4 x i8>, ptr %0, align 1
+  %3 = call i8 @llvm.vector.reduce.mul.v4i8(<4 x i8> %2)
+  %4 = zext i8 %3 to i32
+  ret i32 %4
+}
+
+define i32 @reduce_wrong_suffix(ptr %0) {
+  %2 = load <4 x i8>, ptr %0, align 1
+  %3 = call i8 @llvm.vector.reduce.umax.v8i8(<4 x i8> %2)
+  %4 = zext i8 %3 to i32
+  ret i32 %4
+}
+
+define i32 @reduce_ranged(ptr %0) {
+  %2 = load <4 x i8>, ptr %0, align 1
+  %3 = call range(i8 0, 10) i8 @llvm.vector.reduce.umax.v4i8(<4 x i8> %2)
+  %4 = zext i8 %3 to i32
+  ret i32 %4
+}
+
+define i32 @reduce_wider_result(ptr %0) {
+  %2 = load <4 x i8>, ptr %0, align 1
+  %3 = call i16 @llvm.vector.reduce.umax.v4i8(<4 x i8> %2)
+  %4 = zext i16 %3 to i32
+  ret i32 %4
+}

@@ -35,13 +35,24 @@ clean:
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
 FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.Lemmas Circuit Circuit.Word Circuit.Arith Circuit.Shift Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Check Miter MiterM Cnf Lrat Verdict Refute
 
+FSTAR_CACHE = build/fstar-cache
+FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))
+
+# One .checked file per module, rebuilt when the module or a module it names
+# changes; independent modules are checked in parallel under `make -j`.
 .PHONY: verify-fstar
-verify-fstar:
-	@mkdir -p build/fstar-cache
-	@for m in $(FSTAR_MODULES); do \
-	  $(FSTAR) --include proof/fstar --cache_dir build/fstar-cache --cache_checked_modules \
-	    proof/fstar/PEquiv.$$m.fst || exit 1; \
-	done
+verify-fstar: $(FSTAR_CHECKED)
+
+$(FSTAR_CACHE)/PEquiv.%.fst.checked: proof/fstar/PEquiv.%.fst
+	@mkdir -p $(FSTAR_CACHE)
+	$(FSTAR) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $<
+	@touch $@
+
+build/fstar.deps: $(wildcard proof/fstar/PEquiv.*.fst) tools/fstar-deps.py
+	@mkdir -p build
+	python3 tools/fstar-deps.py proof/fstar '$$(FSTAR_CACHE)' > $@
+
+-include build/fstar.deps
 
 # The C translator (through Z3) against the F* semantics, on every function of the test
 # corpus with concrete inputs. Needs `make test` and `make test-consumers` to have produced

@@ -209,6 +209,7 @@ typedef enum {
   OP_GEP,
   OP_PHI,
   OP_CTTZ,
+  OP_REDUCE,
   OP_FREEZE,
   OP_BR,
   OP_CONDBR,
@@ -234,6 +235,7 @@ typedef struct {
   bool nuw, nsw, exact, disjoint, nneg, samesign;
   const char *pred;
   bool zero_is_poison;
+  int reduce_op; /* index into reduce_names */
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
@@ -800,7 +802,39 @@ static void parse_phi(cur_t *cur, ins_t *ins) {
   } while (accept(cur, ","));
 }
 
-/* Only llvm.cttz.iN on scalars is modelled. */
+/* llvm.vector.reduce.<op>: the names in the intrinsic, then the F* constructors. */
+static const char *const reduce_names[] = {"add", "and", "or", "xor", "umax", "umin", "smax", "smin"};
+static const char *const reduce_fstar[] = {"RAdd", "RAnd", "ROr", "RXor", "RUMax", "RUMin", "RSMax", "RSMin"};
+#define REDUCE_OPS ((int)(sizeof reduce_names / sizeof reduce_names[0]))
+
+/* `name` is the callee after "@llvm.vector.reduce.". The result is the lane type. */
+static void parse_reduce(cur_t *cur, ins_t *ins, const char *name) {
+  if (ins->result_range.present) {
+    unsupported(cur->line, "range attribute on a vector reduction is not supported");
+  }
+  expect(cur, "(");
+  ty_t src = parse_type(cur);
+  if (src.kind != TY_VEC || ins->ty.kind != TY_INT || src.bits != ins->ty.bits) {
+    unsupported(cur->line, "vector reduction must map <N x iW> to iW");
+  }
+  ins->reduce_op = -1;
+  for (int i = 0; i < REDUCE_OPS; i++) {
+    if (strcmp(name, fmt_text("%s.v%ui%u", reduce_names[i], src.lanes, src.bits)) == 0) {
+      ins->reduce_op = i;
+    }
+  }
+  if (ins->reduce_op < 0) {
+    unsupported(cur->line, "call to '@llvm.vector.reduce.%s' is not supported", name);
+  }
+  while (accept(cur, "noundef")) {
+  }
+  ins->src_ty = src;
+  ins->a = parse_operand(cur, src);
+  expect(cur, ")");
+  ins->op = OP_REDUCE;
+}
+
+/* Modelled calls: llvm.cttz.iN on scalars and llvm.vector.reduce.<op> on integer vectors. */
 static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
@@ -811,6 +845,10 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   }
   ins->ty = parse_type(cur);
   const char *callee = next_tok(cur);
+  if (strncmp(callee, "@llvm.vector.reduce.", 20) == 0) {
+    parse_reduce(cur, ins, callee + 20);
+    return;
+  }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
   if (ins->ty.kind != TY_INT || strcmp(callee, expected) != 0) {
     unsupported(cur->line, "call to '%s' is not supported", callee);
@@ -1471,6 +1509,37 @@ static void emit_cttz(emit_t *em, const ins_t *ins) {
   emit_def(em, ins, sb_text(&value), sb_text(&poison));
 }
 
+/* A left fold over the lanes, lane 0 first, as PEquiv.Sem.red_lanes. Each step
+   is let-bound so the min/max forms do not duplicate the accumulator. Any poison
+   in the operand poisons the result. */
+static void emit_reduce(emit_t *em, const ins_t *ins) {
+  ty_t src = ins->src_ty;
+  const char *a = val(em, ins->a, src, ins->line);
+  sb_t value = {0};
+  sb_add(&value, "(let ((r0 %s))", lane(src, a, 0));
+  for (uint32_t i = 1; i < src.lanes; i++) {
+    const char *acc = fmt_text("r%u", i - 1);
+    const char *x = lane(src, a, i);
+    const char *step = NULL;
+    switch (ins->reduce_op) {
+    case 0: step = fmt_text("(bvadd %s %s)", acc, x); break;
+    case 1: step = fmt_text("(bvand %s %s)", acc, x); break;
+    case 2: step = fmt_text("(bvor %s %s)", acc, x); break;
+    case 3: step = fmt_text("(bvxor %s %s)", acc, x); break;
+    case 4: step = fmt_text("(ite (bvult %s %s) %s %s)", acc, x, x, acc); break;
+    case 5: step = fmt_text("(ite (bvult %s %s) %s %s)", x, acc, x, acc); break;
+    case 6: step = fmt_text("(ite (bvslt %s %s) %s %s)", acc, x, x, acc); break;
+    default: step = fmt_text("(ite (bvslt %s %s) %s %s)", x, acc, x, acc); break;
+    }
+    sb_add(&value, " (let ((r%u %s))", i, step);
+  }
+  sb_add(&value, " r%u", src.lanes - 1);
+  for (uint32_t i = 0; i < src.lanes; i++) {
+    sb_add(&value, ")");
+  }
+  emit_def(em, ins, sb_text(&value), poi(em, ins->a));
+}
+
 static const value_t *pointer_operand(const emit_t *em, const ins_t *ins) {
   const value_t *ptr = lookup(em, ins->a.ref, ins->line);
   if (ptr->ty.kind != TY_PTR) {
@@ -1661,6 +1730,9 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
     case OP_CTTZ:
       emit_cttz(em, ins);
       break;
+    case OP_REDUCE:
+      emit_reduce(em, ins);
+      break;
     case OP_FREEZE:
       emit_freeze(em, ins);
       break;
@@ -1822,6 +1894,10 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   case OP_CTTZ:
     sb_add(d->out, "ICttz %d %s %s %s %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
            ins->zero_is_poison ? "true" : "false", dump_range(ins->arg_range), dump_range(ins->result_range));
+    break;
+  case OP_REDUCE:
+    sb_add(d->out, "IReduce %d %s %s %s", dst, reduce_fstar[ins->reduce_op], dump_ty(ins->src_ty),
+           dump_opnd(d, ins->a, ins->src_ty, ins->line));
     break;
   case OP_FREEZE:
     sb_add(d->out, "IFreeze %d %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line));
