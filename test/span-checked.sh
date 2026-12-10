@@ -30,6 +30,12 @@ emit "$src" $arm "$work/neon.ll"
 emit "$src" $arm "$work/scalar.ll" PTOK_SCALAR_SCANS
 emit "$src" $x86 "$work/sse2.ll"
 emit "$src" $x86 "$work/scalar-x86.ll" PTOK_SCALAR_SCANS
+# The index loop against the pointer loop (live pointer registers, icmp on pointers).
+pc="$C/ascii-ptr.c"
+for f in ascii_index ascii_ptr ascii_ptr_short; do
+  "$ROOT/scripts/emit-span-ir.sh" --source "$pc" --fn "$f" --target $arm -o "$work/$f.ll"
+done
+grep -q 'phi ptr' "$work/ascii_ptr.ll" && grep -q 'icmp ne ptr' "$work/ascii_ptr.ll" || { echo "FAIL: ascii_ptr has no pointer loop"; exit 1; }
 grep -q '<16 x i8>' "$work/neon.ll" && grep -q '<16 x i8>' "$work/sse2.ll" || { echo "FAIL: a SIMD build has no vector code"; exit 1; }
 if grep -q ' x i8>' "$work/scalar.ll" "$work/scalar-x86.ll"; then echo "FAIL: a scalar build contains vector code"; exit 1; fi
 
@@ -91,6 +97,26 @@ while IFS=$'\t' read -r pair sedit cedit solver; do
   else want="!Equal"; fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$pair src=$sedit cert=$cedit solver=$solver" "$want" "$a" "$b" "$cert" "$solver" >> "$list"
 done < "$C/span.cases.tsv"
+
+# Pointer loop cases (not combinatorial: one pair, so they are listed).
+pcert="$C/ascii-index-ptr.cert.fst"
+pa="$work/ascii_index.ll"
+pb="$work/ascii_ptr.ll"
+edited "$pb" "$work/ascii_ptr-zero.ll" 's/icmp sgt i8 (%\d+), -1/icmp sgt i8 $1, 0/'
+edited "$pb" "$work/ascii_ptr-stride2.ll" 's/(getelementptr inbounds nuw i8, ptr %\d+), i64 1\n/$1, i64 2\n/'
+edited "$pcert" "$work/cert-ptr-no-end.fst" 's/IBin 9 And fl0 \(TInt 1\) \(OReg 6\) \(OReg 7\)/IBin 9 And fl0 (TInt 1) (OInt 1) (OReg 7)/'
+edited "$pcert" "$work/cert-ptr-no-offset.fst" 's/IBin 9 And fl0 \(TInt 1\) \(OReg 6\) \(OReg 7\)/IBin 9 And fl0 (TInt 1) (OReg 6) (OInt 1)/'
+for c in \
+  "ptr src=none cert=none solver=honest|Equal (checked, every length)|$pb|$pcert|honest" \
+  "ptr src=none cert=none solver=lying|Unknown (a proof was rejected)|$pb|$pcert|lying" \
+  "ptr src=zero-byte cert=none solver=honest|!Equal|$work/ascii_ptr-zero.ll|$pcert|honest" \
+  "ptr src=stride2 cert=none solver=honest|!Equal|$work/ascii_ptr-stride2.ll|$pcert|honest" \
+  "ptr src=stop-early cert=none solver=honest|!Equal|$work/ascii_ptr_short.ll|$pcert|honest" \
+  "ptr src=none cert=no-end solver=honest|!Equal|$pb|$work/cert-ptr-no-end.fst|honest" \
+  "ptr src=none cert=no-offset solver=honest|!Equal|$pb|$work/cert-ptr-no-offset.fst|honest"; do
+  IFS='|' read -r name want b cert solver <<< "$c"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$want" "$pa" "$b" "$cert" "$solver" >> "$list"
+done
 
 run_one() {
   local n="$1" name want a b cert solver

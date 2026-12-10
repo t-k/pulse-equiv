@@ -1958,6 +1958,51 @@ let _ = assert_norm (run f_gep_back gep_mem orc0 1 (at_idx 11) == Ret (VInt (Som
 (* The same with inbounds on the way out is poison. *)
 let _ = assert_norm (run (f_gepv true false) gep_mem orc0 1 (at_idx 10) == UB)
 
+(* Pointer comparison: p + idx against p + 2. The offsets are compared while both lie
+   in the buffer or one past its end; elsewhere the comparison is outside the subset,
+   and so are signed and samesign predicates. *)
+let f_pcmp (inb nuw:bool) (p:pred) (fl:flags) : func = {
+  ret_range = None;
+  params = [TPtr; TInt 64];
+  blocks = [{
+    phis = [];
+    body = [IGepV 2 inb nuw (OReg 0) (TInt 64) (OReg 1);
+            IGep 3 true (OReg 0) 2;
+            ICmp 4 p fl TPtr (OReg 2) (OReg 3);
+            ICast 5 ZExt no_flags (TInt 1) (OReg 4) (TInt 8)];
+    term = TRet (TInt 8) (OReg 5) }] }
+
+let same_sign : flags = { no_flags with samesign = true }
+let _ = assert_norm (run (f_pcmp false false Ult no_flags) gep_mem orc0 1 (at_idx 1) == Ret (VInt (Some 1)))
+let _ = assert_norm (run (f_pcmp false false Ult no_flags) gep_mem orc0 1 (at_idx 2) == Ret (VInt (Some 0)))
+let _ = assert_norm (run (f_pcmp false false Eq no_flags) gep_mem orc0 1 (at_idx 2) == Ret (VInt (Some 1)))
+let _ = assert_norm (run (f_pcmp false false Ne no_flags) gep_mem orc0 1 (at_idx 0) == Ret (VInt (Some 1)))
+(* One past the end still compares. *)
+let _ = assert_norm (run (f_pcmp false false Uge no_flags) gep_mem orc0 1 (at_idx 4) == Ret (VInt (Some 1)))
+let _ = assert_norm (run (f_pcmp false false Ule no_flags) gep_mem orc0 1 (at_idx 4) == Ret (VInt (Some 0)))
+(* Two past the end: the address could have wrapped. *)
+let _ = assert_norm (run (f_pcmp false false Ult no_flags) gep_mem orc0 1 (at_idx 5) == Stuck)
+let _ = assert_norm (run (f_pcmp false false Eq no_flags) gep_mem orc0 1 (at_idx 5) == Stuck)
+let _ = assert_norm (run (f_pcmp false false Slt no_flags) gep_mem orc0 1 (at_idx 1) == Stuck)
+let _ = assert_norm (run (f_pcmp false false Ult same_sign) gep_mem orc0 1 (at_idx 1) == Stuck)
+(* A poison pointer gives a poison result. *)
+let _ = assert_norm (run (f_pcmp true true Ult no_flags) gep_mem orc0 1 (at_idx minus1) == Ret (VInt None))
+let _ = assert_norm (run (f_pcmp true false Ult no_flags) gep_mem orc0 1 (at_idx 5) == Ret (VInt None))
+
+(* bitcast ptr to i64 (certificates only) reads the offset; poison stays poison. *)
+let f_poff (inb:bool) : func = {
+  ret_range = None;
+  params = [TPtr; TInt 64];
+  blocks = [{
+    phis = [];
+    body = [IGepV 2 inb false (OReg 0) (TInt 64) (OReg 1);
+            IBitcast 3 TPtr (OReg 2) (TInt 64)];
+    term = TRet (TInt 64) (OReg 3) }] }
+
+let _ = assert_norm (run (f_poff true) gep_mem orc0 1 (at_idx 3) == Ret (VInt (Some 3)))
+let _ = assert_norm (run (f_poff false) gep_mem orc0 1 (at_idx 9) == Ret (VInt (Some 9)))
+let _ = assert_norm (run (f_poff true) gep_mem orc0 1 (at_idx 9) == Ret (VInt None))
+
 (* Multi-byte loads are little-endian; a vector bitcast keeps lane 0 low. *)
 let f_wide : func = {
   ret_range = None;

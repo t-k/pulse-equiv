@@ -699,8 +699,10 @@ static void parse_icmp(cur_t *cur, ins_t *ins) {
     unsupported(cur->line, "unsupported icmp predicate '%s'", pred);
   }
   ins->src_ty = parse_type(cur);
-  if (ins->src_ty.kind == TY_PTR) {
-    unsupported(cur->line, "icmp on pointers is not supported");
+  /* Pointers are offsets from the buffer's base; only comparisons whose result does not
+     depend on the base address are in the subset (PEquiv.Sem.cmp_ptr). */
+  if (ins->src_ty.kind == TY_PTR && (ins->samesign || ins->pred[0] == 's')) {
+    unsupported(cur->line, "signed or samesign icmp on pointers is not supported");
   }
   ins->a = parse_operand(cur, ins->src_ty);
   expect(cur, ",");
@@ -829,9 +831,6 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
 
 static void parse_phi(cur_t *cur, ins_t *ins) {
   ins->ty = parse_type(cur);
-  if (ins->ty.kind == TY_PTR) {
-    unsupported(cur->line, "phi of pointers is not supported");
-  }
   ins->incoming = arena_alloc(sizeof(opnd_t) * MAX_PHI_INCOMING);
   ins->incoming_label = arena_alloc(sizeof(char *) * MAX_PHI_INCOMING);
   do {
@@ -1122,8 +1121,12 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       if (known) {
         cur->pos++;
       } else if (accept(cur, "captures")) {
+        /* captures(address) lets the body observe the address only; the accepted subset
+           cannot store, return or pass a pointer, so no body breaks either form. */
         expect(cur, "(");
-        expect(cur, "none");
+        if (!accept(cur, "none") && !accept(cur, "address")) {
+          unsupported(cur->line, "unsupported captures component '%s'", peek(cur));
+        }
         expect(cur, ")");
       } else {
         unsupported(cur->line, "unsupported parameter attribute '%s'", peek(cur));
@@ -1862,6 +1865,9 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
   em->emitted[block] = true;
   for (int k = 0; k < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
+    if (ins->op == OP_ICMP && ins->src_ty.kind == TY_PTR) {
+      unsupported(ins->line, "icmp on pointers is only supported by the checked path (pequiv fstar)");
+    }
     switch (ins->op) {
     case OP_BITCAST:
       emit_def(em, ins, val(em, ins->a, ins->src_ty, ins->line), poi(em, ins->a));
@@ -1879,6 +1885,9 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
       define_value(em, ins->dst, ins->ty, pointer_operand(em, ins)->ptr_offset + ins->gep_offset, ins->line);
       break;
     case OP_PHI:
+      if (ins->ty.kind == TY_PTR) {
+        unsupported(ins->line, "a phi of pointers is only supported by the checked path (pequiv fstar)");
+      }
       emit_phi(em, ins, block);
       break;
     case OP_CTTZ:

@@ -11,6 +11,7 @@ module PEquiv.Sym.Instr
 open FStar.List.Tot
 open PEquiv.IR
 open PEquiv.Circuit
+open PEquiv.Circuit.Word
 open PEquiv.Sym.Scalar
 open PEquiv.Sym.Ops
 open PEquiv.Sym.Value
@@ -190,6 +191,55 @@ let cast_shape_ok (op:castop) (from into:ty) : bool =
    | _ -> lane_width from < lane_width into)
 
 (* `sz` is the size of the buffer in bytes, as 64 bits. *)
+(* A pointer comparison: the comparison of the offsets, and the guard that both are
+   poison-free only if they lie in [0, size] (S.cmp_ptr is stuck otherwise). *)
+let scmp_ptr (sz:list lit) (c:circuit) (p:pred) (fl:flags) (x y:sscalar) : circuit & sscalar & lit =
+  let (c1, r) = scmp p fl c x y in
+  let (c2, outx) = ult_word c1 sz x.bits in
+  let (c3, outy) = ult_word c2 sz y.bits in
+  let (c4, out) = mk_or c3 outx outy in
+  let (c5, pz) = mk_or c4 x.poison y.poison in
+  let (c6, g) = mk_or c5 pz (lnot out) in
+  (c6, r, g)
+
+#push-options "--z3rlimit 80 --fuel 1 --ifuel 1"
+let scmp_ptr_ok (asg:assignment) (m:S.memory) (sz:list lit) (c:circuit) (p:pred) (fl:flags) (x y:sscalar)
+  : Lemma (requires wfs c sz /\ length sz == 64 /\ bval asg c sz == length m /\
+                    sc_wf c 64 x /\ sc_wf c 64 y /\ S.ptr_pred_ok p fl)
+          (ensures (let (c', r, g) = scmp_ptr sz c p fl x y in
+                    ext c c' /\ sc_wf c' 1 r /\ wf c' g /\
+                    (lval asg c' g ==>
+                     S.cmp_ptr m p fl (sc_val asg c x) (sc_val asg c y) == S.Ok (S.VInt (sc_val asg c' r))))) =
+  scmp_ok asg p fl 64 c x y;
+  let (c1, r) = scmp p fl c x y in
+  ext_wfs c c1 sz; ext_bval asg c c1 sz;
+  ext_wfs c c1 x.bits; ext_bval asg c c1 x.bits;
+  ext_wfs c c1 y.bits; ext_bval asg c c1 y.bits;
+  ext_wf c c1 x.poison; ext_lval asg c c1 x.poison;
+  ext_wf c c1 y.poison; ext_lval asg c c1 y.poison;
+  ult_word_ok asg c1 sz x.bits;
+  let (c2, outx) = ult_word c1 sz x.bits in
+  ext_wfs c1 c2 sz; ext_bval asg c1 c2 sz;
+  ext_wfs c1 c2 y.bits; ext_bval asg c1 c2 y.bits;
+  ult_word_ok asg c2 sz y.bits;
+  let (c3, outy) = ult_word c2 sz y.bits in
+  ext_wf c2 c3 outx; ext_lval asg c2 c3 outx;
+  mk_or_ok asg c3 outx outy;
+  let (c4, out) = mk_or c3 outx outy in
+  ext_trans c c1 c2; ext_trans c c2 c3; ext_trans c c3 c4;
+  ext_wf c c4 x.poison; ext_lval asg c c4 x.poison;
+  ext_wf c c4 y.poison; ext_lval asg c c4 y.poison;
+  mk_or_ok asg c4 x.poison y.poison;
+  let (c5, pz) = mk_or c4 x.poison y.poison in
+  ext_wf c4 c5 out; ext_lval asg c4 c5 out;
+  lnot_ok asg c5 out;
+  mk_or_ok asg c5 pz (lnot out);
+  let (c6, g) = mk_or c5 pz (lnot out) in
+  ext_trans c c4 c5; ext_trans c c5 c6;
+  ext_trans c1 c2 c3; ext_trans c1 c3 c4; ext_trans c1 c4 c5; ext_trans c1 c5 c6;
+  ext_sc asg c1 c6 1 r
+#pop-options
+
 let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
   match i with
   | IBin dst op fl t a b ->
@@ -199,6 +249,14 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
        else (match smap2 (sbin op fl) c (slanes va) (slanes vb) with
              | None -> None
              | Some (c', rs) -> bind_result c' e k dst (srebuild t rs))
+     | _ -> None)
+  | ICmp dst p fl TPtr a b ->
+    (match seval_operand e TPtr a, seval_operand e TPtr b with
+     | Some (SPtr x), Some (SPtr y) ->
+       if length sz <> 64 || not (S.ptr_pred_ok p fl) then None
+       else
+         let (c', r, g) = scmp_ptr sz c p fl x y in
+         Some (SOk c' ((dst, SInt r) :: e) k g)
      | _ -> None)
   | ICmp dst p fl t a b ->
     (match seval_operand e t a, seval_operand e t b with
@@ -305,11 +363,21 @@ let sexec_bin_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:c
 
 let sexec_cmp_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (p:pred) (fl:flags) (t:ty) (a b:operand)
-  : Lemma (requires senv_ok c e)
+  : Lemma (requires senv_ok c e /\ size_ok asg c sz m)
           (ensures sres_spec asg m orc c e k (ICmp dst p fl t a b)
                              (sexec_instr sz c e k (ICmp dst p fl t a b))) =
   seval_operand_ok asg c e t a;
   seval_operand_ok asg c e t b;
+  if t = TPtr then begin
+    match seval_operand e TPtr a, seval_operand e TPtr b with
+    | Some (SPtr x), Some (SPtr y) ->
+      if length sz = 64 && S.ptr_pred_ok p fl then begin
+        scmp_ptr_ok asg m sz c p fl x y;
+        let (c', r, _) = scmp_ptr sz c p fl x y in
+        ext_senv asg c c' e
+      end
+    | _ -> ()
+  end else
   match seval_operand e t a, seval_operand e t b with
   | Some va, Some vb ->
     if t = TPtr then ()

@@ -310,6 +310,24 @@ let rec freeze_lanes (orc:oracle) (k:nat) (w:pos) (xs:list sval) : Tot (list sva
     let (r, k') = freeze_lanes orc (k + 1) w tl in
     ((match x with | Some v -> Some v | None -> Some (wrap w (orc k))) :: r, k')
 
+(* Pointer comparisons. A pointer is an offset from the buffer's base address B, and
+   the machine compares B + o1 with B + o2. For offsets in the buffer or one past its
+   end the unsigned order and equality of the addresses are those of the offsets,
+   because an allocated object does not wrap around the address space. Outside it
+   they could differ, and so could signed predicates for a buffer that crosses 2^63:
+   such comparisons are outside the subset. A poison operand gives poison. *)
+let ptr_pred_ok (p:pred) (fl:flags) : bool =
+  not fl.samesign && (match p with | Sgt | Sge | Slt | Sle -> false | _ -> true)
+
+let cmp_ptr (m:memory) (p:pred) (fl:flags) (x y:sval) : res value =
+  if not (ptr_pred_ok p fl) then Bad EStuck
+  else
+    match x, y with
+    | Some ox, Some oy ->
+      if ox <= length m && oy <= length m then Ok (VInt (cmp_scalar p fl ptr_bits ox oy))
+      else Bad EStuck
+    | _ -> Ok (VInt None)
+
 let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & nat) =
   match i with
   | IBin dst op fl t a b ->
@@ -319,6 +337,12 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let? (_, ys) = lanes_res t vb in
     let? r = rebuild t (map2 (lift2 (bin_scalar op fl w)) xs ys) in
     Ok ((dst, r) :: e, k)
+  | ICmp dst p fl TPtr a b ->
+    (match eval_operand e TPtr a, eval_operand e TPtr b with
+     | Ok (VPtr x), Ok (VPtr y) -> let? r = cmp_ptr m p fl x y in Ok ((dst, r) :: e, k)
+     | Bad err, _ -> Bad err
+     | _, Bad err -> Bad err
+     | _ -> Bad EStuck)
   | ICmp dst p fl t a b ->
     let? va = eval_operand e t a in
     let? vb = eval_operand e t b in
@@ -341,6 +365,14 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     else
       let? r = rebuild into (map (lift1 (cast_scalar op fl wf wt)) xs) in
       Ok ((dst, r) :: e, k)
+  (* Not LLVM IR: bitcast cannot take a pointer, and the translator refuses casts that
+     involve pointers. Span certificates use it to read a pointer's offset in the buffer,
+     which their invariants have no other way to see. *)
+  | IBitcast dst TPtr a (TInt 64) ->
+    (match eval_operand e TPtr a with
+     | Ok (VPtr x) -> Ok ((dst, VInt x) :: e, k)
+     | Ok _ -> Bad EStuck
+     | Bad err -> Bad err)
   | IBitcast dst from a into ->
     let? va = eval_operand e from a in
     let? (wf, xs) = lanes_res from va in

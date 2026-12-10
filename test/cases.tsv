@@ -136,3 +136,9 @@ const_edge_i128_max	test/fixtures/wide.ll:and_max128	test/fixtures/wide.ll:and_n
 malformed_const_i8_256	test/fixtures/wide.ll:const_i8_256	test/fixtures/wide.ll:add_255	16	Unsupported	does not fit in i8
 malformed_const_i8_neg129	test/fixtures/wide.ll:const_i8_neg129	test/fixtures/wide.ll:add_255	16	Unsupported	does not fit in i8
 malformed_const_i128_2pow128	test/fixtures/wide.ll:const_i128_2pow128	test/fixtures/wide.ll:and_max128	16	Unsupported	does not fit in i128
+captures_address_accepted	test/fixtures/unsupported.ll:five_captures_address	test/fixtures/unsupported.ll:ok	16	OracleEqual	-
+unsupported_captures_provenance	test/fixtures/unsupported.ll:five_captures_provenance	test/fixtures/unsupported.ll:ok	16	Unsupported	unsupported captures component 'provenance'
+unsupported_ptr_icmp_unchecked	test/fixtures/unsupported.ll:ptr_icmp	test/fixtures/unsupported.ll:ok	16	Unsupported	icmp on pointers is only supported by the checked path
+unsupported_ptr_icmp_signed	test/fixtures/unsupported.ll:ptr_icmp_signed	test/fixtures/unsupported.ll:ok	16	Unsupported	signed or samesign icmp on pointers
+unsupported_ptr_icmp_samesign	test/fixtures/unsupported.ll:ptr_icmp_samesign	test/fixtures/unsupported.ll:ok	16	Unsupported	signed or samesign icmp on pointers
+unsupported_ptr_phi_unchecked	test/fixtures/unsupported.ll:ptr_phi	test/fixtures/unsupported.ll:ok	16	Unsupported	a phi of pointers is only supported by the checked path

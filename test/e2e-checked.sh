@@ -22,6 +22,14 @@ for f in ptok_simd_ascii_alpha_run16 ptok_simd_ascii_lower_run16 ptok_simd_ascii
   add "$f sse2=scalar" "Equal (checked)" "$E/$f.sse2.ll" "$E/$f.scalar-x86.ll"
   add "$f neon=sse2" "Equal (checked)" "$E/$f.neon.ll" "$E/$f.sse2.ll"
 done
+# Pointer comparisons: within the buffer the offsets are compared (the miter folds to a
+# constant, so the formula is the empty clause and the driver writes the one-step proof);
+# past the end the comparison is outside the subset; an inbounds GEP past a 2-byte buffer
+# is poison.
+P="$ROOT/test/fixtures/ptrcmp.ll"
+add "ptr icmp within the buffer" "Equal (checked)" "$P" "$P" - near one 16
+add "ptr icmp past the end" "Refused (outside the checked fragment)" "$P" "$P" - far one 16
+add "ptr icmp, poison GEP" "NotEqual (replayed)" "$P" "$P" - near one 2
 g=ptok_simd_first_non_ascii16
 add "mutant zero-result" "NotEqual (replayed)" "$E/mutant-zero-result/neon.ll" "$E/$g.scalar.ll"
 add "mutant lane-shift" "NotEqual (replayed)" "$E/mutant-lane-shift/neon.ll" "$E/$g.scalar.ll"

@@ -270,3 +270,44 @@ define i32 @gep_nuw_only(ptr %0) {
 define internal fastcc i32 @fast_five(ptr %0) unnamed_addr {
   ret i32 5
 }
+
+define i32 @five_captures_address(ptr noundef readonly captures(address) %0) {
+  ret i32 5
+}
+
+define i32 @five_captures_provenance(ptr captures(provenance) %0) {
+  ret i32 5
+}
+
+; Pointer comparisons and pointer phis are in the checked path only.
+define i32 @ptr_icmp(ptr %0) {
+  %2 = getelementptr inbounds i8, ptr %0, i64 1
+  %3 = icmp ult ptr %0, %2
+  %4 = zext i1 %3 to i32
+  ret i32 %4
+}
+
+define i32 @ptr_icmp_signed(ptr %0) {
+  %2 = getelementptr inbounds i8, ptr %0, i64 1
+  %3 = icmp slt ptr %0, %2
+  %4 = zext i1 %3 to i32
+  ret i32 %4
+}
+
+define i32 @ptr_icmp_samesign(ptr %0) {
+  %2 = getelementptr inbounds i8, ptr %0, i64 1
+  %3 = icmp samesign ult ptr %0, %2
+  %4 = zext i1 %3 to i32
+  ret i32 %4
+}
+
+define i32 @ptr_phi(ptr %0) {
+  %2 = getelementptr inbounds i8, ptr %0, i64 1
+  br label %3
+
+3:
+  %4 = phi ptr [ %2, %1 ]
+  %5 = load i8, ptr %4, align 1
+  %6 = zext i8 %5 to i32
+  ret i32 %6
+}

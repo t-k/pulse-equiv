@@ -370,6 +370,11 @@ let sload_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (v:view)
 (* ---- bitcast ---- *)
 
 let sbitcast (c:circuit) (e:senv) (k:nat) (dst:nat) (from:ty) (a:operand) (into:ty) : option sres =
+  if from = TPtr && into = TInt 64 then
+    (match seval_operand e TPtr a with
+     | Some (SPtr x) -> Some (SOk c ((dst, SInt x) :: e) k (LConst true))
+     | _ -> None)
+  else
   match seval_operand e from a with
   | Some va ->
     if from = TPtr || into = TPtr || S.total_bits from <> S.total_bits into then None
@@ -384,6 +389,8 @@ let sbitcast_ok (asg:assignment) (m:S.memory) (orc:S.oracle)
   : Lemma (requires senv_ok c e)
           (ensures sres_spec asg m orc c e k (IBitcast dst from a into) (sbitcast c e k dst from a into)) =
   seval_operand_ok asg c e from a;
+  if from = TPtr && into = TInt 64 then ()
+  else
   match seval_operand e from a with
   | Some va ->
     if from = TPtr || into = TPtr || S.total_bits from <> S.total_bits into then ()
