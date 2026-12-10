@@ -1,0 +1,11 @@
+OBJ	STORE	SOFF	LOAD	LOFF	INIT	LIFE	REL
+i64	i64	zero	i64	same	none	none	same
+q4	i64	var	i64	same	zero	marked	same
+i64	i8	zero	i64	same	none	none	same
+a16	i64	four	i64	same	zero	none	same
+w4	i32	var	i32	zero	zero	end_before_load	same
+q4	i64	past	i8	same	zero	none	same
+i64	i32	four	i32	zero	zero	none	off
+w4	v2i32	zero	i32	same	none	marked	same
+a16	i8	var	i8	same	none	none	same
+w4	i32	var	i32	same	none	none	same

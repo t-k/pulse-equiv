@@ -418,6 +418,40 @@ let rec eval_tables (e:env) (ts:list operand) : res (list sval) =
     let? rest = eval_tables e tl in
     Ok (xs @ rest)
 
+(* ---- local objects (alloca) ---- *)
+
+(* The state of a local object (PEquiv.IR.IAlloca): lane 0 is 1 while it is alive, 0 while it is
+   dead; then its bytes, poison when uninitialized. Giving life (llvm.lifetime.start) or taking it
+   (llvm.lifetime.end) leaves every byte poison: after the start the object holds an uninitialized
+   value, and a load from a dead object gives poison (LangRef). A store to a dead object is
+   undefined. *)
+let fresh_cell (alive:bool) (size:nat) : value =
+  VVec (Some (if alive then 1 else 0) :: replicate size None)
+
+(* Whether the object of cell is alive, and its bytes. *)
+let slot_state (e:env) (cell:nat) : res (bool & list sval) =
+  match assoc cell e with
+  | Some (VVec (fl :: bytes)) -> Ok (fl = Some 1, bytes)
+  | _ -> Bad EStuck
+
+(* A slot pointer: the offset into its object, an i64. *)
+let slot_ptr (e:env) (p:operand) : res sval =
+  match eval_operand e (TInt 64) p with
+  | Ok (VInt x) -> Ok x
+  | Ok _ -> Bad EStuck
+  | Bad err -> Bad err
+
+(* The bytes a store of v at type t writes, least significant first: a byte holding a poison bit
+   is poison. *)
+let slot_bytes (t:ty) (v:value) : res (list sval) =
+  let? (w, xs) = lanes_res t v in
+  let bits = total_bits t in
+  if bits % 8 <> 0 then Bad EStuck else Ok (chunks 8 (bits / 8) (lanes_bits w xs))
+
+(* bytes with ys written from offset o. *)
+let store_at (bytes:list sval) (o:nat) (ys:list sval) : list sval =
+  take o bytes @ ys @ drop (o + length ys) bytes
+
 (* ---- instructions ---- *)
 
 (* The result of moving a pointer from offset o to offset r, or poison. A
@@ -636,6 +670,45 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
         | _, Bad err -> Bad err
         | _ -> Bad EStuck)
      | _ -> Bad EStuck)
+  | IAlloca dst cell size live ->
+    Ok ((dst, VInt (Some 0)) :: (cell, fresh_cell live size) :: e, k)
+  | ILife cell start ->
+    let? (_, bytes) = slot_state e cell in
+    Ok ((cell, fresh_cell start (length bytes)) :: e, k)
+  (* The bounds of inbounds are those of the object, alive or dead. *)
+  | ISlotGep dst cell inbounds nuw p it idx ->
+    let? (_, bytes) = slot_state e cell in
+    let? x = slot_ptr e p in
+    let? vi = eval_operand e it idx in
+    (match x, it, vi with
+     | None, TInt _, VInt _ -> Ok ((dst, VInt None) :: e, k)
+     | Some _, TInt _, VInt None -> Ok ((dst, VInt None) :: e, k)
+     | Some o, TInt w, VInt (Some i) ->
+       Ok ((dst, VInt (gep_off (length bytes) inbounds nuw o (o + to_signed w i))) :: e, k)
+     | _ -> Bad EStuck)
+  | ISlotLoad dst cell t p lg ->
+    let? (_, bytes) = slot_state e cell in
+    let? x = slot_ptr e p in
+    let bits = total_bits t in
+    if t = TPtr || bits % 8 <> 0 then Bad EStuck
+    else
+      (match x with
+       | None -> Bad EUB
+       | Some off ->
+         if off % pow2 lg <> 0 || off + bits / 8 > length bytes then Bad EUB
+         else
+           let? r = unflatten t (lanes_bits 8 (take (bits / 8) (drop off bytes))) in
+           Ok ((dst, r) :: e, k))
+  | IStore cell t a p lg ->
+    let? (alive, bytes) = slot_state e cell in
+    let? x = slot_ptr e p in
+    let? va = eval_operand e t a in
+    let? ys = slot_bytes t va in
+    (match x with
+     | None -> Bad EUB
+     | Some off ->
+       if not alive || off % pow2 lg <> 0 || off + length ys > length bytes then Bad EUB
+       else Ok ((cell, VVec (Some 1 :: store_at bytes off ys)) :: e, k))
 
 let rec exec_body (m:memory) (orc:oracle) (e:env) (k:nat) (is:list instr) : Tot (res (env & nat)) (decreases is) =
   match is with

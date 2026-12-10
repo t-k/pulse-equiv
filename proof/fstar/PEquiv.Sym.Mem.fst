@@ -17,6 +17,7 @@ open PEquiv.Sym.Value
 open PEquiv.Sym.Lanes
 open PEquiv.Sym.Bits
 open PEquiv.Sym.Instr
+open PEquiv.Sym.Slot
 module S = PEquiv.Sem
 
 (* ---- symbolic memory ---- *)
@@ -540,6 +541,7 @@ let sstep (fvk:nat -> nat -> nat) (v:view) (c:circuit) (e:senv) (k:nat) (i:instr
   | ILoad dst t p lg -> sload v c e k dst t p lg
   | IBitcast dst from a into -> sbitcast c e k dst from a into
   | IFreeze dst t a -> sfreeze fvk c e k dst t a
+  | IAlloca _ _ _ _ | ILife _ _ | ISlotGep _ _ _ _ _ _ _ | ISlotLoad _ _ _ _ _ | IStore _ _ _ _ _ -> sslot c e k i
   | _ -> sexec_instr v.size c e k i
 
 let sstep_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat) (v:view)
@@ -550,4 +552,5 @@ let sstep_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat
   | ILoad dst t p lg -> sload_ok asg m orc v c e k dst t p lg
   | IBitcast dst from a into -> sbitcast_ok asg m orc c e k dst from a into
   | IFreeze dst t a -> sfreeze_ok asg m orc fvk c e k dst t a
+  | IAlloca _ _ _ _ | ILife _ _ | ISlotGep _ _ _ _ _ _ _ | ISlotLoad _ _ _ _ _ | IStore _ _ _ _ _ -> sslot_ok asg m orc c e k i
   | _ -> sexec_instr_ok asg m orc v.size c e k i

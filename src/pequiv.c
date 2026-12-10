@@ -36,7 +36,8 @@ enum {
   MAX_SWITCH_CASES = 256,
   MAX_SCALAR_BITS = 128,
   MAX_LANES = 64,
-  MAX_CONTRACT_BYTES = 4096
+  MAX_CONTRACT_BYTES = 4096,
+  MAX_SLOT_BYTES = 1024
 };
 
 /* ---------- arena: every allocation is released at exit, on success and on error ---------- */
@@ -234,6 +235,9 @@ typedef enum {
   OP_CRC,  /* llvm.aarch64.crc32[c]{b,h,w,x}, llvm.x86.sse42.crc32.*: a of type ty, b of type src_ty */
   OP_DIV,  /* udiv, sdiv, urem, srem (div_signed, div_rem; exact) on scalar integers */
   OP_TBL,  /* llvm.aarch64.neon.tbl1..tbl4: tables tbl[0..tbl_count) of <16 x i8>, index a of type ty */
+  OP_ALLOCA, /* a local object of alloca_size bytes aligned to 2^load_lg (checked path only) */
+  OP_STORE,  /* store of a (type ty) through the pointer b, align 2^load_lg; no dst */
+  OP_LIFE,   /* llvm.lifetime.start (life_start) or .end on the pointer a, life_size bytes; no dst */
   OP_FREEZE,
   OP_BR,
   OP_CONDBR,
@@ -274,7 +278,14 @@ typedef struct {
   uint32_t gep_shift; /* log2 of the element size of a variable index */
   bool inbounds;
   bool nusw;
-  uint32_t load_lg; /* log2 of the alignment of a load */
+  uint32_t load_lg; /* log2 of the alignment of a load, a store or an alloca */
+  uint32_t alloca_size; /* bytes of an alloca */
+  bool alloca_live;     /* the alloca has no llvm.lifetime.start, so it is alive from the start */
+  bool life_start;
+  uint64_t life_size;
+  /* The local object a pointer addresses: the index of its alloca in fn->ins plus 1, or 0 for the
+     input buffer (resolve_slots). On a load or a store, the object accessed. */
+  int slot1;
   opnd_t tbl[4];
   int tbl_count;
   int incoming_count;
@@ -1296,11 +1307,103 @@ static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t re
   ins->target_false = parse_label_ref(cur);
 }
 
+static uint32_t parse_align_lg(cur_t *cur, const char *what) {
+  expect(cur, ",");
+  expect(cur, "align");
+  uint32_t align = parse_small(cur, "an alignment");
+  if (align == 0 || (align & (align - 1)) != 0 || align > 16) {
+    unsupported(cur->line, "%s with align %u; only powers of two up to 16 are supported", what, align);
+  }
+  uint32_t lg = 0;
+  while ((1U << lg) < align) {
+    lg++;
+  }
+  return lg;
+}
+
+/* alloca iN or [n x iN], with N in 8 .. 128 (no padding, so the size is n * N / 8), up to
+   MAX_SLOT_BYTES. The checked path keeps the object's state in a register (PEquiv.IR.IAlloca). */
+static void parse_alloca(cur_t *cur, ins_t *ins) {
+  uint32_t count = 1;
+  bool array = accept(cur, "[");
+  if (array) {
+    count = parse_small(cur, "an array length");
+    expect(cur, "x");
+  }
+  ty_t elem = parse_type(cur);
+  if (elem.kind != TY_INT ||
+      (elem.bits != 8 && elem.bits != 16 && elem.bits != 32 && elem.bits != 64 && elem.bits != 128)) {
+    unsupported(cur->line, "alloca of element type %s is not supported", ty_name(elem));
+  }
+  if (array) {
+    expect(cur, "]");
+  }
+  if (count == 0 || count > MAX_SLOT_BYTES / (elem.bits / 8)) {
+    unsupported(cur->line, "alloca of %u elements is not supported (at most %d bytes)", count, MAX_SLOT_BYTES);
+  }
+  ins->alloca_size = count * (elem.bits / 8);
+  ins->load_lg = parse_align_lg(cur, "alloca");
+  ins->ty = (ty_t){TY_PTR, 1, 0};
+}
+
+/* store <ty> <value>, ptr <p>, align N. Only into a local object (resolve_slots). */
+static void parse_store(cur_t *cur, ins_t *ins) {
+  if (strcmp(peek(cur), "volatile") == 0 || strcmp(peek(cur), "atomic") == 0) {
+    unsupported(cur->line, "%s store is not supported", peek(cur));
+  }
+  ins->ty = parse_type(cur);
+  if (ins->ty.kind == TY_PTR || ins->ty.bits % 8 != 0) {
+    unsupported(cur->line, "store of type %s is not supported", ty_name(ins->ty));
+  }
+  ins->a = parse_operand(cur, ins->ty);
+  ty_t ptr_ty = {TY_PTR, 1, 0};
+  expect(cur, ",");
+  expect(cur, "ptr");
+  ins->b = parse_operand(cur, ptr_ty);
+  ins->load_lg = parse_align_lg(cur, "store");
+}
+
+/* call void @llvm.lifetime.{start,end}.p0(i64 <size>, ptr [nonnull] <p>) */
+static void parse_lifetime(cur_t *cur, ins_t *ins) {
+  expect(cur, "void");
+  const char *callee = next_tok(cur);
+  if (strcmp(callee, "@llvm.lifetime.start.p0") == 0) {
+    ins->life_start = true;
+  } else if (strcmp(callee, "@llvm.lifetime.end.p0") != 0) {
+    unsupported(cur->line, "call to '%s' is not supported", callee);
+  }
+  expect(cur, "(");
+  expect(cur, "i64");
+  if (peek(cur)[0] == '-') {
+    unsupported(cur->line, "a lifetime marker of unknown size is not supported");
+  }
+  ins->life_size = (uint64_t)parse_int_const(cur, 64);
+  expect(cur, ",");
+  expect(cur, "ptr");
+  (void)accept(cur, "nonnull");
+  ty_t ptr_ty = {TY_PTR, 1, 0};
+  ins->a = parse_operand(cur, ptr_ty);
+  expect(cur, ")");
+  ins->op = OP_LIFE;
+}
+
 static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
   ins->line = cur->line;
   const char *first = next_tok(cur);
   if (strcmp(first, "ret") == 0 || strcmp(first, "br") == 0 || strcmp(first, "switch") == 0) {
     parse_terminator(cur, ins, first, ret_ty);
+    parse_trailer(cur);
+    return;
+  }
+  if (strcmp(first, "store") == 0) {
+    ins->op = OP_STORE;
+    parse_store(cur, ins);
+    parse_trailer(cur);
+    return;
+  }
+  if (strcmp(first, "call") == 0 || ((strcmp(first, "tail") == 0 || strcmp(first, "notail") == 0) &&
+                                     accept(cur, "call"))) {
+    parse_lifetime(cur, ins);
     parse_trailer(cur);
     return;
   }
@@ -1346,6 +1449,9 @@ static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
       unsupported(cur->line, "freeze of a pointer is not supported");
     }
     ins->a = parse_operand(cur, ins->ty);
+  } else if (strcmp(opcode, "alloca") == 0) {
+    ins->op = OP_ALLOCA;
+    parse_alloca(cur, ins);
   } else if (strcmp(opcode, "call") == 0) {
     parse_call(cur, ins);
   } else {
@@ -1436,6 +1542,8 @@ static const char *entry_label(const fn_t *fn) {
   }
   return fmt_text("%d", unnamed);
 }
+
+static void resolve_slots(fn_t *fn);
 
 static fn_t *parse_module(const char *path, const char *fn_name) {
   g_file = path;
@@ -1561,7 +1669,136 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
   if (!little_endian) {
     unsupported(0, "big-endian datalayout is not supported");
   }
+  resolve_slots(fn);
   return fn;
+}
+
+/* ---------- local objects ----------
+ *
+ * Which object each pointer addresses is decided here, statically: an alloca addresses its own
+ * object, a getelementptr the object of its base, anything else (parameters, loads of pointers are
+ * refused elsewhere) the input buffer. Pointers to a local object become 64-bit offsets in the F*
+ * IR (PEquiv.IR.IAlloca), so they may reach only a getelementptr base, the pointer of a load or a
+ * store, and llvm.lifetime; every other use is refused. The SMT path refuses local objects.
+ */
+
+static int slot_of(const fn_t *fn, const char *name) {
+  if (name == NULL) {
+    return 0;
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].dst != NULL && strcmp(fn->ins[i].dst, name) == 0) {
+      return fn->ins[i].op == OP_ALLOCA ? i + 1 : fn->ins[i].op == OP_GEP ? fn->ins[i].slot1 : 0;
+    }
+  }
+  return 0;
+}
+
+static void resolve_slots(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    any = any || fn->ins[i].op == OP_ALLOCA;
+  }
+  if (!any) {
+    for (int i = 0; i < fn->ins_count; i++) {
+      if (fn->ins[i].op == OP_STORE) {
+        unsupported(fn->ins[i].line, "a store into the input buffer is not supported (only into a local object)");
+      }
+      if (fn->ins[i].op == OP_LIFE) {
+        unsupported(fn->ins[i].line, "a lifetime marker must name an alloca itself");
+      }
+    }
+    return;
+  }
+  /* A getelementptr may come before its base in the file (blocks out of order), so repeat until
+     nothing changes; a chain of n getelementptrs settles within n rounds. */
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (int i = 0; i < fn->ins_count; i++) {
+      ins_t *ins = &fn->ins[i];
+      int slot = ins->op == OP_ALLOCA ? i + 1
+                 : ins->op == OP_GEP || ins->op == OP_LOAD || ins->op == OP_LIFE ? slot_of(fn, ins->a.ref)
+                 : ins->op == OP_STORE ? slot_of(fn, ins->b.ref)
+                                       : 0;
+      if (slot != ins->slot1) {
+        ins->slot1 = slot;
+        changed = true;
+      }
+    }
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    ins_t *ins = &fn->ins[i];
+    if (ins->op == OP_ALLOCA) {
+      if (i >= fn->blocks[0].count) {
+        unsupported(ins->line, "an alloca outside the entry block is not supported");
+      }
+      ins->alloca_live = true;
+    }
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    ins_t *ins = &fn->ins[i];
+    if (ins->op == OP_STORE && ins->slot1 == 0) {
+      unsupported(ins->line, "a store into the input buffer is not supported (only into a local object)");
+    }
+    if (ins->op == OP_LIFE) {
+      const ins_t *obj = ins->slot1 ? &fn->ins[ins->slot1 - 1] : NULL;
+      if (obj == NULL || strcmp(obj->dst, ins->a.ref) != 0) {
+        unsupported(ins->line, "a lifetime marker must name an alloca itself");
+      }
+      if (ins->life_size != obj->alloca_size) {
+        unsupported(ins->line, "a lifetime marker of %llu bytes on an object of %u bytes is not supported",
+                    (unsigned long long)ins->life_size, obj->alloca_size);
+      }
+      if (ins->life_start) {
+        fn->ins[ins->slot1 - 1].alloca_live = false; /* initially dead (LangRef) */
+      }
+    }
+    if ((ins->op == OP_LOAD || ins->op == OP_STORE) && ins->slot1 &&
+        ins->load_lg > fn->ins[ins->slot1 - 1].load_lg) {
+      /* The object is placed at a multiple of its own alignment only; a stronger promise would
+         depend on where it lands. */
+      unsupported(ins->line, "an access with align %u to an object with align %u is not supported",
+                  1U << ins->load_lg, 1U << fn->ins[ins->slot1 - 1].load_lg);
+    }
+    /* Every other use of a pointer to a local object. */
+    const opnd_t *uses[4 + MAX_PHI_INCOMING];
+    int n = 0;
+    switch (ins->op) {
+    case OP_ALLOCA:
+    case OP_LIFE:
+      break;
+    case OP_GEP:
+      uses[n++] = &ins->b;
+      break;
+    case OP_LOAD:
+      break;
+    case OP_STORE:
+      uses[n++] = &ins->a;
+      break;
+    case OP_PHI:
+      for (int k = 0; k < ins->incoming_count; k++) {
+        uses[n++] = &ins->incoming[k];
+      }
+      break;
+    case OP_TBL:
+      for (int k = 0; k < ins->tbl_count; k++) {
+        uses[n++] = &ins->tbl[k];
+      }
+      uses[n++] = &ins->a;
+      break;
+    default:
+      uses[n++] = &ins->a;
+      uses[n++] = &ins->b;
+      uses[n++] = &ins->c;
+      break;
+    }
+    for (int k = 0; k < n; k++) {
+      if (slot_of(fn, uses[k]->ref) != 0) {
+        unsupported(ins->line, "a pointer to a local object may only be used by getelementptr, load, store and "
+                               "llvm.lifetime (found a use of '%s')", uses[k]->ref);
+      }
+    }
+  }
 }
 
 /* ---------- control-flow order ---------- */
@@ -2291,6 +2528,9 @@ static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reac
     if (ins->op == OP_ICMP && ins->src_ty.kind == TY_PTR) {
       unsupported(ins->line, "icmp on pointers is only supported by the checked path (pequiv fstar)");
     }
+    if (ins->op == OP_ALLOCA || ins->op == OP_STORE || ins->op == OP_LIFE || ins->slot1 != 0) {
+      unsupported(ins->line, "local objects (alloca, store) are only supported by the checked path (pequiv fstar)");
+    }
     switch (ins->op) {
     case OP_BITCAST:
       emit_def(em, ins, val(em, ins->a, ins->src_ty, ins->line), poi(em, ins->a));
@@ -2517,8 +2757,39 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   static const char *const binop[] = {"Add",  "Sub",  "Mul",  "And",     "Or",      "Xor",     "Shl",    "LShr",
                                       "AShr", "UMax", "UMin", "SMax",    "SMin",    "UAddSat", "USubSat", "SAddSat",
                                       "SSubSat"};
-  int dst = dump_reg(d, ins->dst, ins->line);
+  int dst = ins->dst != NULL ? dump_reg(d, ins->dst, ins->line) : 0;
   ty_t ptr_ty = {TY_PTR, 1, 0};
+  ty_t i64 = {TY_INT, 1, 64};
+  int cell = d->reg_count + ins->slot1 - 1; /* the register of a local object's state */
+  if (ins->op == OP_ALLOCA) {
+    sb_add(d->out, "IAlloca %d %d %u %s", dst, cell, ins->alloca_size, ins->alloca_live ? "true" : "false");
+    return;
+  }
+  if (ins->op == OP_LIFE) {
+    sb_add(d->out, "ILife %d %s", cell, ins->life_start ? "true" : "false");
+    return;
+  }
+  if (ins->op == OP_STORE) {
+    sb_add(d->out, "IStore %d %s %s %s %u", cell, dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line),
+           dump_opnd(d, ins->b, i64, ins->line), ins->load_lg);
+    return;
+  }
+  if (ins->op == OP_LOAD && ins->slot1 != 0) {
+    sb_add(d->out, "ISlotLoad %d %d %s %s %u", dst, cell, dump_ty(ins->ty), dump_opnd(d, ins->a, i64, ins->line),
+           ins->load_lg);
+    return;
+  }
+  if (ins->op == OP_GEP && ins->slot1 != 0) {
+    if (ins->gep_var) {
+      sb_add(d->out, "ISlotGep %d %d %s %s %s %s %s", dst, cell, ins->inbounds ? "true" : "false",
+             ins->nuw ? "true" : "false", dump_opnd(d, ins->a, i64, ins->line), dump_ty(ins->src_ty),
+             dump_opnd(d, ins->b, ins->src_ty, ins->line));
+    } else {
+      sb_add(d->out, "ISlotGep %d %d %s %s %s (TInt 64) (OInt %llu)", dst, cell, ins->inbounds ? "true" : "false",
+             ins->nuw ? "true" : "false", dump_opnd(d, ins->a, i64, ins->line), (unsigned long long)ins->gep_offset);
+    }
+    return;
+  }
   switch (ins->op) {
   case OP_ICMP:
     sb_add(d->out, "ICmp %d %s %s %s %s %s", dst, dump_pred(ins->pred), dump_flags(ins), dump_ty(ins->src_ty),
@@ -2750,8 +3021,49 @@ static int tok_pred(const char *pred) {
 
 static void tok_body_instr(const dump_t *d, const ins_t *ins) {
   sb_t *out = d->out;
-  int dst = dump_reg(d, ins->dst, ins->line);
+  int dst = ins->dst != NULL ? dump_reg(d, ins->dst, ins->line) : 0;
   ty_t ptr_ty = {TY_PTR, 1, 0};
+  ty_t i64 = {TY_INT, 1, 64};
+  int cell = d->reg_count + ins->slot1 - 1; /* the register of a local object's state */
+  if (ins->op == OP_ALLOCA) {
+    sb_add(out, " 18 %d %d %u", dst, cell, ins->alloca_size);
+    tok_bool(out, ins->alloca_live);
+    return;
+  }
+  if (ins->op == OP_LIFE) {
+    sb_add(out, " 19 %d", cell);
+    tok_bool(out, ins->life_start);
+    return;
+  }
+  if (ins->op == OP_STORE) {
+    sb_add(out, " 22 %d", cell);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, ins->ty, ins->line);
+    tok_opnd(d, ins->b, i64, ins->line);
+    sb_add(out, " %u", ins->load_lg);
+    return;
+  }
+  if (ins->op == OP_LOAD && ins->slot1 != 0) {
+    sb_add(out, " 21 %d %d", dst, cell);
+    tok_ty(out, ins->ty);
+    tok_opnd(d, ins->a, i64, ins->line);
+    sb_add(out, " %u", ins->load_lg);
+    return;
+  }
+  if (ins->op == OP_GEP && ins->slot1 != 0) {
+    sb_add(out, " 20 %d %d", dst, cell);
+    tok_bool(out, ins->inbounds);
+    tok_bool(out, ins->nuw);
+    tok_opnd(d, ins->a, i64, ins->line);
+    if (ins->gep_var) {
+      tok_ty(out, ins->src_ty);
+      tok_opnd(d, ins->b, ins->src_ty, ins->line);
+    } else {
+      tok_ty(out, i64);
+      sb_add(out, " 1 %llu", (unsigned long long)ins->gep_offset);
+    }
+    return;
+  }
   switch (ins->op) {
   case OP_ICMP:
     sb_add(out, " 1 %d %d", dst, tok_pred(ins->pred));

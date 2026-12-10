@@ -1,0 +1,15 @@
+# Local objects on the checked path (test/gen-slot-case.py): a store into an alloca and a load back.
+# OBJ: i64 (8 bytes, align 8), a16 ([16 x i8], align 16), w4 ([4 x i32], align 4), q4 ([4 x i64],
+# align 8). STORE of x: i8, i32, i64 (truncated) or v2i32 (bitcast). SOFF of the store: zero,
+# four, var ((b & 1) times the store size), past (one byte too far). LOAD: i8, i32, i64. LOFF:
+# same as the store, or zero. INIT zero clears the object first. LIFE: none, marked (start ... end),
+# store_before_start, end_before_load. REL: same, off (B writes byte 0 of x xor 1).
+# Weights favour the values under which A can be defined, so that both verdicts are common.
+OBJ:   i64, a16, w4, q4
+STORE: i8, i32, i64, v2i32
+SOFF:  zero (2), four (2), var (3), past
+LOAD:  i8, i32, i64
+LOFF:  same, zero
+INIT:  none, zero (3)
+LIFE:  none (3), marked (3), store_before_start, end_before_load
+REL:   same (4), off

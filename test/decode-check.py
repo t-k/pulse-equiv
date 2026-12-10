@@ -71,7 +71,12 @@ let forms : func = {
         ICrc 19 2197175160 (TInt 32) (OReg 0) (TInt 8) (OReg 3) 8;
         IDiv 20 true false true (TInt 8) (OReg 0) (OInt 3);
         IRange 21 (TInt 8) (OReg 0) (Some (1, 9));
-        ITbl 22 (TVec 16 8) [OReg 1; OVec [1; 2]] (OReg 3)];
+        ITbl 22 (TVec 16 8) [OReg 1; OVec [1; 2]] (OReg 3);
+        IAlloca 23 30 16 false;
+        ILife 30 true;
+        ISlotGep 24 30 true false (OReg 23) (TInt 8) (OReg 0);
+        IStore 30 (TInt 16) (OInt 5) (OReg 24) 1;
+        ISlotLoad 25 30 (TInt 16) (OReg 24) 1];
       term = TSwitch 8 (OReg 0) 1 [(2, 1); (5, 2)] };
     { phis = [{ phi_dst = 18; phi_ty = TInt 8; phi_in = [(0, OReg 3); (0, OInt 9)] }];
       body = [];
@@ -84,7 +89,7 @@ let forms_tokens : list nat = [
   1; 1; 5;
   4;
   0;
-  19;
+  24;
   0; 3; 2; 1; 1; 1; 1; 1; 1; 0; 8; 0; 0; 1; 7;
   1; 4; 9; 0; 0; 0; 0; 0; 0; 0; 8; 0; 3; 3;
   2; 5; 2; 1; 0; 0; 0; 0; 0; 0; 8; 0; 3; 0; 4;
@@ -104,6 +109,11 @@ let forms_tokens : list nat = [
   15; 20; 1; 0; 1; 0; 8; 0; 0; 1; 3;
   16; 21; 0; 8; 0; 0; 1; 1; 9;
   17; 22; 1; 16; 8; 2; 0; 1; 2; 2; 1; 2; 0; 3;
+  18; 23; 30; 16; 0;
+  19; 30; 1;
+  20; 24; 30; 1; 0; 0; 23; 0; 8; 0; 0;
+  22; 30; 0; 16; 1; 5; 0; 24; 1;
+  21; 25; 30; 0; 16; 0; 24; 1;
   3; 8; 0; 0; 1; 2; 2; 1; 5; 2;
   1; 18; 0; 8; 2; 0; 0; 3; 0; 1; 9;
   0;
@@ -132,7 +142,12 @@ let _ = assert_norm (D.operand_ 1 [4] = None)
 let _ = assert_norm (D.operand_ 1 [3] = Some (OPoison, []))
 let _ = assert_norm (D.operand_ 1 [2; 2; 5] = None)
 let _ = assert_norm (D.range_ [2] = None)
-let _ = assert_norm (D.instr_ 5 [18; 0] = None)
+let _ = assert_norm (D.instr_ 5 [23; 0] = None)
+let _ = assert_norm (D.instr_ 5 [18; 23; 30; 16; 2] = None)
+let _ = assert_norm (D.instr_ 5 [19; 30; 2] = None)
+let _ = assert_norm (D.instr_ 5 [20; 24; 30; 1; 0; 0; 23; 3; 8; 0; 0] = None)
+let _ = assert_norm (D.instr_ 5 [21; 25; 30; 0; 16; 0; 24] = None)
+let _ = assert_norm (D.instr_ 5 [22; 30; 0; 16; 1; 5; 0; 24] = None)
 let _ = assert_norm (D.instr_ 5 [17; 0; 1; 16; 8; 2; 0; 1; 0; 3] = None)
 let _ = assert_norm (D.instr_ 5 [17; 0; 1; 16; 8; 1; 4; 0; 3] = None)
 let _ = assert_norm (D.instr_ 5 [16; 0; 0; 8; 0; 0; 2] = None)

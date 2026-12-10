@@ -499,8 +499,9 @@ fi
 # fireemu-fstar's ASCII character classes in femu_re2 (verify_re2_cel_equiv.smt2 parts 1 and 2):
 # femu_re2_bitset256_test and cp_in_range_folded under (?i), through test/specs/fireemu-re2-class-impl.c,
 # against test/specs/fireemu-re2-class.c. Compared on the checked path (test/e2e-checked.sh): the
-# lookup indexes the words with a variable. Mutants: the bit within the word taken mod 32, and the
-# ASCII upper case missing 'z'.
+# lookup indexes the words with a variable, and femu_re2_bitset256_set writes a local copy of them.
+# Mutants: the bit within the word taken mod 32 (lookup and set), the ASCII upper case missing 'z',
+# and set with xor instead of or, and with the bit shifted one place too far.
 fe_re2=$fe_native/re2
 if [ -f "$fe_re2/femu_re2.c" ]; then
   krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
@@ -519,6 +520,9 @@ if [ -f "$fe_re2/femu_re2.c" ]; then
       "${re2_inc[@]}" -o "$work/scalar/$1/re2class_impl.arm64.ll"
   }
   re2_mut mutant-re2-bit32 femu_re2.h 's/uint32_t bit = \(uint32_t\)b % 64U;\n  return \(\(words\[idx\]/uint32_t bit = (uint32_t)b % 32U;\n  return ((words[idx]/'
+  re2_mut mutant-re2-set-bit32 femu_re2.h 's/uint32_t bit = \(uint32_t\)b % 64U;\n  words\[idx\] = /uint32_t bit = (uint32_t)b % 32U;\n  words[idx] = /'
+  re2_mut mutant-re2-set-xor femu_re2.h 's/words\[idx\] = words\[idx\] \| \(1ULL << bit\);/words[idx] = words[idx] ^ (1ULL << bit);/'
+  re2_mut mutant-re2-set-shift femu_re2.h 's/words\[idx\] = words\[idx\] \| \(1ULL << bit\);/words[idx] = words[idx] | (1ULL << (bit + 1U));/'
   re2_mut mutant-re2-upper-z femu_re2.c "s/return \(cp >= 'a' && cp <= 'z'\) \? \(cp - 32U\) : cp;/return (cp >= 'a' \&\& cp < 'z') ? (cp - 32U) : cp;/"
   for t in "$arm" "$x86"; do
     tag=${t%%-*}

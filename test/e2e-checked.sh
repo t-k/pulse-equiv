@@ -295,6 +295,16 @@ if [ -f "$S/re2class_impl.arm64.ll" ]; then
     "$S/re2class_spec.arm64.ll" - impl_test spec_test 32
   add "mutant re2-upper-z != spec (fold)" "NotEqual (replayed)" "$S/mutant-re2-upper-z/re2class_impl.arm64.ll" \
     "$S/re2class_spec.arm64.ll" - impl_fold spec_fold 0
+  # femu_re2_bitset256_set on a local copy of the words, then the lookup (verify_re2_cel_equiv.smt2
+  # parts 1 and 2, the writing half): the copy is an alloca written through a variable index.
+  for tag in arm64 x86_64; do
+    add "femu re2 bitset set = spec ($tag)" "Equal (checked)" "$S/re2class_impl.$tag.ll" "$S/re2class_spec.$tag.ll" - \
+      impl_set spec_set 32
+  done
+  for m in re2-set-bit32 re2-set-xor re2-set-shift; do
+    add "mutant $m != spec (set)" "NotEqual (replayed)" "$S/mutant-$m/re2class_impl.arm64.ll" \
+      "$S/re2class_spec.arm64.ll" - impl_set spec_set 32
+  done
 else
   echo "FAIL: $S/re2class_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
@@ -444,6 +454,26 @@ add "nuw with a negative index is undefined" "NotEqual (replayed)" "$L" "$L" - w
 add "i32 index over i16 = bytes" "Equal (checked)" "$L" "$L" - half_scaled half_bytes 16
 add "i128 elements with align 16 = bytes" "Equal (checked)" "$L" "$L" - wide_scaled wide_bytes 32
 
+# Local objects (test/fixtures/slot.ll): what a store writes and a load reads back, uninitialized
+# bytes, a variable index, alignment against the object's, and the lifetime markers.
+O="$ROOT/test/fixtures/slot.ll"
+add "slot: a store read back" "Equal (checked)" "$O" "$O" - roundtrip ident 0
+add "slot: byte 1 of a stored word" "Equal (checked)" "$O" "$O" - byte1 byte1_spec 0
+add "slot: byte 2 is not byte 1" "NotEqual (replayed)" "$O" "$O" - byte2 byte1_spec 0
+add "slot: an unwritten byte is poison" "NotEqual (replayed)" "$O" "$O" - half_written zext8_spec 0
+add "slot: two i32 stores read as an i64" "Equal (checked)" "$O" "$O" - two_halves two_halves_spec 0
+add "slot: a vector store read as an i64" "Equal (checked)" "$O" "$O" - vector_store vector_store_spec 0
+add "slot: a byte over a word" "Equal (checked)" "$O" "$O" - overwrite overwrite_spec 0
+add "slot: a byte over a word, one further" "NotEqual (replayed)" "$O" "$O" - overwrite_off overwrite_spec 0
+add "slot: a misaligned store is undefined" "NotEqual (replayed)" "$O" "$O" - misaligned misaligned_ok 0
+add "slot: an unaligned store with align 4" "Equal (checked)" "$O" "$O" - misaligned_ok ident 0
+add "slot: a word at a variable index" "Equal (checked)" "$O" "$O" - word_at ident2 0
+add "slot: the other words keep their zeros" "Equal (checked)" "$O" "$O" - word0_after word0_after_spec 0
+add "slot: an index past the object is undefined" "NotEqual (replayed)" "$O" "$O" - word_past word_at 0
+add "slot: start, store, load, end" "Equal (checked)" "$O" "$O" - life ident8 0
+add "slot: a store before the start is undefined" "NotEqual (replayed)" "$O" "$O" - store_before_start ident8 0
+add "slot: a load after the end is poison" "NotEqual (replayed)" "$O" "$O" - load_after_end ident8 0
+
 # The PICT pairs of verification/pict/gep.tsv: an element of a wider type read through a scaled,
 # possibly negative index and an aligned load, against the same bytes through an i8 getelementptr
 # (test/gen-gep-case.py, which cross-checks the expected verdict by running both sides).
@@ -460,6 +490,23 @@ while IFS=$'\t' read -r elem index sign flags align base rel; do
   fi
   add "$name" "$want" "$out/gep/$name.a.ll" "$out/gep/$name.b.ll" - f f 48
 done < "$ROOT/verification/pict/gep.tsv"
+
+# The PICT pairs of verification/pict/slot.tsv: a store into a local object and a load back, against
+# the same through single bytes (test/gen-slot-case.py, which works the verdict out from rules and
+# from a byte-level simulation of both sides, and fails if they differ).
+mkdir -p "$out/slot"
+while IFS=$'\t' read -r obj st soff ld loff init life rel; do
+  [ "$obj" = OBJ ] && continue
+  name="slot_${obj}_${st}_${soff}_${ld}_${loff}_${init}_${life}_${rel}"
+  want="$(python3 "$ROOT/test/gen-slot-case.py" "$obj" "$st" "$soff" "$ld" "$loff" "$init" "$life" "$rel" \
+    "$out/slot/$name.a.ll" "$out/slot/$name.b.ll")" || { echo "FAIL: test/gen-slot-case.py could not build $name"; exit 1; }
+  if [ -x "$llvm_as" ]; then
+    for side in a b; do
+      "$llvm_as" "$out/slot/$name.$side.ll" -o /dev/null || { echo "FAIL: LLVM rejects $name.$side.ll"; exit 1; }
+    done
+  fi
+  add "$name" "$want" "$out/slot/$name.a.ll" "$out/slot/$name.b.ll" - f f 0
+done < "$ROOT/verification/pict/slot.tsv"
 
 # NEON TBL: two tables against one at a time (test/fixtures/tbl.ll), and every form against a
 # byte loop that reads the table at a variable index (test/specs/neon-tbl.c, arm64).

@@ -85,6 +85,23 @@ type instr =
      table of 16 bytes each; each lane of idx, of type t (<8 x i8> or <16 x i8>), selects a byte
      of it, or 0 past its end. *)
   | ITbl : dst:nat -> t:ty -> tables:list operand -> idx:operand -> instr
+  (* A local object of size bytes (alloca). Its state lives in the environment under the register
+     cell, which no other instruction defines: lane 0 is 1 while the object is alive and 0 while it
+     is dead, lanes 1 .. size are its bytes. dst gets a slot pointer to its first byte: the offset
+     into the object as a 64-bit integer. The object is alive from the start unless the function
+     marks its lifetime (live false, which LLVM makes dead until llvm.lifetime.start). The
+     translator resolves which object a pointer addresses, and lets slot pointers reach only the
+     instructions below. *)
+  | IAlloca : dst:nat -> cell:nat -> size:nat -> live:bool -> instr
+  (* llvm.lifetime.start (start true) or llvm.lifetime.end on the object of cell. *)
+  | ILife : cell:nat -> start:bool -> instr
+  (* getelementptr from the slot pointer p (an i64) by the byte offset idx, of type it, read as
+     signed: the counterpart of IGepV for the object of cell. *)
+  | ISlotGep : dst:nat -> cell:nat -> inbounds:bool -> nuw:bool -> p:operand -> it:ty -> idx:operand -> instr
+  (* load of type t through the slot pointer p from the object of cell, with align 2^lg. *)
+  | ISlotLoad : dst:nat -> cell:nat -> t:ty -> p:operand -> lg:nat -> instr
+  (* store of v, of type t, through the slot pointer p into the object of cell, with align 2^lg. *)
+  | IStore : cell:nat -> t:ty -> v:operand -> p:operand -> lg:nat -> instr
 
 type phi = {
   phi_dst : nat;

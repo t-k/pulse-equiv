@@ -193,6 +193,24 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
   | 17 ->
     let? t = ty_ r in let? ts = counted operand_ fuel (snd t) in let? idx = operand_ fuel (snd ts) in
     Some (ITbl dst (fst t) (fst ts) (fst idx), snd idx)
+  | 18 ->
+    let? cell = nat_ r in let? size = nat_ (snd cell) in let? live = bool_ (snd size) in
+    Some (IAlloca dst (fst cell) (fst size) (fst live), snd live)
+  | 19 ->
+    let? start = bool_ r in
+    Some (ILife dst (fst start), snd start)
+  | 20 ->
+    let? cell = nat_ r in let? ib = bool_ (snd cell) in let? nuw = bool_ (snd ib) in
+    let? p = operand_ fuel (snd nuw) in let? it = ty_ (snd p) in let? idx = operand_ fuel (snd it) in
+    Some (ISlotGep dst (fst cell) (fst ib) (fst nuw) (fst p) (fst it) (fst idx), snd idx)
+  | 21 ->
+    let? cell = nat_ r in let? t = ty_ (snd cell) in let? p = operand_ fuel (snd t) in
+    let? lg = nat_ (snd p) in
+    Some (ISlotLoad dst (fst cell) (fst t) (fst p) (fst lg), snd lg)
+  | 22 ->
+    let? t = ty_ r in let? v = operand_ fuel (snd t) in let? p = operand_ fuel (snd v) in
+    let? lg = nat_ (snd p) in
+    Some (IStore dst (fst t) (fst v) (fst p) (fst lg), snd lg)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

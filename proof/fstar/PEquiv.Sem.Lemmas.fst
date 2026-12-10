@@ -101,6 +101,24 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | ITbl dst t ts idx ->
     eval_tables_mono e' e ts; eval_mono e' e t idx;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | IAlloca dst cell size live ->
+    sub_cons e' e cell (fresh_cell live size);
+    sub_cons ((cell, fresh_cell live size) :: e') ((cell, fresh_cell live size) :: e) dst (VInt (Some 0))
+  | ILife cell _ ->
+    assert (Some? (assoc cell e') ==> assoc cell e == assoc cell e');
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e cell r | _ -> ())
+  | ISlotGep dst cell _ _ p it idx ->
+    assert (Some? (assoc cell e') ==> assoc cell e == assoc cell e');
+    eval_mono e' e (TInt 64) p; eval_mono e' e it idx;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | ISlotLoad dst cell _ p _ ->
+    assert (Some? (assoc cell e') ==> assoc cell e == assoc cell e');
+    eval_mono e' e (TInt 64) p;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | IStore cell t a p _ ->
+    assert (Some? (assoc cell e') ==> assoc cell e == assoc cell e');
+    eval_mono e' e (TInt 64) p; eval_mono e' e t a;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e cell r | _ -> ())
 #pop-options
 
 let rec exec_body_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (is:list instr)

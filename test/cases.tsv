@@ -191,3 +191,15 @@ align16_vector_at_16	test/fixtures/align.ll:at16_align16	test/fixtures/align.ll:
 gep_i32_steps_four_bytes	test/fixtures/align.ll:i32_step2	test/fixtures/align.ll:at8_align8	16	OracleEqual	-
 unsupported_gep_i24	test/fixtures/align.ll:i24_step	test/fixtures/align.ll:at8_bytes	16	Unsupported	element type i24
 unsupported_gep_scaled_variable	test/fixtures/align.ll:word_scaled	test/fixtures/align.ll:word_bytes	32	Unsupported	only supported by the checked path
+# Local objects: the SMT path refuses them, and the translator refuses uses it cannot model.
+slot_smt_path	test/fixtures/slot.ll:slot_load_on_smt_path	test/fixtures/slot.ll:ok	16	Unsupported	only supported by the checked path
+slot_icmp	test/fixtures/slot.ll:slot_icmp	test/fixtures/slot.ll:ok	16	Unsupported	may only be used by
+slot_phi	test/fixtures/slot.ll:slot_phi	test/fixtures/slot.ll:ok	16	Unsupported	may only be used by
+slot_alloca_late	test/fixtures/slot.ll:alloca_late	test/fixtures/slot.ll:ok	16	Unsupported	outside the entry block
+slot_over_aligned	test/fixtures/slot.ll:over_aligned	test/fixtures/slot.ll:ok	16	Unsupported	an access with align 8
+slot_life_size	test/fixtures/slot.ll:life_size	test/fixtures/slot.ll:ok	16	Unsupported	lifetime marker of 4 bytes
+slot_life_inner	test/fixtures/slot.ll:life_inner	test/fixtures/slot.ll:ok	16	Unsupported	must name an alloca itself
+slot_alloca_i24	test/fixtures/slot.ll:alloca_i24	test/fixtures/slot.ll:ok	16	Unsupported	element type i24
+slot_alloca_big	test/fixtures/slot.ll:alloca_big	test/fixtures/slot.ll:ok	16	Unsupported	at most 1024 bytes
+slot_store_pointer	test/fixtures/slot.ll:store_pointer	test/fixtures/slot.ll:ok	16	Unsupported	store of type ptr
+slot_store_volatile	test/fixtures/slot.ll:store_volatile	test/fixtures/slot.ll:ok	16	Unsupported	volatile store
