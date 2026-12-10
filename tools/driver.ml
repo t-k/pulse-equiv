@@ -142,7 +142,9 @@ let () =
       if Kern.refute bytes ta tb fuel mem args oa ob then begin
         Printf.printf "witness: bytes [%s]\n" (String.concat " " (List.map Z.to_string mem));
         print_endline "verdict: NotEqual (replayed)"; exit 1
-      end else (print_endline "verdict: Unknown (the solver's assignment did not replay)"; exit 2)
+      end else if Kern.stuck bytes ta tb fuel mem args oa ob then
+        (print_endline "verdict: Refused (outside the checked fragment on the solver's input)"; exit 3)
+      else (print_endline "verdict: Unknown (the solver's assignment did not replay)"; exit 2)
     end
     else if rc <> 20 then (print_endline "verdict: Unknown (solver failed)"; exit 2)
     else check_steps (parse_lrat proof) t2

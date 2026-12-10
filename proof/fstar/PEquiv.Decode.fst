@@ -149,8 +149,8 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
     let? a = operand_ fuel (snd t) in let? b = operand_ fuel (snd a) in
     Some (ISelect dst (fst ct) (fst c) (fst t) (fst a) (fst b), snd b)
   | 5 ->
-    let? t = ty_ r in let? p = operand_ fuel (snd t) in
-    Some (ILoad dst (fst t) (fst p), snd p)
+    let? t = ty_ r in let? p = operand_ fuel (snd t) in let? lg = nat_ (snd p) in
+    Some (ILoad dst (fst t) (fst p) (fst lg), snd lg)
   | 6 ->
     let? ib = bool_ r in let? p = operand_ fuel (snd ib) in let? off = nat_ (snd p) in
     Some (IGep dst (fst ib) (fst p) (fst off), snd off)

@@ -115,8 +115,15 @@ let first_width (ls:list leaf) : nat =
   | (_, x) :: _ -> length x.bits
   | [] -> 0
 
+(* The width of the returned values, from whichever side has a leaf: a side with none never returns
+   a defined value, and taking 0 from it would refuse the pair instead of reporting it. *)
+let pair_width (la lb:list leaf) : nat =
+  match la with
+  | [] -> first_width lb
+  | _ -> first_width la
+
 let differ_m (c:circuit) (la lb:list leaf) : option (circuit & lit) =
-  let w = first_width la in
+  let w = pair_width la lb in
   match leaves_fold w c la with
   | None -> None
   | Some (c1, anya, bitsa) ->
@@ -181,7 +188,7 @@ let differ_m_ok (asg:assignment) (fa fb:func) (m:S.memory) (oa ob:S.oracle) (arg
                             S.run fa m oa fuel args == S.run fb m ob fuel args)))) =
   let xa = whole fa m oa args in
   let xb = whole fb m ob args in
-  let w = first_width la in
+  let w = pair_width la lb in
   leaves_fold_ok asg xa w c la;
   match leaves_fold w c la with
   | None -> ()

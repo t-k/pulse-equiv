@@ -1905,7 +1905,7 @@ let f_load : func = {
   blocks = [{
     phis = [];
     body = [IGep 1 true (OReg 0) 1;
-            ILoad 2 (TInt 8) (OReg 1);
+            ILoad 2 (TInt 8) (OReg 1) 0;
             ICast 3 ZExt no_flags (TInt 8) (OReg 2) (TInt 32);
             IBin 4 Add no_flags (TInt 32) (OReg 3) (OInt 1)];
     term = TRet (TInt 32) (OReg 4) }] }
@@ -1923,7 +1923,7 @@ let f_gepv (inb nuw:bool) : func = {
     phis = [];
     body = [IGep 2 true (OReg 0) 2;
             IGepV 3 inb nuw (OReg 2) (TInt 64) (OReg 1);
-            ILoad 4 (TInt 8) (OReg 3);
+            ILoad 4 (TInt 8) (OReg 3) 0;
             ICast 5 ZExt no_flags (TInt 8) (OReg 4) (TInt 32)];
     term = TRet (TInt 32) (OReg 5) }] }
 
@@ -1950,7 +1950,7 @@ let f_gep_back : func = {
     body = [IGepV 2 false false (OReg 0) (TInt 64) (OReg 1);
             IGep 3 false (OReg 2) 0;
             IGepV 4 false false (OReg 3) (TInt 64) (OInt (pow2 64 - 10));
-            ILoad 5 (TInt 8) (OReg 4);
+            ILoad 5 (TInt 8) (OReg 4) 0;
             ICast 6 ZExt no_flags (TInt 8) (OReg 5) (TInt 32)];
     term = TRet (TInt 32) (OReg 6) }] }
 
@@ -2009,9 +2009,9 @@ let f_wide : func = {
   params = [TPtr];
   blocks = [{
     phis = [];
-    body = [ILoad 1 (TVec 2 8) (OReg 0);
+    body = [ILoad 1 (TVec 2 8) (OReg 0) 0;
             IBitcast 2 (TVec 2 8) (OReg 1) (TInt 16);
-            ILoad 3 (TInt 16) (OReg 0);
+            ILoad 3 (TInt 16) (OReg 0) 0;
             IBin 4 Xor no_flags (TInt 16) (OReg 2) (OReg 3);
             IBin 5 Add no_flags (TInt 16) (OReg 4) (OReg 2)];
     term = TRet (TInt 16) (OReg 5) }] }
@@ -2024,7 +2024,7 @@ let f_mask : func = {
   params = [TPtr];
   blocks = [{
     phis = [];
-    body = [ILoad 1 (TVec 4 8) (OReg 0);
+    body = [ILoad 1 (TVec 4 8) (OReg 0) 0;
             ICmp 2 Eq no_flags (TVec 4 8) (OReg 1) (OInt 10);
             IBitcast 3 (TVec 4 1) (OReg 2) (TInt 4);
             ICttz 4 (TInt 4) (OReg 3) true None None];
@@ -2040,7 +2040,7 @@ let f_red (op:redop) : func = {
   params = [TPtr];
   blocks = [{
     phis = [];
-    body = [ILoad 1 (TVec 4 8) (OReg 0);
+    body = [ILoad 1 (TVec 4 8) (OReg 0) 0;
             IReduce 2 op (TVec 4 8) (OReg 1)];
     term = TRet (TInt 8) (OReg 2) }] }
 
@@ -2062,7 +2062,7 @@ let f_red_poison : func = {
   params = [TPtr];
   blocks = [{
     phis = [];
-    body = [ILoad 1 (TVec 4 8) (OReg 0);
+    body = [ILoad 1 (TVec 4 8) (OReg 0) 0;
             IBin 2 Shl no_flags (TVec 4 8) (OReg 1) (OVec [0; 0; 9; 0]);
             IReduce 3 RUMax (TVec 4 8) (OReg 2)];
     term = TRet (TInt 8) (OReg 3) }] }
@@ -2075,7 +2075,7 @@ let f_red_scalar : func = {
   params = [TPtr];
   blocks = [{
     phis = [];
-    body = [ILoad 1 (TInt 8) (OReg 0);
+    body = [ILoad 1 (TInt 8) (OReg 0) 0;
             IReduce 2 RUMax (TInt 8) (OReg 1)];
     term = TRet (TInt 8) (OReg 2) }] }
 
@@ -2090,7 +2090,7 @@ let f_loop : func = {
     { phis = [{ phi_dst = 1; phi_ty = TInt 8; phi_in = [(0, OInt 0); (1, OReg 5)] };
               { phi_dst = 2; phi_ty = TPtr; phi_in = [(0, OReg 0); (1, OReg 6)] };
               { phi_dst = 3; phi_ty = TInt 8; phi_in = [(0, OInt 0); (1, OReg 7)] }];
-      body = [ILoad 4 (TInt 8) (OReg 2);
+      body = [ILoad 4 (TInt 8) (OReg 2) 0;
               IBin 5 Add no_flags (TInt 8) (OReg 1) (OReg 4);
               IGep 6 true (OReg 2) 1;
               IBin 7 Add no_flags (TInt 8) (OReg 3) (OInt 1);
@@ -2159,3 +2159,39 @@ let _ = assert_norm (range_scalar 8 (Some (250, 3)) 3 == None)
 let _ = assert_norm (range_scalar 8 (Some (250, 3)) 249 == None)
 let _ = assert_norm (range_scalar 8 None 77 == Some 77)
 let _ = assert_norm (lift1 (range_scalar 8 (Some (0, 3))) None == None)
+
+(* An aligned load (align 2^lg) is undefined unless the offset is a multiple of 2^lg; the bytes
+   of the buffer are 1 .. 32. *)
+let f_align (off lg:nat) : func = {
+  ret_range = None;
+  params = [TPtr];
+  blocks = [{
+    phis = [];
+    body = [IGep 1 true (OReg 0) off; ILoad 2 (TInt 32) (OReg 1) lg];
+    term = TRet (TInt 32) (OReg 2) }] }
+
+let buf32 : list nat = [1; 2; 3; 4; 5; 6; 7; 8; 9; 10; 11; 12; 13; 14; 15; 16;
+                        17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28; 29; 30; 31; 32]
+
+let _ = assert_norm (run (f_align 8 3) buf32 orc0 1 ptr0 == Ret (VInt (Some 202050057)))
+let _ = assert_norm (run (f_align 4 3) buf32 orc0 1 ptr0 == UB)
+let _ = assert_norm (run (f_align 4 2) buf32 orc0 1 ptr0 == Ret (VInt (Some 134678021)))
+let _ = assert_norm (run (f_align 5 0) buf32 orc0 1 ptr0 == Ret (VInt (Some 151521030)))
+let _ = assert_norm (run (f_align 16 4) buf32 orc0 1 ptr0 == Ret (VInt (Some 336794129)))
+let _ = assert_norm (run (f_align 8 4) buf32 orc0 1 ptr0 == UB)
+(* Alignment is checked before the bounds, and a misaligned load past the end is undefined too. *)
+let _ = assert_norm (run (f_align 30 1) buf32 orc0 1 ptr0 == UB)
+let _ = assert_norm (run (f_align 28 2) buf32 orc0 1 ptr0 == Ret (VInt (Some 538910237)))
+(* A load of a pointer, or of a type that is not whole bytes, is outside the subset whatever its
+   offset: the type is checked before the alignment. *)
+let f_load_ty (t:ty) (off lg:nat) : func = {
+  ret_range = None;
+  params = [TPtr];
+  blocks = [{
+    phis = [];
+    body = [IGep 1 true (OReg 0) off; ILoad 2 t (OReg 1) lg];
+    term = TRet (TInt 32) (OInt 0) }] }
+
+let _ = assert_norm (run (f_load_ty TPtr 1 1) buf32 orc0 1 ptr0 == Stuck)
+let _ = assert_norm (run (f_load_ty (TInt 12) 1 1) buf32 orc0 1 ptr0 == Stuck)
+let _ = assert_norm (run (f_load_ty (TInt 16) 1 1) buf32 orc0 1 ptr0 == UB)

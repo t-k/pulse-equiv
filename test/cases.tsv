@@ -183,3 +183,11 @@ tbl_poison_table_in_b	test/fixtures/tbl.ll:tbl1_d	test/fixtures/tbl.ll:tbl1_d_po
 unsupported_tbx	test/fixtures/tbl.ll:tbx1_d	test/fixtures/tbl.ll:tbl1_d	24	Unsupported	call to '@llvm.aarch64.neon.tbx1.v8i8' is not supported
 unsupported_tbl_v4	test/fixtures/tbl.ll:tbl1_v4	test/fixtures/tbl.ll:tbl1_v4	24	Unsupported	call to '@llvm.aarch64.neon.tbl1.v4i8' is not supported
 unsupported_tbl5	test/fixtures/tbl.ll:tbl5_d	test/fixtures/tbl.ll:tbl1_d	24	Unsupported	call to '@llvm.aarch64.neon.tbl5.v8i8' is not supported
+align8_at_8	test/fixtures/align.ll:at8_align8	test/fixtures/align.ll:at8_bytes	16	OracleEqual	-
+align8_at_4_undefined	test/fixtures/align.ll:at4_align8	test/fixtures/align.ll:at4_bytes	16	UndefinedA	-
+align8_at_4_in_b	test/fixtures/align.ll:at4_bytes	test/fixtures/align.ll:at4_align8	16	UndefinedB	-
+align4_at_4	test/fixtures/align.ll:at4_align4	test/fixtures/align.ll:at4_bytes	16	OracleEqual	-
+align16_vector_at_16	test/fixtures/align.ll:at16_align16	test/fixtures/align.ll:at16_bytes	32	OracleEqual	-
+gep_i32_steps_four_bytes	test/fixtures/align.ll:i32_step2	test/fixtures/align.ll:at8_align8	16	OracleEqual	-
+unsupported_gep_i24	test/fixtures/align.ll:i24_step	test/fixtures/align.ll:at8_bytes	16	Unsupported	element type i24
+unsupported_gep_scaled_variable	test/fixtures/align.ll:word_scaled	test/fixtures/align.ll:word_bytes	32	Unsupported	only supported by the checked path

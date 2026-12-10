@@ -39,7 +39,7 @@ define i32 @uses_poison(ptr %0) {
 }
 
 define i32 @aligned_load(ptr %0) {
-  %2 = load i32, ptr %0, align 4
+  %2 = load i32, ptr %0, align 32
   ret i32 5
 }
 

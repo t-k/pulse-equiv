@@ -35,7 +35,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.TestTbl Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Tbl Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.Instr Sym.Bits Sym.Mem Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Decode Verdict.Tokens
+FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.TestTbl Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Tbl Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.Instr Sym.Bits Sym.Mem Sym.Mem.Test Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Refute.Test Decode Verdict.Tokens
 
 FSTAR_CACHE = build/fstar-cache
 FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))
@@ -76,7 +76,7 @@ test-diff-fstar: build/pequiv verify-fstar
 # The checker of the checked path (tools/check-pair.sh), extracted from PEquiv.Verdict.Tokens and
 # compiled once: each pair is two number lists read at run time (PEquiv.Decode), so a pair costs
 # the translation, the solver and the proof check, not an extraction and a compilation.
-PAIR_ENTRIES = decodes problem check refute params
+PAIR_ENTRIES = decodes problem check refute stuck params
 build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	@rm -rf build/pair-checker.tmp && mkdir -p build/pair-checker.tmp/cache
 	@$(FSTAR) --include proof/fstar --include $(FSTAR_CACHE) --cache_dir build/pair-checker.tmp/cache --already_cached PEquiv \

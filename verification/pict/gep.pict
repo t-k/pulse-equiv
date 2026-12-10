@@ -1,0 +1,14 @@
+# getelementptr over wider elements and aligned loads on the checked path (test/gen-gep-case.py).
+# ELEM: the element type (its step in bytes: 1, 2, 4, 8, 16). INDEX: the type of the index, which
+# is sign-extended to 64 bits before it is scaled. SIGN: the index is b & 1 (nonneg) or b | -2
+# (negative: -2 or -1, with the start moved forward so the element stays in the buffer). FLAGS of
+# the getelementptr. ALIGN of the load: 1, the element size, or 16. BASE: the byte where the
+# elements start (4 misaligns elements wider than 4 bytes). REL: same = B reads the same bytes
+# through an i8 getelementptr and an align 1 load, off = one byte further.
+ELEM:  i8, i16, i32, i64, i128
+INDEX: i8, i32, i64
+SIGN:  nonneg, negative
+FLAGS: none, inbounds, inbounds_nuw
+ALIGN: one, natural, sixteen
+BASE:  0, 4
+REL:   same, off

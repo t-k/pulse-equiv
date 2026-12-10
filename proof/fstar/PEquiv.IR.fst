@@ -54,7 +54,9 @@ type instr =
   | ICast : dst:nat -> op:castop -> fl:flags -> from:ty -> a:operand -> into:ty -> instr
   | IBitcast : dst:nat -> from:ty -> a:operand -> into:ty -> instr
   | ISelect : dst:nat -> ct:ty -> c:operand -> t:ty -> a:operand -> b:operand -> instr
-  | ILoad : dst:nat -> t:ty -> p:operand -> instr
+  (* lg: the load promises an address that is a multiple of 2^lg (align 2^lg). The buffer
+     starts at an address aligned to 16, so up to lg = 4 the offset decides it. *)
+  | ILoad : dst:nat -> t:ty -> p:operand -> lg:nat -> instr
   (* Constant non-negative byte offset from a pointer. *)
   | IGep : dst:nat -> inbounds:bool -> p:operand -> off:nat -> instr
   (* Byte offset given by an integer operand of type it, read as signed

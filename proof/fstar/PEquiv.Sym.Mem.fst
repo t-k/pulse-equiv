@@ -282,11 +282,24 @@ let delta_arith (x o j:nat)
 
 (* ---- load ---- *)
 
-let sload (v:view) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (p:operand) : option sres =
+(* The load is aligned when the low lg bits of the offset are zero. *)
+let aligned (c:circuit) (xs:list lit) (lg:nat{lg <= length xs}) : circuit & lit =
+  eq_bits c (S.take lg xs) (zeros lg)
+
+let aligned_ok (asg:assignment) (c:circuit) (xs:list lit) (lg:nat)
+  : Lemma (requires wfs c xs /\ lg <= length xs)
+          (ensures (let (c', a) = aligned c xs lg in
+                    ext c c' /\ wf c' a /\ (lval asg c' a <==> bval asg c xs % pow2 lg = 0))) =
+  split_ok asg c lg xs;
+  take_drop lg xs;
+  zeros_ok asg c lg;
+  eq_bits_ok asg c (S.take lg xs) (zeros lg)
+
+let sload (v:view) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (p:operand) (lg:nat) : option sres =
   match seval_operand e TPtr p with
   | Some (SPtr x) ->
     let bits = S.total_bits t in
-    if t = TPtr || bits % 8 <> 0 then None
+    if t = TPtr || bits % 8 <> 0 || lg > 64 then None
     else
       let d = bits / 8 in
       if d > length v.win then Some SDrop
@@ -295,25 +308,27 @@ let sload (v:view) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (p:operand) : o
         let (c2, delta, _) = sub_word c1 (zext_word 65 x.bits) (zext_word 65 v.org) in
         let (c3, hit, sel) = pick c2 delta d v.win 0 in
         let (c4, ok1) = mk_and c3 (lnot x.poison) inb in
-        let (c5, ok) = mk_and c4 ok1 hit in
+        let (c5, ok2) = mk_and c4 ok1 hit in
+        let (c6, al) = aligned c5 x.bits lg in
+        let (c7, ok) = mk_and c6 ok2 al in
         (match ok with
          | LConst false -> Some SDrop
          | _ ->
-           match sunflatten t c5 (byte_bits sel) with
+           match sunflatten t c7 (byte_bits sel) with
            | None -> None
-           | Some (c6, r) -> Some (SOk c6 ((dst, r) :: e) k ok))
+           | Some (c8, r) -> Some (SOk c8 ((dst, r) :: e) k ok))
   | _ -> None
 
 #push-options "--z3rlimit 200 --fuel 1 --ifuel 1"
 let sload_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (v:view)
-             (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (p:operand)
+             (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (p:operand) (lg:nat)
   : Lemma (requires senv_ok c e /\ view_ok c v /\ view_rel asg c v m)
-          (ensures sres_spec asg m orc c e k (ILoad dst t p) (sload v c e k dst t p)) =
+          (ensures sres_spec asg m orc c e k (ILoad dst t p lg) (sload v c e k dst t p lg)) =
   seval_operand_ok asg c e TPtr p;
   match seval_operand e TPtr p with
   | Some (SPtr x) ->
     let bits = S.total_bits t in
-    if t = TPtr || bits % 8 <> 0 then ()
+    if t = TPtr || bits % 8 <> 0 || lg > 64 then ()
     else begin
       let d = bits / 8 in
       if d > length v.win then ()
@@ -340,32 +355,48 @@ let sload_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (v:view)
         let (c4, ok1) = mk_and c3 (lnot x.poison) inb in
         ext_wf c3 c4 hit; ext_lval asg c3 c4 hit;
         mk_and_ok asg c4 ok1 hit;
-        let (c5, ok) = mk_and c4 ok1 hit in
+        let (c5, ok2) = mk_and c4 ok1 hit in
         ext_trans c c3 c4; ext_trans c c4 c5;
-        ext_smem asg c3 c5 sel;
+        ext_wfs c c5 x.bits; ext_bval asg c c5 x.bits;
+        aligned_ok asg c5 x.bits lg;
+        let (c6, al) = aligned c5 x.bits lg in
+        ext_wf c5 c6 ok2; ext_lval asg c5 c6 ok2;
+        mk_and_ok asg c6 ok2 al;
+        let (c7, ok) = mk_and c6 ok2 al in
+        ext_trans c5 c6 c7; ext_trans c c5 c7;
+        ext_trans c3 c4 c5; ext_trans c3 c5 c7;
+        ext_smem asg c3 c7 sel;
         match ok with
         | LConst false -> ()
         | _ ->
-          byte_bits_ok asg c5 sel;
-          sunflatten_ok asg t c5 (byte_bits sel);
-          match sunflatten t c5 (byte_bits sel) with
-          | Some (c6, _) ->
-            ext_trans c c5 c6;
-            ext_wf c5 c6 ok; ext_lval asg c5 c6 ok;
-            ext_senv asg c c6 e;
-            if lval asg c5 ok then begin
+          byte_bits_ok asg c7 sel;
+          sunflatten_ok asg t c7 (byte_bits sel);
+          match sunflatten t c7 (byte_bits sel) with
+          | Some (c8, _) ->
+            ext_trans c c7 c8;
+            ext_wf c7 c8 ok; ext_lval asg c7 c8 ok;
+            ext_senv asg c c8 e;
+            if lval asg c7 ok then begin
               let dv = bval asg c2 delta in
+              assert (lval asg c5 ok2 /\ lval asg c6 al);
               assert (lval asg c3 hit /\ lval asg c1 inb);
               delta_arith xv ov dv;
               smem_drop asg c dv v.win; smem_take asg c d (S.drop dv v.win);
               ext_smem asg c c2 (S.take d (S.drop dv v.win));
               win_slice asg c m ov v.win dv d;
-              assert (smem_val asg c5 sel == S.take d (S.drop xv m))
+              assert (smem_val asg c7 sel == S.take d (S.drop xv m))
             end
       end
     end
   | _ -> ()
 #pop-options
+
+(* A load of an integer or a vector through a pointer always gives a result, possibly a dropped path:
+   the executor never refuses one. PEquiv.Sym.Mem.Test checks which result. *)
+let sload_some (v:view) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty) (p:operand) (lg:nat)
+  : Lemma (requires Some? (seval_operand e TPtr p) /\ SPtr? (Some?.v (seval_operand e TPtr p)) /\
+                    t <> TPtr /\ S.total_bits t % 8 = 0 /\ lg <= 64)
+          (ensures Some? (sload v c e k dst t p lg)) = ()
 
 (* ---- bitcast ---- *)
 
@@ -506,7 +537,7 @@ let sfreeze_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> n
 
 let sstep (fvk:nat -> nat -> nat) (v:view) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
   match i with
-  | ILoad dst t p -> sload v c e k dst t p
+  | ILoad dst t p lg -> sload v c e k dst t p lg
   | IBitcast dst from a into -> sbitcast c e k dst from a into
   | IFreeze dst t a -> sfreeze fvk c e k dst t a
   | _ -> sexec_instr v.size c e k i
@@ -516,7 +547,7 @@ let sstep_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (fvk:nat -> nat -> nat
   : Lemma (requires senv_ok c e /\ view_ok c v /\ view_rel asg c v m /\ orc_agrees asg fvk orc)
           (ensures sres_spec asg m orc c e k i (sstep fvk v c e k i)) =
   match i with
-  | ILoad dst t p -> sload_ok asg m orc v c e k dst t p
+  | ILoad dst t p lg -> sload_ok asg m orc v c e k dst t p lg
   | IBitcast dst from a into -> sbitcast_ok asg m orc c e k dst from a into
   | IFreeze dst t a -> sfreeze_ok asg m orc fvk c e k dst t a
   | _ -> sexec_instr_ok asg m orc v.size c e k i

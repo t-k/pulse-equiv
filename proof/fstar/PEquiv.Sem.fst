@@ -1,6 +1,6 @@
 (* Executable semantics of the IR subset, with poison, undefined behaviour and
    loops (bounded by fuel). Memory is one read-only byte buffer; a pointer is a
-   byte offset into it. *)
+   byte offset into it, and the buffer starts at an address aligned to 16. *)
 module PEquiv.Sem
 
 open FStar.List.Tot
@@ -364,11 +364,12 @@ let rec bytes_bits (bs:list nat) : list bit =
   | [] -> []
   | b :: tl -> to_bits 8 (Some b) @ bytes_bits tl
 
-let load (m:memory) (t:ty) (p:value) : res value =
+let load (m:memory) (t:ty) (lg:nat) (p:value) : res value =
   match p with
   | VPtr (Some off) ->
     let bits = total_bits t in
     if t = TPtr || bits % 8 <> 0 then Bad EStuck
+    else if off % pow2 lg <> 0 then Bad EUB
     else if off + bits / 8 > length m then Bad EUB
     else unflatten t (bytes_bits (take (bits / 8) (drop off m)))
   | VPtr None -> Bad EUB
@@ -532,9 +533,9 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
             Ok ((dst, r) :: e, k)
         | _ -> Bad EStuck)
      | _ -> Bad EStuck)
-  | ILoad dst t p ->
+  | ILoad dst t p lg ->
     let? vp = eval_operand e TPtr p in
-    let? r = load m t vp in
+    let? r = load m t lg vp in
     Ok ((dst, r) :: e, k)
   | IGep dst inbounds p off ->
     let? vp = eval_operand e TPtr p in

@@ -496,6 +496,40 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's ASCII character classes in femu_re2 (verify_re2_cel_equiv.smt2 parts 1 and 2):
+# femu_re2_bitset256_test and cp_in_range_folded under (?i), through test/specs/fireemu-re2-class-impl.c,
+# against test/specs/fireemu-re2-class.c. Compared on the checked path (test/e2e-checked.sh): the
+# lookup indexes the words with a variable. Mutants: the bit within the word taken mod 32, and the
+# ASCII upper case missing 'z'.
+fe_re2=$fe_native/re2
+if [ -f "$fe_re2/femu_re2.c" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  re2_inc=(--include-dir "$fe_re2" --include-dir "$fe_re2/generated" --include-dir "$fe_native/base"
+           --include-dir "$fe_native/runtime" --include-dir "$fe_native/io" --include-dir "$fe_native/codec"
+           --include-dir "$krml_inc")
+  re2_mut() { # name file perl-substitution
+    mkdir -p "$work/scalar/$1"
+    # femu_re2.c includes femu_re2.h from its own directory, so both go to the mutant's directory.
+    cp "$fe_re2/femu_re2.c" "$fe_re2/femu_re2.h" "$work/scalar/$1/"
+    perl -0pi -e "$3" "$work/scalar/$1/$2"
+    if cmp -s "$fe_re2/$2" "$work/scalar/$1/$2"; then
+      echo "FAIL re2 class mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-re2-class-impl.c --target "$arm" --include-dir "$work/scalar/$1" \
+      "${re2_inc[@]}" -o "$work/scalar/$1/re2class_impl.arm64.ll"
+  }
+  re2_mut mutant-re2-bit32 femu_re2.h 's/uint32_t bit = \(uint32_t\)b % 64U;\n  return \(\(words\[idx\]/uint32_t bit = (uint32_t)b % 32U;\n  return ((words[idx]/'
+  re2_mut mutant-re2-upper-z femu_re2.c "s/return \(cp >= 'a' && cp <= 'z'\) \? \(cp - 32U\) : cp;/return (cp >= 'a' \&\& cp < 'z') ? (cp - 32U) : cp;/"
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-re2-class-impl.c --target "$t" "${re2_inc[@]}" -o "$work/scalar/re2class_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-re2-class.c --target "$t" -o "$work/scalar/re2class_spec.$tag.ll"
+  done
+else
+  echo "SKIP fireemu-fstar re2 classes: $fe_re2/femu_re2.c not found"
+  skipped=$((skipped + 1))
+fi
+
 # fireemu-fstar's femu_crc32c_update: the shipped arm64 build (__crc32cd, __crc32cb) against the
 # shipped byte loop (-DFEMU_SCALAR_SCANS), on 1, 8 and 9 bytes (test/specs/fireemu-crc.c). Mutants:
 # the byte loop's polynomial off by one bit, and the 8-byte step through the IEEE instruction.

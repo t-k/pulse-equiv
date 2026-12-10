@@ -32,6 +32,11 @@ let refute (n:nat) (ta tb:list nat) (fuel:nat) (m:S.memory) (args:list S.value) 
   | Some (fa, fb) -> R.refutes n fa fb fuel m args oa ob
   | None -> false
 
+let stuck (n:nat) (ta tb:list nat) (fuel:nat) (m:S.memory) (args:list S.value) (oa ob:list nat) : bool =
+  match pair ta tb with
+  | Some (fa, fb) -> R.stuck_on n fa fb fuel m args oa ob
+  | None -> false
+
 let params (ta:list nat) : list ty =
   match D.func_of_tokens ta with
   | Some f -> f.params

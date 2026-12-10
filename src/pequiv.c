@@ -270,8 +270,11 @@ typedef struct {
   range_t result_range;
   range_t arg_range;
   uint64_t gep_offset;
-  bool gep_var; /* variable index (operand b, type src_ty), element type i8 */
+  bool gep_var;       /* variable index (operand b, type src_ty) */
+  uint32_t gep_shift; /* log2 of the element size of a variable index */
   bool inbounds;
+  bool nusw;
+  uint32_t load_lg; /* log2 of the alignment of a load */
   opnd_t tbl[4];
   int tbl_count;
   int incoming_count;
@@ -825,9 +828,13 @@ static void parse_load(cur_t *cur, ins_t *ins) {
   expect(cur, ",");
   expect(cur, "align");
   uint32_t align = parse_small(cur, "an alignment");
-  if (align != 1) {
-    /* The contract promises readable bytes, not alignment, so an aligned load could be undefined. */
-    unsupported(cur->line, "load with align %u; only align 1 is supported", align);
+  /* The contract places the buffer at an address aligned to 16, so up to 16 the offset decides
+     whether the load is aligned (PEquiv.Sem.load). */
+  if (align == 0 || (align & (align - 1)) != 0 || align > 16) {
+    unsupported(cur->line, "load with align %u; only powers of two up to 16 are supported", align);
+  }
+  while ((1U << ins->load_lg) < align) {
+    ins->load_lg++;
   }
 }
 
@@ -837,7 +844,9 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
       ins->inbounds = true;
     } else if (accept(cur, "nuw")) {
       ins->nuw = true;
-    } else if (!accept(cur, "nusw")) {
+    } else if (accept(cur, "nusw")) {
+      ins->nusw = true;
+    } else {
       break;
     }
   }
@@ -846,8 +855,11 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   if (ins->nuw && !ins->inbounds) {
     unsupported(cur->line, "getelementptr nuw without inbounds is not supported");
   }
+  /* The step is the allocation size of the element type, which is its width in bytes for these
+     types on both targets (i24 or i48 would be padded). */
   ty_t elem = parse_type(cur);
-  if (elem.kind != TY_INT || elem.bits % 8 != 0) {
+  if (elem.kind != TY_INT ||
+      (elem.bits != 8 && elem.bits != 16 && elem.bits != 32 && elem.bits != 64 && elem.bits != 128)) {
     unsupported(cur->line, "getelementptr element type %s is not supported", ty_name(elem));
   }
   ty_t ptr_ty = {TY_PTR, 1, 0};
@@ -857,8 +869,11 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   expect(cur, ",");
   ty_t index_ty = parse_int_type(cur);
   if (peek(cur)[0] == '%') {
-    if (elem.bits != 8) {
-      unsupported(cur->line, "a variable getelementptr index needs element type i8");
+    if (elem.bits != 8 && index_ty.bits > 64) {
+      unsupported(cur->line, "a scaled getelementptr index wider than 64 bits is not supported");
+    }
+    while ((8U << ins->gep_shift) < elem.bits) {
+      ins->gep_shift++;
     }
     ins->gep_var = true;
     ins->src_ty = index_ty;
@@ -2091,8 +2106,9 @@ static void emit_div(emit_t *em, const ins_t *ins, const char *reach) {
 static void emit_load(emit_t *em, const ins_t *ins, const char *reach) {
   const value_t *ptr = pointer_operand(em, ins);
   uint32_t size = ty_total_bits(ins->ty) / 8;
-  if (ptr->ptr_offset + size > em->bytes) {
-    /* Reading outside the contract is undefined whenever this block runs. */
+  if (ptr->ptr_offset + size > em->bytes || ptr->ptr_offset % (1ULL << ins->load_lg) != 0) {
+    /* Reading outside the contract, or at an address the alignment rules out, is undefined
+       whenever this block runs. */
     sb_add(&em->undefined, " %s", reach);
     emit_def(em, ins, fmt_text("(_ bv0 %u)", ty_total_bits(ins->ty)), "true");
     return;
@@ -2450,6 +2466,53 @@ static const char *dump_pred(const char *pred) {
   return name;
 }
 
+/* A variable index scaled by an element of 2^k bytes becomes up to three steps on the register of
+   the result: the index sign-extended to 64 bits (LLVM extends indices to the pointer width first),
+   shifted left by k with the GEP's promises (inbounds and nusw: the multiplication does not wrap
+   signed; nuw: not unsigned), then an i8 getelementptr by that offset. Writes the steps to `steps`
+   and returns how many there are (1 when nothing is scaled). */
+static int gep_steps(const ins_t *ins, ins_t steps[3]) {
+  steps[0] = *ins;
+  if (!(ins->op == OP_GEP && ins->gep_var && ins->gep_shift > 0)) {
+    return 1;
+  }
+  ty_t i64 = {TY_INT, 1, 64};
+  opnd_t self = {0};
+  self.ref = ins->dst;
+  int n = 0;
+  opnd_t index = ins->b;
+  if (ins->src_ty.bits != 64) {
+    ins_t ext = {0};
+    ext.op = OP_SEXT;
+    ext.dst = ins->dst;
+    ext.line = ins->line;
+    ext.src_ty = ins->src_ty;
+    ext.ty = i64;
+    ext.a = ins->b;
+    steps[n++] = ext;
+    index = self;
+  }
+  u128 *amount = arena_alloc(sizeof(u128));
+  *amount = ins->gep_shift;
+  ins_t sh = {0};
+  sh.op = OP_SHL;
+  sh.dst = ins->dst;
+  sh.line = ins->line;
+  sh.ty = i64;
+  sh.a = index;
+  sh.b.lit = fmt_text("(_ bv%u 64)", ins->gep_shift);
+  sh.b.lane_value = amount;
+  sh.b.lane_count = 1;
+  sh.nsw = ins->inbounds || ins->nusw;
+  sh.nuw = ins->nuw;
+  steps[n++] = sh;
+  ins_t gep = *ins;
+  gep.src_ty = i64;
+  gep.b = self;
+  steps[n++] = gep;
+  return n;
+}
+
 static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   static const char *const binop[] = {"Add",  "Sub",  "Mul",  "And",     "Or",      "Xor",     "Shl",    "LShr",
                                       "AShr", "UMax", "UMin", "SMax",    "SMin",    "UAddSat", "USubSat", "SAddSat",
@@ -2476,7 +2539,7 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
            dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line), dump_opnd(d, ins->b, ins->ty, ins->line));
     break;
   case OP_LOAD:
-    sb_add(d->out, "ILoad %d %s %s", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ptr_ty, ins->line));
+    sb_add(d->out, "ILoad %d %s %s %u", dst, dump_ty(ins->ty), dump_opnd(d, ins->a, ptr_ty, ins->line), ins->load_lg);
     break;
   case OP_GEP:
     if (ins->gep_var) {
@@ -2583,8 +2646,12 @@ static void dump_block(const dump_t *d, int block) {
     if (ins->op == OP_PHI) {
       unsupported(ins->line, "phi after a non-phi instruction");
     }
-    sb_add(d->out, "%s\n      ", k == phi_count ? "" : ";");
-    dump_body_instr(d, ins);
+    ins_t steps[3];
+    int count = gep_steps(ins, steps);
+    for (int j = 0; j < count; j++) {
+      sb_add(d->out, "%s\n      ", k == phi_count && j == 0 ? "" : ";");
+      dump_body_instr(d, &steps[j]);
+    }
     if (range_after_call(ins)) {
       int dst = dump_reg(d, ins->dst, ins->line);
       sb_add(d->out, ";\n      IRange %d %s (OReg %d) %s", dst, dump_ty(ins->ty), dst, dump_range(ins->result_range));
@@ -2720,6 +2787,7 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
     sb_add(out, " 5 %d", dst);
     tok_ty(out, ins->ty);
     tok_opnd(d, ins->a, ptr_ty, ins->line);
+    sb_add(out, " %u", ins->load_lg);
     break;
   case OP_GEP:
     if (ins->gep_var) {
@@ -2863,7 +2931,8 @@ static void tok_block(const dump_t *d, int block) {
   }
   int body = 0;
   for (int k = phi_count; k + 1 < b->count; k++) {
-    body += range_after_call(&fn->ins[b->first + k]) ? 2 : 1;
+    ins_t steps[3];
+    body += gep_steps(&fn->ins[b->first + k], steps) + (range_after_call(&fn->ins[b->first + k]) ? 1 : 0);
   }
   sb_add(d->out, " %d", body);
   for (int k = phi_count; k + 1 < b->count; k++) {
@@ -2871,7 +2940,11 @@ static void tok_block(const dump_t *d, int block) {
     if (ins->op == OP_PHI) {
       unsupported(ins->line, "phi after a non-phi instruction");
     }
-    tok_body_instr(d, ins);
+    ins_t steps[3];
+    int count = gep_steps(ins, steps);
+    for (int j = 0; j < count; j++) {
+      tok_body_instr(d, &steps[j]);
+    }
     if (range_after_call(ins)) {
       int dst = dump_reg(d, ins->dst, ins->line);
       sb_add(d->out, " 16 %d", dst);

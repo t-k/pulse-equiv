@@ -16,7 +16,13 @@ let refutes (n:nat) (fa fb:func) (fuel:nat) (m:S.memory) (args:list S.value) (oa
   length m = n && E.bytes_ok m && E.args_ok fa.params args &&
   (let ra = S.run fa m (list_orc oa) fuel args in
    let rb = S.run fb m (list_orc ob) fuel args in
-   ra <> S.Timeout && rb <> S.Timeout && not (E.defined ra && ra = rb))
+   ra <> S.Timeout && rb <> S.Timeout && ra <> S.Stuck && rb <> S.Stuck &&
+   not (E.defined ra && ra = rb))
+
+(* Whether a side is outside the subset on the input. Such an input refutes nothing (the
+   semantics says nothing about the program there); the driver reports it as a refusal. *)
+let stuck_on (n:nat) (fa fb:func) (fuel:nat) (m:S.memory) (args:list S.value) (oa ob:list nat) : bool =
+  S.run fa m (list_orc oa) fuel args = S.Stuck || S.run fb m (list_orc ob) fuel args = S.Stuck
 
 let refutes_sound (n:nat) (fa fb:func) (fuel:nat) (m:S.memory) (args:list S.value) (oa ob:list nat)
   : Lemma (requires refutes n fa fb fuel m args oa ob)

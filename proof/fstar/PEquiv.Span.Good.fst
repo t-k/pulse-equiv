@@ -285,7 +285,7 @@ let rec good_cuts_ok (asg:assignment) (xa xb:ctx) (fvk:nat -> nat -> nat) (c:cir
 (* ---- both return ---- *)
 
 let ret_good (c:circuit) (la lb:list leaf) : option (circuit & lit) =
-  let w = first_width la in
+  let w = pair_width la lb in
   match leaves_fold w c la with
   | None -> None
   | Some (c1, anya, bitsa) ->
@@ -302,7 +302,7 @@ let ret_good_ok (asg:assignment) (xa xb:ctx) (c:circuit) (la lb:list leaf)
           (ensures (match ret_good c la lb with
                     | None -> True
                     | Some (c', g) -> ext c c' /\ acc_ok asg xa xb c' g)) =
-  let w = first_width la in
+  let w = pair_width la lb in
   leaves_fold_ok asg xa w c la;
   match leaves_fold w c la with
   | None -> ()

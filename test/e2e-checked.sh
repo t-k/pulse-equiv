@@ -74,7 +74,7 @@ done
 # is poison.
 P="$ROOT/test/fixtures/ptrcmp.ll"
 add "ptr icmp within the buffer" "Equal (checked)" "$P" "$P" - near one 16
-add "ptr icmp past the end" "Refused (outside the checked fragment)" "$P" "$P" - far one 16
+add "ptr icmp past the end" "Refused (outside the checked fragment on the solver's input)" "$P" "$P" - far one 16
 add "ptr icmp, poison GEP" "NotEqual (replayed)" "$P" "$P" - near one 2
 g=ptok_simd_first_non_ascii16
 add "mutant zero-result" "NotEqual (replayed)" "$E/mutant-zero-result/neon.ll" "$E/$g.scalar.ll"
@@ -282,6 +282,22 @@ if [ -f "$S/celdiv_impl.arm64.ll" ]; then
 else
   echo "FAIL: $S/celdiv_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
+# fireemu: the ASCII character classes of femu_re2 (verify_re2_cel_equiv.smt2 parts 1 and 2): the
+# 256-bit set lookup on a 32-byte buffer, and the (?i) case folding of a single character.
+if [ -f "$S/re2class_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    add "femu re2 bitset test = spec ($tag)" "Equal (checked)" "$S/re2class_impl.$tag.ll" "$S/re2class_spec.$tag.ll" - \
+      impl_test spec_test 32
+    add "femu re2 (?i) fold = spec ($tag)" "Equal (checked)" "$S/re2class_impl.$tag.ll" "$S/re2class_spec.$tag.ll" - \
+      impl_fold spec_fold 0
+  done
+  add "mutant re2-bit32 != spec (test)" "NotEqual (replayed)" "$S/mutant-re2-bit32/re2class_impl.arm64.ll" \
+    "$S/re2class_spec.arm64.ll" - impl_test spec_test 32
+  add "mutant re2-upper-z != spec (fold)" "NotEqual (replayed)" "$S/mutant-re2-upper-z/re2class_impl.arm64.ll" \
+    "$S/re2class_spec.arm64.ll" - impl_fold spec_fold 0
+else
+  echo "FAIL: $S/re2class_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
 if [ -f "$S/cel_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
     for f in or4 and4 not4 laws; do
@@ -412,6 +428,38 @@ add "reduce.umax != reduce.smax" "NotEqual (replayed)" "$R" "$R" - red_umax red_
 add "reduce over a poison lane" "NotEqual (replayed)" "$R" "$R" - red_umax_poison_lane red_umax 4
 # Lane poison is tracked per lane: masking the poison lane off makes the result defined.
 add "reduce with the poison lane masked off" "Equal (checked)" "$R" "$R" - red_umax_poison_masked chain_umax_013 4
+
+# Aligned loads and getelementptr over wider elements (test/fixtures/align.ll): an aligned load at a
+# misaligned offset is undefined, the index is sign-extended before it is scaled, and nuw with a
+# negative index gives a poison pointer.
+L="$ROOT/test/fixtures/align.ll"
+add "align 8 at 8 = bytes" "Equal (checked)" "$L" "$L" - at8_align8 at8_bytes 16
+add "align 8 at 4 is undefined" "NotEqual (replayed)" "$L" "$L" - at4_align8 at4_bytes 16
+add "i64 index scaled by 8 = bytes" "Equal (checked)" "$L" "$L" - word_scaled word_bytes 32
+add "align 16 on the odd words is undefined" "NotEqual (replayed)" "$L" "$L" - word_align16 word_bytes 32
+add "words from 4 with align 8 are undefined" "NotEqual (replayed)" "$L" "$L" - word_at4_align8 word_at4_bytes 20
+add "words from 4 with align 4 = bytes" "Equal (checked)" "$L" "$L" - word_at4_align4 word_at4_bytes 20
+add "a negative index is sign-extended" "Equal (checked)" "$L" "$L" - word_negative word_negative_bytes 16
+add "nuw with a negative index is undefined" "NotEqual (replayed)" "$L" "$L" - word_negative_nuw word_negative_bytes 16
+add "i32 index over i16 = bytes" "Equal (checked)" "$L" "$L" - half_scaled half_bytes 16
+add "i128 elements with align 16 = bytes" "Equal (checked)" "$L" "$L" - wide_scaled wide_bytes 32
+
+# The PICT pairs of verification/pict/gep.tsv: an element of a wider type read through a scaled,
+# possibly negative index and an aligned load, against the same bytes through an i8 getelementptr
+# (test/gen-gep-case.py, which cross-checks the expected verdict by running both sides).
+mkdir -p "$out/gep"
+while IFS=$'\t' read -r elem index sign flags align base rel; do
+  [ "$elem" = ELEM ] && continue
+  name="gep_${elem}_${index}_${sign}_${flags}_${align}_${base}_${rel}"
+  want="$(python3 "$ROOT/test/gen-gep-case.py" "$elem" "$index" "$sign" "$flags" "$align" "$base" "$rel" \
+    "$out/gep/$name.a.ll" "$out/gep/$name.b.ll")" || { echo "FAIL: test/gen-gep-case.py could not build $name"; exit 1; }
+  if [ -x "$llvm_as" ]; then
+    for side in a b; do
+      "$llvm_as" "$out/gep/$name.$side.ll" -o /dev/null || { echo "FAIL: LLVM rejects $name.$side.ll"; exit 1; }
+    done
+  fi
+  add "$name" "$want" "$out/gep/$name.a.ll" "$out/gep/$name.b.ll" - f f 48
+done < "$ROOT/verification/pict/gep.tsv"
 
 # NEON TBL: two tables against one at a time (test/fixtures/tbl.ll), and every form against a
 # byte loop that reads the table at a variable index (test/specs/neon-tbl.c, arm64).

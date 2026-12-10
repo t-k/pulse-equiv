@@ -62,7 +62,7 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | ISelect dst ct c t a b ->
     eval_mono e' e ct c; eval_mono e' e t a; eval_mono e' e t b;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
-  | ILoad dst _ p ->
+  | ILoad dst _ p _ ->
     eval_mono e' e TPtr p;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
   | IGep dst _ p _ ->

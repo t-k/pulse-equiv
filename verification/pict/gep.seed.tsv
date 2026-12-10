@@ -1,0 +1,7 @@
+ELEM	INDEX	SIGN	FLAGS	ALIGN	BASE	REL
+i64	i64	nonneg	inbounds	natural	0	same
+i64	i8	negative	inbounds_nuw	natural	0	same
+i8	i64	negative	inbounds	one	0	same
+i32	i32	nonneg	none	sixteen	4	same
+i128	i64	nonneg	inbounds	natural	0	same
+i16	i32	negative	inbounds	natural	4	same

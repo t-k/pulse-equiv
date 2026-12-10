@@ -58,7 +58,7 @@ let forms : func = {
         ICast 5 Trunc ({ no_flags with nuw = true }) (TInt 8) (OReg 3) (TInt 4);
         IBitcast 6 (TVec 4 16) (OVec [1; 2; 3; 4]) (TInt 64);
         ISelect 7 (TInt 1) (OReg 4) (TInt 8) (OReg 3) (OInt 0);
-        ILoad 8 (TInt 16) (OReg 2);
+        ILoad 8 (TInt 16) (OReg 2) 1;
         IGep 9 true (OReg 2) 12;
         IGepV 10 false true (OReg 2) (TInt 8) (OReg 0);
         ICttz 11 (TInt 8) (OReg 0) true (Some (0, 9)) None;
@@ -90,7 +90,7 @@ let forms_tokens : list nat = [
   2; 5; 2; 1; 0; 0; 0; 0; 0; 0; 8; 0; 3; 0; 4;
   3; 6; 1; 4; 16; 2; 4; 1; 2; 3; 4; 0; 64;
   4; 7; 0; 1; 0; 4; 0; 8; 0; 3; 1; 0;
-  5; 8; 0; 16; 0; 2;
+  5; 8; 0; 16; 0; 2; 1;
   6; 9; 1; 0; 2; 12;
   7; 10; 0; 1; 0; 2; 0; 8; 0; 0;
   8; 11; 0; 8; 0; 0; 1; 1; 0; 9; 0;
@@ -113,6 +113,7 @@ let forms_tokens : list nat = [
 
 let _ = assert_norm (D.func_of_tokens forms_tokens = Some forms)
 let _ = assert_norm (D.func_of_tokens (forms_tokens @ [0]) = None)
+let _ = assert_norm (D.instr_ 5 [5; 8; 0; 16; 0; 2] = None)
 
 (* Tags and values outside the layout are refused. *)
 let _ = assert_norm (D.bool_ [2] = None)
