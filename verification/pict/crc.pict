@@ -1,0 +1,15 @@
+# Generated function pairs for the CRC instructions (checked path only; test/gen-crc-case.py).
+# FAMILY: arm_ieee = llvm.aarch64.crc32{b,h,w,x}, arm_c = llvm.aarch64.crc32c{b,h,w,x},
+# x86 = llvm.x86.sse42.crc32.{32.8,32.16,32.32,64.64}. BITS: data bits fed.
+# ACC: the accumulator is read from the buffer (input; for x86 64 the upper half is read too) or a
+# constant. DATA: read at its width and zero-extended (input), read as the whole i32 the ARM byte
+# and halfword forms take, upper bits included (wide), or a constant.
+# REL: same = B is a bit loop in IR with the same polynomial; poly = B uses the other polynomial.
+FAMILY: arm_ieee, arm_c, x86
+BITS:   8, 16, 32, 64
+ACC:    input, const
+DATA:   input, wide, const
+REL:    same, poly
+
+IF [FAMILY] = "x86" THEN [DATA] <> "wide";
+IF [BITS] in {32, 64} THEN [DATA] <> "wide";

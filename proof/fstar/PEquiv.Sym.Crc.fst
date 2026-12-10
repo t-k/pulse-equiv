@@ -149,3 +149,9 @@ let scrc_ok (asg:assignment) (p:nat) (wr:pos) (wd:nat) (n:nat) (c:circuit) (x y:
     zext_word_ok asg c2 wr r
   end
 #pop-options
+
+(* Every instruction the translator writes gets a circuit: an accumulator of at least 32 bits, a
+   32-bit polynomial and no more bits fed than the data has. *)
+let scrc_some (p:nat) (wr:pos) (n:nat) (c:circuit) (x y:sscalar)
+  : Lemma (requires wr >= 32 /\ p < pow2 32 /\ n <= length y.bits)
+          (ensures Some? (scrc p wr n c x y)) = ()

@@ -1,0 +1,6 @@
+FAMILY	BITS	ACC	DATA	REL
+arm_c	64	input	input	same
+x86	64	input	input	same
+arm_c	8	input	wide	same
+arm_ieee	32	input	input	poly
+x86	8	const	input	same

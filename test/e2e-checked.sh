@@ -283,6 +283,23 @@ add "crc32b != crc32cb" "NotEqual (replayed)" "$C" "$C" - arm_crc32b arm_crc32cb
 add "crc32x != crc32cx" "NotEqual (replayed)" "$C" "$C" - arm_crc32x arm_crc32cx 0
 add "crc32ch != crc32cw" "NotEqual (replayed)" "$C" "$C" - arm_crc32ch arm_crc32cw 0
 
+# The PICT pairs of verification/pict/crc.tsv: each instruction form against a bit loop in IR, with
+# the same polynomial (Equal) or the other one (NotEqual). LLVM must accept the generated IR.
+mkdir -p "$out/crc"
+llvm_as=${LLVM_AS:-/opt/homebrew/opt/llvm@22/bin/llvm-as}
+while IFS=$'\t' read -r fam bits acc data rel; do
+  [ "$fam" = FAMILY ] && continue
+  name="crc_${fam}_${bits}_${acc}_${data}_${rel}"
+  want="$(python3 "$ROOT/test/gen-crc-case.py" "$fam" "$bits" "$acc" "$data" "$rel" "$out/crc/$name.a.ll" "$out/crc/$name.b.ll")" \
+    || { echo "FAIL: test/gen-crc-case.py could not build $name"; exit 1; }
+  if [ -x "$llvm_as" ]; then
+    for side in a b; do
+      "$llvm_as" "$out/crc/$name.$side.ll" -o /dev/null || { echo "FAIL: LLVM rejects $name.$side.ll"; exit 1; }
+    done
+  fi
+  add "$name" "$want" "$out/crc/$name.a.ll" "$out/crc/$name.b.ll" - f f 16
+done < "$ROOT/verification/pict/crc.tsv"
+
 # fireemu: CRC32C, the arm64 instructions against the byte loop (verification/smt/verify_crypto_equiv.smt2,
 # theorem 4), on 1, 8 and 9 bytes.
 if [ -f "$S/crc_hw.arm64.ll" ]; then
