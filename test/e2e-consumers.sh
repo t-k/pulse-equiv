@@ -306,6 +306,29 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's B-tree key prefix against the zero-padded lexicographic order, and the order
+# soundness the tree relies on. Mutant: the bytes packed little-endian.
+fe_bt=$fe_native/store/femu_cow_btree.h
+if [ -f "$fe_bt" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  bt_inc=(--include-dir "$fe_native/store" --include-dir "$fe_native/base" --include-dir "$fe_native/runtime" --include-dir "$krml_inc")
+  mkdir -p "$work/scalar/mutant-prefix-le"
+  perl -0pe 's/uint32_t shift = \(7U - i\) \* 8U;/uint32_t shift = i * 8U;/' "$fe_bt" > "$work/scalar/mutant-prefix-le/femu_cow_btree.h"
+  if cmp -s "$fe_bt" "$work/scalar/mutant-prefix-le/femu_cow_btree.h"; then
+    echo "FAIL prefix mutant: the substitution did not change the source"; fail=$((fail + 1))
+  fi
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-btree-prefix-impl.c --target "$t" "${bt_inc[@]}" -o "$work/scalar/btree_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-btree-prefix.c --target "$t" -o "$work/scalar/btree_spec.$tag.ll"
+  done
+  scripts/emit-fn-ir.sh --source test/specs/fireemu-btree-prefix-impl.c --target "$arm" --include-dir "$work/scalar/mutant-prefix-le" \
+    "${bt_inc[@]}" -o "$work/scalar/mutant-prefix-le/btree_impl.arm64.ll"
+else
+  echo "SKIP fireemu-fstar B-tree prefix: $fe_bt not found"
+  skipped=$((skipped + 1))
+fi
+
 # pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
 # against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
 # Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is

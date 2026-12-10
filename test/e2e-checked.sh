@@ -151,6 +151,22 @@ else
   echo "FAIL: $S/storage_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: the B-tree key prefix (verification/smt/verify_crypto_equiv.smt2, theorem 1), two keys
+# of 0 to 10 bytes in 20 bytes.
+if [ -f "$S/btree_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in prefix_lt prefix_sound; do
+      add "femu btree $f = spec ($tag)" "Equal (checked)" "$S/btree_impl.$tag.ll" "$S/btree_spec.$tag.ll" - "impl_$f" "spec_$f" 20
+    done
+  done
+  for f in prefix_lt prefix_sound; do
+    add "mutant prefix-le != spec ($f)" "NotEqual (replayed)" "$S/mutant-prefix-le/btree_impl.arm64.ll" "$S/btree_spec.arm64.ll" - \
+      "impl_$f" "spec_$f" 20
+  done
+else
+  echo "FAIL: $S/btree_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
 if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
