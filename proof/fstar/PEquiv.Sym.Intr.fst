@@ -84,11 +84,19 @@ let rec pop_acc_ok (asg:assignment) (c:circuit) (acc xs:list lit)
     zeros_ok asg c n;
     add_bits_ok asg c acc (zeros n) x;
     let (c1, s, co) = add_bits c acc (zeros n) x in
+    (* No carry out: the count stays below 2^n. Stated so the query does not rest on the solver
+       finding it (it used most of the default rlimit). *)
+    assert (bval asg c (zeros n) == 0);
+    (if lval asg c1 co then assert (pow2 n * b2n (lval asg c1 co) == pow2 n)
+     else assert (pow2 n * b2n (lval asg c1 co) == 0));
+    assert (bval asg c1 s == bval asg c acc + b2n (lval asg c x));
+    assert (length s == n /\ bval asg c1 s + length tl < pow2 n);
     ext_wfs c c1 tl; ext_bval asg c c1 tl;
     pop_acc_ok asg c1 s tl;
-    let (c2, _) = pop_acc c1 s tl in
+    let (c2, rs) = pop_acc c1 s tl in
     ext_trans c c1 c2;
-    popcount_cons asg c x tl
+    popcount_cons asg c x tl;
+    assert (bval asg c2 rs == bval asg c1 s + S.popcount (length tl) (bval asg c tl))
 
 let sctpop (c:circuit) (x:sscalar) : circuit & sscalar =
   let (c', rs) = pop_acc c (zeros (length x.bits)) x.bits in

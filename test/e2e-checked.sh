@@ -321,6 +321,21 @@ add "scmp.i32.i64 = gt - lt" "Equal (checked)" "$I" "$I" - scmp64 scmp64_open 0
 add "scmp.i8.i128 = selects" "Equal (checked)" "$I" "$I" - scmp128 scmp128_open 32
 add "ucmp != scmp" "NotEqual (replayed)" "$I" "$I" - ucmp64 scmp64 0
 
+# mul: constant factors against shifts, the flags at their edges, two variables (i8).
+U="$ROOT/test/fixtures/mul.ll"
+add "x * 10 = (x << 3) + (x << 1)" "Equal (checked)" "$U" "$U" - mul10 mul10_open 0
+add "x * 10 != x * 11" "NotEqual (replayed)" "$U" "$U" - mul10 mul11 0
+add "mul nuw that cannot wrap = mul" "Equal (checked)" "$U" "$U" - mul_nuw_masked mul_masked 0
+add "mul nuw that can wrap != mul" "NotEqual (replayed)" "$U" "$U" - mul_nuw_wide mul_wide 0
+add "mul nsw by -1 != negation (-128)" "NotEqual (replayed)" "$U" "$U" - mul_nsw_neg1 neg_guarded 0
+add "mul nsw by -1 without -128 = negation" "Equal (checked)" "$U" "$U" - mul_nsw_neg1_guarded neg_guarded 0
+add "a * b = b * a (i8)" "Equal (checked)" "$U" "$U" - mul_ab mul_ba 0
+add "a * (b + 1) = a * b + a (i8)" "Equal (checked)" "$U" "$U" - mul_ab_plus_a mul_ab_add_a 0
+add "a * (b + 1) != a * b (i8)" "NotEqual (replayed)" "$U" "$U" - mul_ab_plus_a mul_ab 0
+add "mul nuw nsw within both ranges = mul" "Equal (checked)" "$U" "$U" - mul_both_small mul_small 0
+add "mul nuw nsw past the signed range != mul" "NotEqual (replayed)" "$U" "$U" - mul_both_over mul_over 0
+add "mul nuw within the unsigned range = mul" "Equal (checked)" "$U" "$U" - mul_nuw_only_over mul_over 0
+
 # The PICT pairs of verification/pict/intr3.tsv, as `make test` wrote them to build/test.
 # abs with int-min poison on a read value can be poison, which no equal pair may be.
 while IFS=$'\t' read -r op shape arg cfg rel; do
