@@ -387,6 +387,35 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's CEL four-valued operators (FemuCelSpec.c) against test/specs/fireemu-cel.c, and the
+# laws of verify_re2_cel_equiv.smt2 part 3 on them. Mutants: a hard error on the right beats true on
+# the left; && gives true for soft error && true; ! turns a hard error into a soft one.
+fe_cel=$fe_native/cel/generated/FemuCelSpec.c
+if [ -f "$fe_cel" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  cel_inc=(--include-dir "$fe_native/cel/generated" --include-dir "$fe_native/runtime" --include-dir "$krml_inc")
+  cel_mut() { # name perl-substitution
+    mkdir -p "$work/scalar/$1"
+    perl -0pe "$2" "$fe_cel" > "$work/scalar/$1/FemuCelSpec.c"
+    if cmp -s "$fe_cel" "$work/scalar/$1/FemuCelSpec.c"; then
+      echo "FAIL CEL mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cel-impl.c --target "$arm" --include-dir "$work/scalar/$1" \
+      "${cel_inc[@]}" -o "$work/scalar/$1/cel_impl.arm64.ll"
+  }
+  cel_mut mutant-cel-or-hard 's/x == 1U \? 1U : y == 3U \? 3U : y == 1U \? 1U/y == 3U ? 3U : x == 1U ? 1U : y == 1U ? 1U/'
+  cel_mut mutant-cel-and-soft 's/x == 2U \|\| y == 2U \? 2U : 1U/x == 2U \&\& y == 2U ? 2U : 1U/'
+  cel_mut mutant-cel-not-hard 's/x == 1U \? 0U : x;/x == 1U ? 0U : 2U;/'
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cel-impl.c --target "$t" "${cel_inc[@]}" -o "$work/scalar/cel_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-cel.c --target "$t" -o "$work/scalar/cel_spec.$tag.ll"
+  done
+else
+  echo "SKIP fireemu-fstar CEL operators: $fe_cel not found"
+  skipped=$((skipped + 1))
+fi
+
 # pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
 # against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
 # Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is

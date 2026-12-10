@@ -233,6 +233,25 @@ else
   echo "FAIL: $S/txtok_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: CEL four-valued operators and their laws (verification/smt/verify_re2_cel_equiv.smt2, part 3).
+if [ -f "$S/cel_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    for f in or4 and4 not4 laws; do
+      add "femu cel $f = spec ($tag)" "Equal (checked)" "$S/cel_impl.$tag.ll" "$S/cel_spec.$tag.ll" - "impl_$f" "spec_$f" 0
+    done
+  done
+  add "mutant cel-or-hard != spec (or4)" "NotEqual (replayed)" "$S/mutant-cel-or-hard/cel_impl.arm64.ll" "$S/cel_spec.arm64.ll" - \
+    impl_or4 spec_or4 0
+  add "mutant cel-and-soft != spec (and4)" "NotEqual (replayed)" "$S/mutant-cel-and-soft/cel_impl.arm64.ll" "$S/cel_spec.arm64.ll" - \
+    impl_and4 spec_and4 0
+  add "mutant cel-and-soft breaks the laws" "NotEqual (replayed)" "$S/mutant-cel-and-soft/cel_impl.arm64.ll" "$S/cel_spec.arm64.ll" - \
+    impl_laws spec_laws 0
+  add "mutant cel-not-hard != spec (not4)" "NotEqual (replayed)" "$S/mutant-cel-not-hard/cel_impl.arm64.ll" "$S/cel_spec.arm64.ll" - \
+    impl_not4 spec_not4 0
+else
+  echo "FAIL: $S/cel_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
 if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do
