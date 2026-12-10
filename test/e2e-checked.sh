@@ -183,6 +183,25 @@ else
   echo "FAIL: $S/cron_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
 fi
 
+# fireemu: write-stream token helpers (verification/smt/verify_tx_agg_equiv.smt2, parts 3 and 4).
+if [ -f "$S/txtok_impl.arm64.ll" ]; then
+  for tag in arm64 x86_64; do
+    add "femu be64 repack = spec ($tag)" "Equal (checked)" "$S/txtok_impl.$tag.ll" "$S/txtok_spec.$tag.ll" - \
+      impl_be64_repack spec_be64_repack 8
+    for f in seq_valid take_operand; do
+      add "femu $f = spec ($tag)" "Equal (checked)" "$S/txtok_impl.$tag.ll" "$S/txtok_spec.$tag.ll" - "impl_$f" "spec_$f" 0
+    done
+  done
+  add "mutant be64-shift != spec" "NotEqual (replayed)" "$S/mutant-be64-shift/txtok_impl.arm64.ll" "$S/txtok_spec.arm64.ll" - \
+    impl_be64_repack spec_be64_repack 8
+  add "mutant seq-ack0 != spec" "NotEqual (replayed)" "$S/mutant-seq-ack0/txtok_impl.arm64.ll" "$S/txtok_spec.arm64.ll" - \
+    impl_seq_valid spec_seq_valid 0
+  add "mutant max-tie != spec" "NotEqual (replayed)" "$S/mutant-max-tie/txtok_impl.arm64.ll" "$S/txtok_spec.arm64.ll" - \
+    impl_take_operand spec_take_operand 0
+else
+  echo "FAIL: $S/txtok_impl.arm64.ll is missing; run test/e2e-consumers.sh first"; exit 1
+fi
+
 # pulsetok (verification/smt/verify_simd_equiv.smt2, theorems 6-9).
 if [ -f "$S/pt_utf8_impl.arm64.ll" ]; then
   for tag in arm64 x86_64; do

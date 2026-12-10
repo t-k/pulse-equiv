@@ -357,6 +357,36 @@ else
   skipped=$((skipped + 1))
 fi
 
+# fireemu-fstar's write-stream token helpers (femu_tx_pal.h, FemuTxAggSpec.c) against
+# test/specs/fireemu-tx-token.c. Mutants: a byte packed from the wrong shift; the sequence window
+# accepts ack 0; maximum takes the operand on a tie.
+fe_txp=$fe_native/services/femu_tx_pal.h
+fe_txa=$fe_native/services/generated/FemuTxAggSpec.c
+if [ -f "$fe_txp" ] && [ -f "$fe_txa" ]; then
+  krml_inc="${FSTAR_HOME:-$HOME/.local/share/toolchains/fstar/current}/krml/include"
+  tx_inc=(--include-dir "$fe_native/services" --include-dir "$fe_native/services/generated" --include-dir "$fe_native/runtime" --include-dir "$krml_inc")
+  tx_mut() { # name source perl-substitution
+    mkdir -p "$work/scalar/$1"
+    perl -0pe "$3" "$2" > "$work/scalar/$1/$(basename "$2")"
+    if cmp -s "$2" "$work/scalar/$1/$(basename "$2")"; then
+      echo "FAIL token mutant $1: the substitution did not change the source"; fail=$((fail + 1))
+    fi
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-token-impl.c --target "$arm" --include-dir "$work/scalar/$1" \
+      "${tx_inc[@]}" -o "$work/scalar/$1/txtok_impl.arm64.ll"
+  }
+  tx_mut mutant-be64-shift "$fe_txp" 's/dst\[3\] = \(uint8_t\)\(val >> 32U\);/dst[3] = (uint8_t)(val >> 24U);/'
+  tx_mut mutant-seq-ack0 "$fe_txa" 's/return ack_seq >= 1ULL && got_seq >= ack_seq/return got_seq >= ack_seq/'
+  tx_mut mutant-max-tie "$fe_txa" 's/return is_max \? cmp_tag == 0U : cmp_tag == 2U;/return is_max ? cmp_tag <= 1U : cmp_tag == 2U;/'
+  for t in "$arm" "$x86"; do
+    tag=${t%%-*}
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-token-impl.c --target "$t" "${tx_inc[@]}" -o "$work/scalar/txtok_impl.$tag.ll"
+    scripts/emit-fn-ir.sh --source test/specs/fireemu-tx-token.c --target "$t" -o "$work/scalar/txtok_spec.$tag.ll"
+  done
+else
+  echo "SKIP fireemu-fstar token helpers: $fe_txp or $fe_txa not found"
+  skipped=$((skipped + 1))
+fi
+
 # pulsetok: the UTF-8 step against the Pulse-extracted RFC 3629 decoder, the packed BPE heap key
 # against the lexicographic order, and the 8-byte letter scan (AArch64 only) against a byte loop.
 # Mutants: the fast path admits 0xED (surrogates), the continuation check on the third byte is
