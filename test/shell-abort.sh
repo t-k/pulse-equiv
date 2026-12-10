@@ -1,0 +1,34 @@
+#!/bin/bash
+# The verdict scripts stop with a non-zero status when they stop early. Under macOS's /bin/bash 3.2,
+# a script with `set -eu` and an EXIT trap that refers to an unset variable used to exit 0, which
+# check-pair.sh and pequiv-check report as Equal. Each script is copied next to itself with a
+# reference to an unset variable right after its trap, and run on a pair that is equal.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+fail=0
+probe() { # SCRIPT ARGS...
+  local script="$1" copy
+  shift
+  copy="$(dirname "$ROOT/$script")/.abort-probe-$$-$(basename "$script")"
+  perl -pe 'print STDOUT $_ and $_ = ": \"\$PEQUIV_UNSET_PROBE\"\n" if /^trap .* EXIT$/' "$ROOT/$script" > "$copy"
+  chmod +x "$copy"
+  if ! grep -q PEQUIV_UNSET_PROBE "$copy"; then
+    echo "FAIL $script: no EXIT trap line to probe after"; fail=$((fail + 1)); rm -f "$copy"; return
+  fi
+  local rc=0 out
+  out="$(env -u PEQUIV_UNSET_PROBE /bin/bash "$copy" "$@" 2>&1)" || rc=$?
+  rm -f "$copy"
+  if ! printf '%s' "$out" | grep -q 'PEQUIV_UNSET_PROBE: unbound variable'; then
+    echo "FAIL $script: the run did not reach the probe: $(printf '%s' "$out" | tail -n 1)"; fail=$((fail + 1))
+  elif [ "$rc" = 0 ]; then
+    echo "FAIL $script: stopped at an unset variable with status 0"; fail=$((fail + 1))
+  else
+    echo "PASS $script: stopped at an unset variable with status $rc"
+  fi
+}
+B="$ROOT/test/fixtures/basic.ll"
+C="$ROOT/test/fixtures/crc.ll"
+probe tools/check-pair.sh "$C" arm_cb_byte "$C" x86_byte 0 4000
+probe scripts/pequiv-check --a "$B" ret_five --b "$B" ret_five --bytes 16
+probe tools/check-span.sh "$C" arm_cb_byte "$C" x86_byte "$ROOT/test/fixtures/crc.ll"
+[ "$fail" = 0 ]

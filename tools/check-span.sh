@@ -17,7 +17,9 @@ if [ "$(basename "$solver_cmd")" = cadical ] && "$solver_cmd" --help 2>/dev/null
   SOLVER="$SOLVER --modelalllits=true"
 fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-span.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+# /bin/bash 3.2 exits 0 when `set -eu` stops at an unset variable and an EXIT trap runs, and
+# status 0 means Equal here; so the trap turns a status 0 without a verdict into 4.
+trap 'st=$?; rm -rf "$work"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then echo "check-span.sh: stopped before a verdict" >&2; st=4; fi; exit "$st"' EXIT
 tag="$(cat "$1" "$3" "$5" | shasum -a 256 | cut -c1-16)$(printf '%s|%s' "$2" "$4" | shasum -a 256 | cut -c1-8)"
 mod="Span$tag"
 # The translator refuses IR outside the accepted subset; that is a verdict too.
@@ -56,4 +58,5 @@ limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
 perl "$ROOT/tools/run-limited.pl" "$limit" ./checker "$work" "$SOLVER" || rc=$?
 if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
+finished=1
 exit "$rc"

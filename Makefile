@@ -18,6 +18,7 @@ build/pequiv-asan: src/pequiv.c
 # Hand-written cases plus the PICT-generated operator pairs.
 test: build/pequiv
 	PEQUIV=build/pequiv test/run-tests.sh
+	test/shell-abort.sh
 
 # The same suite against the ASan+UBSan build.
 test-asan: build/pequiv-asan

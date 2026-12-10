@@ -32,7 +32,9 @@ if [ "$(basename "$solver_cmd")" = cadical ] && "$solver_cmd" --help 2>/dev/null
   SOLVER="$SOLVER --modelalllits=true"
 fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+# /bin/bash 3.2 exits 0 when `set -eu` stops at an unset variable and an EXIT trap runs, and
+# status 0 means Equal here; so the trap turns a status 0 without a verdict into 4.
+trap 'st=$?; rm -rf "$work"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then echo "check-pair.sh: stopped before a verdict" >&2; st=4; fi; exit "$st"' EXIT
 # The translator refuses IR outside the accepted subset; that is a verdict too.
 translate() { # FILE FN OUT SIDE
   if ! "$ROOT/build/pequiv" tokens --fn "$1" "$2" > "$3" 2> "$3.err"; then
@@ -47,4 +49,5 @@ limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
 perl "$ROOT/tools/run-limited.pl" "$limit" "$CHECKER" "$work" "$SOLVER" "$5" "$6" "$work/a.tokens" "$work/b.tokens" || rc=$?
 if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
+finished=1
 exit "$rc"

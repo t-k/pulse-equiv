@@ -21,7 +21,9 @@ while [ $# -gt 0 ]; do
 done
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/pequiv-check.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
+# /bin/bash 3.2 exits 0 when `set -eu` stops at an unset variable and an EXIT trap runs, and
+# status 0 means OracleEqual here; so the trap turns a status 0 without a verdict into 4.
+trap 'st=$?; rm -rf "$scratch"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then echo "pequiv-check: stopped before a verdict" >&2; st=4; fi; exit "$st"' EXIT
 
 set +e
 "$pequiv" emit ${args[@]+"${args[@]}"} > "$scratch/all.smt2" 2> "$scratch/emit.err"
@@ -51,7 +53,7 @@ answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/all.out" | tr '\n' '
 
 failing=0
 case "$answers" in
-  "unsat unsat unsat") echo "verdict: OracleEqual"; exit 0 ;;
+  "unsat unsat unsat") echo "verdict: OracleEqual"; finished=1; exit 0 ;;
   "sat"*) failing=1 ;;
   "unsat sat"*) failing=2 ;;
   "unsat unsat sat") failing=3 ;;
