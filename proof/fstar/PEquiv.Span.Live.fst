@@ -213,3 +213,20 @@ let rec slive_ok (asg:assignment) (c:circuit) (e:senv) (ls:list (nat & ty))
     match assoc r e with
     | Some v -> if ty_ok t && sv_typed t v then sv_fits asg c t v
     | None -> ()
+
+let rec lookup_live_len (e:S.env) (ls:list (nat & ty))
+  : Lemma (ensures (match lookup_live e ls with
+                    | Some vs -> length vs == length ls
+                    | None -> True))
+          (decreases ls) =
+  match ls with
+  | [] -> ()
+  | _ :: tl -> lookup_live_len e tl
+
+let rec svals_ext (asg:assignment) (c c':circuit) (vs:list svalue)
+  : Lemma (requires ext c c' /\ svals_ok c vs)
+          (ensures svals_ok c' vs /\ svals asg c' vs == svals asg c vs)
+          (decreases vs) =
+  match vs with
+  | [] -> ()
+  | v :: tl -> ext_sv asg c c' v; svals_ext asg c c' tl
