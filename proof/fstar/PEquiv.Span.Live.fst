@@ -17,16 +17,18 @@ module S = PEquiv.Sem
 module L = PEquiv.Sem.Lemmas
 module M = FStar.Math.Lemmas
 
+(* A live register is an integer of at most 64 bits or a pointer: a slot has 64 value
+   bits and one poison bit. TInt widths are positive by type. *)
 let ty_ok (t:ty) : bool =
   match t with
-  | TInt w -> 0 < w && w <= 64
+  | TInt w -> w <= 64
   | TPtr -> true
   | _ -> false
 
 let fits_ty (t:ty) (v:S.value) : bool =
   match t, v with
-  | TInt w, S.VInt None -> 0 < w && w <= 64
-  | TInt w, S.VInt (Some x) -> 0 < w && w <= 64 && x < pow2 w
+  | TInt w, S.VInt None -> w <= 64
+  | TInt w, S.VInt (Some x) -> w <= 64 && x < pow2 w
   | TPtr, S.VPtr None -> true
   | TPtr, S.VPtr (Some x) -> x < pow2 64
   | _ -> false
@@ -107,7 +109,9 @@ let fresh_sc_ok (asg:assignment) (c:circuit) (s w:nat) (xo:option nat)
 let fresh_live (c:circuit) (s:nat) (t:ty) : option (circuit & svalue) =
   match t with
   | TInt w ->
-    if w = 0 || w > 64 then None
+    (* Wider values would overlap the next slot's variables. No state with such a value
+       meets the invariant (fits_ty), so the check is defensive. *)
+    if w > 64 then None
     else let (c', x) = fresh_sc c s w in Some (c', SInt x)
   | TPtr -> let (c', x) = fresh_sc c s 64 in Some (c', SPtr x)
   | _ -> None
