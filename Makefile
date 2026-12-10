@@ -71,3 +71,9 @@ test-e2e-checked: build/pequiv verify-fstar
 .PHONY: test-span-checked
 test-span-checked: build/pequiv verify-fstar
 	test/span-checked.sh
+
+# The two certified pairs of span mode must stay Equal; the Layer 2 test of
+# the mutation run on the span modules (needs the IR from test-span-checked).
+.PHONY: test-span-complete
+test-span-complete: build/pequiv verify-fstar
+	test/span-complete.sh
