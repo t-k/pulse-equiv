@@ -31,6 +31,27 @@ while IFS=$'\t' read -r name a b bytes expected needle; do
 done < test/cases.tsv
 
 generated=0
+while read -r width abi expected; do
+  name="layout_i${width}_${abi}"
+  input="$work/$name.ll"
+  printf 'target datalayout = "e-i%s:%s"\ndefine i32 @ok(ptr %%p) {\n  ret i32 5\n}\n' "$width" "$abi" > "$input"
+  if [ "$expected" = OracleEqual ] && [ -x "$llvm_as" ] && [ -z "${TEST_SKIP_LLVM_AS:-}" ]; then
+    "$llvm_as" "$input" -o /dev/null
+  fi
+  needle=-
+  if [ "$expected" = Unsupported ]; then
+    needle="aligns i$width to $abi bits"
+  fi
+  job "$name" "$expected" "$needle" "$input" ok test/fixtures/slot.ll ok 16
+  generated=$((generated + 1))
+done <<'EOF'
+8 16 Unsupported
+16 32 Unsupported
+64 128 Unsupported
+24 32 OracleEqual
+128 128 OracleEqual
+EOF
+
 while IFS=$'\t' read -r op shape flag rhs cfg rel; do
   [ "$op" = OP ] && continue
   name="binop_${op}_${shape}_${flag}_${rhs}_${cfg}_${rel}"
