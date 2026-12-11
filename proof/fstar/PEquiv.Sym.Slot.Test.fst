@@ -24,7 +24,8 @@ let env (alive:bool) (off:nat) (poison:bool) : senv =
 
 let value_reg (t:ty) : nat = match t with | TInt 64 -> 1 | TInt 32 -> 2 | _ -> 3
 
-let kept (r:option sres) : bool = match r with | Some (SOk _ _ _ _) -> true | _ -> false
+(* Kept: a result whose condition is not the constant false (that would never yield a leaf). *)
+let kept (r:option sres) : bool = match r with | Some (SOk _ _ _ g) -> g <> LConst false | _ -> false
 let dropped (r:option sres) : bool = match r with | Some SDrop -> true | _ -> false
 let refused (r:option sres) : bool = None? r
 

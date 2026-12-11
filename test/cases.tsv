@@ -203,3 +203,8 @@ slot_alloca_i24	test/fixtures/slot.ll:alloca_i24	test/fixtures/slot.ll:ok	16	Uns
 slot_alloca_big	test/fixtures/slot.ll:alloca_big	test/fixtures/slot.ll:ok	16	Unsupported	at most 1024 bytes
 slot_store_pointer	test/fixtures/slot.ll:store_pointer	test/fixtures/slot.ll:ok	16	Unsupported	store of type ptr
 slot_store_volatile	test/fixtures/slot.ll:store_volatile	test/fixtures/slot.ll:ok	16	Unsupported	volatile store
+gep_narrow_negative	test/fixtures/slot.ll:gep_narrow_negative	test/fixtures/slot.ll:ok	16	Unsupported	non-negative constant
+gep_nusw_alone	test/fixtures/slot.ll:gep_nusw_alone	test/fixtures/slot.ll:ok	16	Unsupported	nusw without inbounds
+layout_padded	test/fixtures/layout-padded.ll:ok	test/fixtures/slot.ll:ok	16	Unsupported	aligns i32 to 64 bits
+layout_index32	test/fixtures/layout-index32.ll:ok	test/fixtures/slot.ll:ok	16	Unsupported	pointers in address space 0
+layout_arm64	test/fixtures/layout-arm64.ll:ok	test/fixtures/slot.ll:ok	16	OracleEqual	-

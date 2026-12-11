@@ -1,6 +1,8 @@
 (* Executable semantics of the IR subset, with poison, undefined behaviour and
    loops (bounded by fuel). Memory is one read-only byte buffer; a pointer is a
-   byte offset into it, and the buffer starts at an address aligned to 16. *)
+   byte offset into it, and the buffer starts at an address aligned to 16. Local
+   objects (alloca) keep their state in the environment, under a register of
+   their own, and are addressed by slot pointers (see PEquiv.IR.IAlloca). *)
 module PEquiv.Sem
 
 open FStar.List.Tot

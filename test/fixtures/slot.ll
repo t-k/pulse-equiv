@@ -310,3 +310,18 @@ define i32 @slot_load_on_smt_path(ptr %p) {
   %v = load i32, ptr %o, align 4
   ret i32 %v
 }
+
+; getelementptr i8 255 is -1 (LLVM sign-extends the index): refused like a negative constant.
+define i32 @gep_narrow_negative(ptr %p) {
+  %q = getelementptr inbounds i8, ptr %p, i8 255
+  %v = load i8, ptr %q, align 1
+  %r = zext i8 %v to i32
+  ret i32 %r
+}
+
+define i32 @gep_nusw_alone(ptr %p) {
+  %q = getelementptr nusw i8, ptr %p, i64 1
+  %v = load i8, ptr %q, align 1
+  %r = zext i8 %v to i32
+  ret i32 %r
+}

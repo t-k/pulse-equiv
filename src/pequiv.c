@@ -866,6 +866,11 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   if (ins->nuw && !ins->inbounds) {
     unsupported(cur->line, "getelementptr nuw without inbounds is not supported");
   }
+  /* nusw alone promises that the signed address sum does not wrap, which also depends on where the
+     buffer lies; with inbounds it adds nothing to the bounds. */
+  if (ins->nusw && !ins->inbounds) {
+    unsupported(cur->line, "getelementptr nusw without inbounds is not supported");
+  }
   /* The step is the allocation size of the element type, which is its width in bytes for these
      types on both targets (i24 or i48 would be padded). */
   ty_t elem = parse_type(cur);
@@ -896,6 +901,10 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
     unsupported(cur->line, "getelementptr index must be a non-negative constant");
   }
   u128 index = parse_int_const(cur, index_ty.bits);
+  /* LLVM sign-extends the index: i8 255 is -1. */
+  if ((index >> (index_ty.bits - 1)) & 1) {
+    unsupported(cur->line, "getelementptr index must be a non-negative constant");
+  }
   if (index > MAX_CONTRACT_BYTES) {
     unsupported(cur->line, "getelementptr index is too large");
   }
@@ -1545,6 +1554,32 @@ static const char *entry_label(const fn_t *fn) {
 
 static void resolve_slots(fn_t *fn);
 
+/* The model takes the allocation size of iN (N = 8 .. 128) to be N / 8 bytes, which is the getelementptr
+   step and the size of an alloca, and pointers and their indices in address space 0 to be 64 bits.
+   A data layout that gives iN an ABI alignment above its size (padding it) or other pointer or index
+   widths is refused. */
+static void check_layout(const char *quoted, int line) {
+  size_t len = strlen(quoted);
+  if (len < 2 || quoted[0] != '"' || quoted[len - 1] != '"') {
+    unsupported(line, "malformed target datalayout");
+  }
+  char *spec = arena_strndup(quoted + 1, len - 2);
+  for (char *item = strtok(spec, "-"); item != NULL; item = strtok(NULL, "-")) {
+    unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
+    if (item[0] == 'i' && sscanf(item, "i%u:%u", &a, &b) == 2) {
+      if ((a == 8 || a == 16 || a == 32 || a == 64 || a == 128) && b > a) {
+        unsupported(line, "a datalayout that aligns i%u to %u bits is not supported", a, b);
+      }
+    } else if (item[0] == 'p' && (item[1] == ':' || (item[1] == '0' && item[2] == ':'))) {
+      int n = sscanf(item + (item[1] == ':' ? 2 : 3), "%u:%u:%u:%u", &a, &b, &c, &d);
+      (void)e;
+      if (n < 1 || a != 64 || (n == 4 && d != 64)) {
+        unsupported(line, "a datalayout with %s pointers in address space 0 is not supported", item);
+      }
+    }
+  }
+}
+
 static fn_t *parse_module(const char *path, const char *fn_name) {
   g_file = path;
   size_t len = 0;
@@ -1585,6 +1620,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
       if (cur.count >= 4 && strcmp(cur.tok[0], "target") == 0 && strcmp(cur.tok[1], "datalayout") == 0) {
         have_layout = true;
         little_endian = cur.tok[3][0] == '"' && cur.tok[3][1] == 'e';
+        check_layout(cur.tok[3], line);
       }
       if (strcmp(cur.tok[0], "define") != 0) {
         continue;
