@@ -208,3 +208,4 @@ gep_nusw_alone	test/fixtures/slot.ll:gep_nusw_alone	test/fixtures/slot.ll:ok	16	
 layout_padded	test/fixtures/layout-padded.ll:ok	test/fixtures/slot.ll:ok	16	Unsupported	aligns i32 to 64 bits
 layout_index32	test/fixtures/layout-index32.ll:ok	test/fixtures/slot.ll:ok	16	Unsupported	pointers in address space 0
 layout_arm64	test/fixtures/layout-arm64.ll:ok	test/fixtures/slot.ll:ok	16	OracleEqual	-
+layout_wider	test/fixtures/layout-wider.ll:ok	test/fixtures/slot.ll:ok	16	Unsupported	aligns i256 to 256 bits

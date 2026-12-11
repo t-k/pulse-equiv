@@ -1567,7 +1567,9 @@ static void check_layout(const char *quoted, int line) {
   for (char *item = strtok(spec, "-"); item != NULL; item = strtok(NULL, "-")) {
     unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
     if (item[0] == 'i' && sscanf(item, "i%u:%u", &a, &b) == 2) {
-      if ((a == 8 || a == 16 || a == 32 || a == 64 || a == 128) && b > a) {
+      /* A width without its own entry takes the alignment of the next wider one, and i8 .. i64
+         always have one, so an entry wider than 128 bits can pad i128 only. */
+      if (((a == 8 || a == 16 || a == 32 || a == 64 || a == 128) && b > a) || (a > 128 && b > 128)) {
         unsupported(line, "a datalayout that aligns i%u to %u bits is not supported", a, b);
       }
     } else if (item[0] == 'p' && (item[1] == ':' || (item[1] == '0' && item[2] == ':'))) {
