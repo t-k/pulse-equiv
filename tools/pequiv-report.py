@@ -24,19 +24,19 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def git_revision(root: str) -> str:
+def git_revision(root: str) -> tuple[str, bool]:
+    rev = "unknown"
+    dirty = False
     try:
-        r = subprocess.run(
-            ["git", "-C", root, "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        r = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
         if r.returncode == 0:
-            return r.stdout.strip()
+            rev = r.stdout.strip()
+        s = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True, check=False)
+        if s.returncode == 0:
+            dirty = bool(s.stdout.strip())
     except OSError:
         pass
-    return "unknown"
+    return rev, dirty
 
 
 def parse_verdict(output: str) -> str:
@@ -61,8 +61,13 @@ def main(argv=None) -> int:
 
     file_a, fn_a = args.a
     file_b, fn_b = args.b
-    pequiv_bin = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
+    default_pequiv = os.path.join(ROOT, "build", "pequiv")
+    pequiv_bin = os.environ.get("PEQUIV", default_pequiv)
     pair_checker = os.path.join(ROOT, "build", "pair-checker")
+
+    # Hash inputs and binaries before running the checker so the record matches what ran.
+    sha_a = sha256_file(file_a) if os.path.isfile(file_a) else None
+    sha_b = sha256_file(file_b) if os.path.isfile(file_b) else None
 
     if args.mode == "smt":
         cmd = [
@@ -72,6 +77,7 @@ def main(argv=None) -> int:
             "--bytes", str(args.bytes),
             "--timeout", str(args.timeout),
         ]
+        translator_bin = pequiv_bin
         checker_bin = pequiv_bin
     else:
         cmd = [
@@ -81,7 +87,13 @@ def main(argv=None) -> int:
             str(args.bytes),
             str(args.fuel),
         ]
+        # tools/check-pair.sh always invokes build/pequiv.
+        translator_bin = default_pequiv
         checker_bin = pair_checker
+
+    sha_translator = sha256_file(translator_bin) if os.path.isfile(translator_bin) else None
+    sha_checker = sha256_file(checker_bin) if os.path.isfile(checker_bin) else None
+    rev, dirty = git_revision(ROOT)
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
     combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
@@ -104,16 +116,17 @@ def main(argv=None) -> int:
         "side_a": {
             "file": file_a,
             "function": fn_a,
-            "sha256": sha256_file(file_a) if os.path.isfile(file_a) else None,
+            "sha256": sha_a,
         },
         "side_b": {
             "file": file_b,
             "function": fn_b,
-            "sha256": sha256_file(file_b) if os.path.isfile(file_b) else None,
+            "sha256": sha_b,
         },
-        "translator_revision": git_revision(ROOT),
-        "translator_sha256": sha256_file(pequiv_bin) if os.path.isfile(pequiv_bin) else None,
-        "checker_sha256": sha256_file(checker_bin) if os.path.isfile(checker_bin) else None,
+        "translator_revision": rev,
+        "translator_dirty": dirty,
+        "translator_sha256": sha_translator,
+        "checker_sha256": sha_checker,
         "raw_output": combined.strip(),
     }
 

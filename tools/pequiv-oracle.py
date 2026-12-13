@@ -43,16 +43,38 @@ def find_clang() -> str:
     return shutil.which("clang") or "clang"
 
 
-def parse_ret_bits(ll_path: str, fn_name: str):
+def parse_signature(ll_path: str, fn_name: str):
+    """Return (ret_bits, is_single_ptr_param) or (None, False)."""
     target = f"@{fn_name}("
     with open(ll_path) as f:
         for line in f:
             s = line.strip()
             if s.startswith("define ") and target in s:
-                m = re.search(r"\bi(1|8|16|32|64)\s+@" + re.escape(fn_name) + r"\(", s)
-                if m:
-                    return int(m.group(1))
-    return None
+                m_ret = re.search(r"\bi(1|8|16|32|64)\s+@" + re.escape(fn_name) + r"\(([^)]*)\)", s)
+                if not m_ret:
+                    return None, False
+                ret_bits = int(m_ret.group(1))
+                params_str = m_ret.group(2).strip()
+                if not params_str:
+                    return ret_bits, False
+                # Split top-level commas (ignore commas inside range(...) or captures(...))
+                parts = []
+                depth = 0
+                cur = []
+                for ch in params_str:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                    elif ch == "," and depth == 0:
+                        parts.append("".join(cur).strip())
+                        cur = []
+                        continue
+                    cur.append(ch)
+                parts.append("".join(cur).strip())
+                is_single_ptr = len(parts) == 1 and re.match(r"^ptr\b", parts[0]) is not None
+                return ret_bits, is_single_ptr
+    return None, False
 
 
 def parse_verdict_and_bytes(output: str):
@@ -69,14 +91,23 @@ def parse_verdict_and_bytes(output: str):
                 witness_bytes = [int(t, 16) for t in toks]
             except ValueError:
                 pass
+        m = re.match(r"^witness:\s*bytes\s*\[([^\]]*)\]", line)
+        if m:
+            toks = m.group(1).strip().split()
+            try:
+                witness_bytes = [int(t, 10) for t in toks]
+            except ValueError:
+                pass
     return verdict, witness_bytes
 
 
 def run_native_compare(file_a: str, fn_a: str, file_b: str, fn_b: str, nbytes: int, vectors):
-    bits_a = parse_ret_bits(file_a, fn_a)
-    bits_b = parse_ret_bits(file_b, fn_b)
+    bits_a, single_ptr_a = parse_signature(file_a, fn_a)
+    bits_b, single_ptr_b = parse_signature(file_b, fn_b)
     if bits_a is None or bits_b is None or bits_a != bits_b:
         return {"status": "skipped", "reason": "non-scalar or mismatched return width"}
+    if not (single_ptr_a and single_ptr_b):
+        return {"status": "skipped", "reason": "native oracle only executes single-ptr functions"}
 
     clang = find_clang()
     ctype = {1: "uint8_t", 8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}[bits_a]
@@ -110,20 +141,22 @@ def run_native_compare(file_a: str, fn_a: str, file_b: str, fn_b: str, nbytes: i
         rows = []
         for vec in vectors:
             padded = (vec + [0] * nbytes)[:nbytes]
-            rows.append("{" + ", ".join(str(b & 0xFF) for b in padded) + "}")
+            rows.append("{{" + ", ".join(str(b & 0xFF) for b in padded) + "}}")
         with open(harness_c, "w") as f:
             f.write(
+                "#include <stdalign.h>\n"
                 "#include <stdint.h>\n"
                 "#include <stdio.h>\n"
                 f"extern {ctype} oracle_fn_a(const uint8_t *p);\n"
                 f"extern {ctype} oracle_fn_b(const uint8_t *p);\n"
-                f"static const uint8_t vecs[{len(rows)}][{max(1, nbytes)}] = {{\n  "
+                f"typedef struct {{ alignas(16) uint8_t data[{max(1, nbytes)}]; }} aligned_buf_t;\n"
+                f"static const aligned_buf_t vecs[{len(rows)}] = {{\n  "
                 + ",\n  ".join(rows)
                 + "\n};\n"
                 "int main(void) {\n"
                 f"  for (size_t i = 0; i < {len(rows)}; i++) {{\n"
-                f"    uint64_t a = (uint64_t)oracle_fn_a(vecs[i]) & {mask}ULL;\n"
-                f"    uint64_t b = (uint64_t)oracle_fn_b(vecs[i]) & {mask}ULL;\n"
+                f"    uint64_t a = (uint64_t)oracle_fn_a(vecs[i].data) & {mask}ULL;\n"
+                f"    uint64_t b = (uint64_t)oracle_fn_b(vecs[i].data) & {mask}ULL;\n"
                 '    printf("%zu %llu %llu\\n", i, (unsigned long long)a, (unsigned long long)b);\n'
                 "  }\n"
                 "  return 0;\n"
@@ -195,6 +228,8 @@ def main(argv=None) -> int:
         ]
     peq = subprocess.run(cmd, capture_output=True, text=True)
     verdict, witness_bytes = parse_verdict_and_bytes(peq.stdout)
+    if peq.returncode >= 3 or verdict.startswith("Unknown") or verdict.startswith("Error"):
+        contradictions.append(f"PulseEquiv did not produce a definitive verdict (rc={peq.returncode}, verdict={verdict})")
 
     # 3. Native execution oracle on deterministic boundary vectors (+ witness if present)
     vectors = [
@@ -210,7 +245,9 @@ def main(argv=None) -> int:
     native_result = {"status": "skipped", "reason": "input IR invalid"}
     if llvm_as_result["status"] != "invalid_ir" and args.bytes >= 1:
         native_result = run_native_compare(file_a, fn_a, file_b, fn_b, args.bytes, vectors)
-        if native_result["status"] == "ok":
+        if native_result["status"] in ("compile_error", "runtime_error"):
+            contradictions.append(f"native oracle failed ({native_result['status']})")
+        elif native_result["status"] == "ok":
             is_equal = verdict in ("OracleEqual", "Equal (checked)")
             if is_equal and native_result["mismatches"]:
                 contradictions.append(
@@ -219,7 +256,19 @@ def main(argv=None) -> int:
 
     # 4. Alive2 (optional)
     alive_tv = shutil.which("alive-tv")
-    alive2_result = {"status": "skipped", "reason": "alive-tv not installed"} if not alive_tv else {"status": "available", "tool": alive_tv}
+    if not alive_tv:
+        alive2_result = {"status": "skipped", "reason": "alive-tv not installed"}
+    elif llvm_as_result["status"] == "invalid_ir":
+        alive2_result = {"status": "skipped", "reason": "input IR invalid"}
+    else:
+        ar = subprocess.run([alive_tv, "--func=" + fn_a, file_a, file_b], capture_output=True, text=True)
+        alive2_result = {
+            "status": "ok" if ar.returncode == 0 else "nonzero",
+            "tool": alive_tv,
+            "returncode": ar.returncode,
+            "stdout": ar.stdout.strip()[:2000],
+            "stderr": ar.stderr.strip()[:2000],
+        }
 
     report = {
         "mode": args.mode,

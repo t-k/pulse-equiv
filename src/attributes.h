@@ -22,9 +22,9 @@ typedef struct {
   int cap;
 } attr_table_t;
 
-static void record_attr_group_ref(fn_t *fn, uint32_t id, int line) {
+static void record_attr_group_ref(fn_t *fn, uint32_t id, int line, bool is_call) {
   for (int i = 0; i < fn->attr_group_count; i++) {
-    if (fn->attr_groups[i] == id) {
+    if (fn->attr_groups[i] == id && fn->attr_group_is_call[i] == is_call) {
       return;
     }
   }
@@ -33,6 +33,7 @@ static void record_attr_group_ref(fn_t *fn, uint32_t id, int line) {
   }
   fn->attr_groups[fn->attr_group_count] = id;
   fn->attr_group_lines[fn->attr_group_count] = line;
+  fn->attr_group_is_call[fn->attr_group_count] = is_call;
   fn->attr_group_count++;
 }
 
@@ -173,7 +174,7 @@ static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool is_group
     parse_memory_attr(cur, forbids_argmem_read);
     return;
   }
-  if (is_group && tok[0] == '"') {
+  if (tok[0] == '"') {
     if (!is_known_quoted_attr(tok)) {
       unsupported(cur->line, "unsupported quoted function attribute %s", tok);
     }
@@ -186,6 +187,7 @@ static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool is_group
     }
     return;
   }
+  (void)is_group;
   unsupported(cur->line, "unsupported function attribute '%s'", tok);
 }
 
@@ -193,7 +195,7 @@ static void parse_fn_trailing_attrs(cur_t *cur, fn_t *fn) {
   while (cur->pos < cur->count && strcmp(peek(cur), "{") != 0) {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
-      record_attr_group_ref(fn, id, cur->line);
+      record_attr_group_ref(fn, id, cur->line, false);
     } else {
       parse_attr_item(cur, &fn->forbids_argmem_read, false);
     }
@@ -229,8 +231,10 @@ static void validate_fn_attr_groups(const attr_table_t *table, fn_t *fn) {
     (void)parse_small(&cur, "an attribute group number");
     expect(&cur, "=");
     expect(&cur, "{");
+    bool dummy_forbids = false;
+    bool *forbids_ptr = fn->attr_group_is_call[r] ? &dummy_forbids : &fn->forbids_argmem_read;
     while (cur.pos < cur.count && strcmp(peek(&cur), "}") != 0) {
-      parse_attr_item(&cur, &fn->forbids_argmem_read, true);
+      parse_attr_item(&cur, forbids_ptr, true);
     }
     expect(&cur, "}");
     if (cur.pos != cur.count) {

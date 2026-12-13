@@ -33,6 +33,7 @@ test-asan: build/pequiv-asan
 
 # Emit fresh consumer IR under build/e2e without running Z3 checks.
 e2e-ir: build/pequiv
+	rm -rf build/e2e
 	E2E_EMIT_ONLY=1 PEQUIV=build/pequiv test/e2e-consumers.sh
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).

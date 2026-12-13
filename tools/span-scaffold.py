@@ -49,7 +49,7 @@ def parse_function_blocks(path: str, fn_name: str):
                 if m_phi:
                     cur["phis"].append({"reg": m_phi.group(1), "ty": m_phi.group(2).strip()})
 
-            if s.startswith("br ") or s.startswith("switch "):
+            if s.startswith("br ") or s.startswith("switch ") or re.match(r"^i\d+\s+-?\d+\s*,\s*label\s+%", s):
                 for lbl in re.findall(r"label\s+%([A-Za-z0-9_.$]+)", s):
                     if lbl not in cur["succs"]:
                         cur["succs"].append(lbl)
@@ -60,16 +60,44 @@ def parse_function_blocks(path: str, fn_name: str):
 
 
 def find_loop_headers(blocks):
+    """Detect natural loop headers via dominator back-edges (independent of block order)."""
     idx_by_label = {b["label"]: b["index"] for b in blocks}
-    headers = []
-    for b in blocks:
-        for succ in b["succs"]:
-            s_idx = idx_by_label.get(succ)
-            if s_idx is not None and s_idx <= b["index"]:
-                if s_idx not in headers:
-                    headers.append(s_idx)
-    headers.sort()
-    return [blocks[i] for i in headers]
+    n = len(blocks)
+    succs = {i: [idx_by_label[lbl] for lbl in blocks[i]["succs"] if lbl in idx_by_label] for i in range(n)}
+    # Reachability from entry block 0
+    reachable = set()
+    stack = [0]
+    while stack:
+        u = stack.pop()
+        if u in reachable:
+            continue
+        reachable.add(u)
+        for v in succs[u]:
+            if v not in reachable:
+                stack.append(v)
+    preds = {i: [] for i in reachable}
+    for u in reachable:
+        for v in succs[u]:
+            if v in reachable:
+                preds[v].append(u)
+    # Iterative dominator computation
+    dom = {u: ({0} if u == 0 else set(reachable)) for u in reachable}
+    changed = True
+    while changed:
+        changed = False
+        for u in reachable:
+            if u == 0:
+                continue
+            new_dom = set.intersection(*(dom[p] for p in preds[u])) | {u} if preds[u] else {u}
+            if new_dom != dom[u]:
+                dom[u] = new_dom
+                changed = True
+    headers = set()
+    for u in reachable:
+        for v in succs[u]:
+            if v in dom[u]:
+                headers.add(v)
+    return [blocks[i] for i in sorted(headers)]
 
 
 def fstar_ty(llvm_ty: str) -> str:

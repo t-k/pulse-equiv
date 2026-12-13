@@ -85,6 +85,14 @@ def parse_output(output: str):
         if m:
             bytes_hex = [tok for tok in m.group(1).strip().split() if tok]
             continue
+        m = re.match(r"^witness:\s*bytes\s*\[([^\]]*)\]", line)
+        if m:
+            toks = m.group(1).strip().split()
+            try:
+                bytes_hex = [f"{int(tok, 10):02x}" for tok in toks]
+            except ValueError:
+                pass
+            continue
         m = re.match(r"^(arg\.\d+|A\.ret|B\.ret)\s*=\s*(.+?)\s*$", line)
         if m:
             bindings[m.group(1)] = parse_smt_int(m.group(2))

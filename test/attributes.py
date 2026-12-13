@@ -332,6 +332,94 @@ def main() -> int:
             print(f"FAIL P1-2 (nonzero with unsat): expected rc=3 Unknown, got rc={r.returncode} out={r.stdout!r}")
             fails += 1
 
+        # 6. Review round-1 regressions:
+        # 6a. cttz argument combining noundef + range must be refused (Unsupported)
+        p_nr = os.path.join(tmp, "cttz_noundef_range.ll")
+        with open(p_nr, "w") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+                "declare i32 @llvm.cttz.i32(i32, i1 immarg)\n"
+                "define i32 @plain(ptr %p) {\n  ret i32 0\n}\n"
+                "define i32 @combo(ptr %p) {\n"
+                "  %y = call i32 @llvm.cttz.i32(i32 noundef range(i32 1, 3) 0, i1 false)\n"
+                "  ret i32 0\n"
+                "}\n"
+            )
+        r = run_cmd([PEQUIV_CHECK, "--a", p_nr, "plain", "--b", p_nr, "combo", "--bytes", "1"], env=env)
+        if r.returncode == 2 and "verdict: Unsupported" in r.stdout:
+            passed += 1
+        else:
+            print(f"FAIL cttz noundef+range: expected rc=2 Unsupported, got rc={r.returncode} out={r.stdout!r}")
+            fails += 1
+
+        # 6b. Call-site memory(none) must NOT forbid loads in caller; fn-level memory(none) MUST forbid them
+        p_cm = os.path.join(tmp, "call_mem_none.ll")
+        with open(p_cm, "w") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+                "declare i32 @llvm.cttz.i32(i32, i1 immarg)\n"
+                'define i32 @caller_ok(ptr %p) "frame-pointer"="non-leaf" {\n'
+                "  %b = load i8, ptr %p, align 1\n"
+                "  %z = zext i8 %b to i32\n"
+                "  %c = call i32 @llvm.cttz.i32(i32 %z, i1 false) #0\n"
+                "  ret i32 %c\n"
+                "}\n"
+                "define i32 @caller_bad(ptr %p) #0 {\n"
+                "  %b = load i8, ptr %p, align 1\n"
+                "  %z = zext i8 %b to i32\n"
+                "  ret i32 %z\n"
+                "}\n"
+                "  attributes #0 = { memory(none) }\n"
+            )
+        r = run_cmd([PEQUIV, "tokens", "--fn", p_cm, "caller_ok"])
+        if r.returncode == 0:
+            passed += 1
+        else:
+            print(f"FAIL call-site memory(none) with caller load: expected rc=0, got rc={r.returncode} err={r.stderr!r}")
+            fails += 1
+        r = run_cmd([PEQUIV, "tokens", "--fn", p_cm, "caller_bad"])
+        if r.returncode == 2:
+            passed += 1
+        else:
+            print(f"FAIL fn-level memory(none) with load: expected rc=2, got rc={r.returncode}")
+            fails += 1
+
+        # 6c. Incomplete witness (sat only, no bytes) -> Unknown (exit 3)
+        fake_z3_sat_only = os.path.join(tmp, "fake_z3_sat_only.sh")
+        m2 = os.path.join(tmp, "z3_called_2")
+        with open(fake_z3_sat_only, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                f'if [ ! -f "{m2}" ]; then\n'
+                f'  touch "{m2}"\n'
+                "  printf 'unsat\\nunsat\\nsat\\n'\n"
+                "  exit 0\n"
+                "fi\n"
+                "printf 'sat\\n'\n"
+                "exit 0\n"
+            )
+        os.chmod(fake_z3_sat_only, os.stat(fake_z3_sat_only).st_mode | stat.S_IXUSR)
+        r = run_cmd([PEQUIV_CHECK, "--a", basic, "ret_b0", "--b", basic, "ret_b0", "--bytes", "1"],
+                    env=dict(env, Z3_EXE=fake_z3_sat_only))
+        if r.returncode == 3 and "verdict: Unknown" in r.stdout:
+            passed += 1
+        else:
+            print(f"FAIL incomplete witness: expected rc=3 Unknown, got rc={r.returncode} out={r.stdout!r}")
+            fails += 1
+
+        # 6d. Many (error ...) lines must not SIGPIPE before printing Unknown (exit 3)
+        fake_z3_many_err = os.path.join(tmp, "fake_z3_many_err.sh")
+        with open(fake_z3_many_err, "w") as f:
+            f.write('#!/bin/sh\ni=0; while [ "$i" -lt 2000 ]; do echo "(error \\"boom\\")"; i=$((i+1)); done\nexit 0\n')
+        os.chmod(fake_z3_many_err, os.stat(fake_z3_many_err).st_mode | stat.S_IXUSR)
+        r = run_cmd([PEQUIV_CHECK, "--a", basic, "ret_b0", "--b", basic, "ret_b0", "--bytes", "1"],
+                    env=dict(env, Z3_EXE=fake_z3_many_err))
+        if r.returncode == 3 and "verdict: Unknown" in r.stdout:
+            passed += 1
+        else:
+            print(f"FAIL many errors SIGPIPE: expected rc=3 Unknown, got rc={r.returncode} out={r.stdout!r}")
+            fails += 1
+
     print(f"attributes: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
 

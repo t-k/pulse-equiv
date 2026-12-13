@@ -12,10 +12,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 pequiv=${PEQUIV:-$here/../build/pequiv}
 z3_bin=${Z3_EXE:-$(command -v z3 2>/dev/null || echo /opt/homebrew/bin/z3)}
 timeout=60
+contract_bytes=""
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --timeout) timeout="${2:?--timeout needs seconds}"; shift 2 ;;
+    --bytes) contract_bytes="${2:?--bytes needs a count}"; args+=("$1" "$2"); shift 2 ;;
     *) args+=("$1"); shift ;;
   esac
 done
@@ -51,7 +53,7 @@ fi
 # A solver error means part of the script was not understood; the remaining answers would
 # then be about a different formula, so they must not be trusted.
 if grep -q '(error' "$scratch/all.out"; then
-  grep '(error' "$scratch/all.out" | head -n 5
+  awk '/\(error/ { print; if (++n == 5) exit }' "$scratch/all.out"
   echo "verdict: Unknown (solver reported an error)"
   exit 3
 fi
@@ -75,14 +77,25 @@ set +e
 "$z3_bin" -T:"$timeout" "$scratch/one.smt2" > "$scratch/one.out" 2>&1
 z3_rc=$?
 set -e
-if [ "$z3_rc" -ne 0 ] || grep -q '(error' "$scratch/one.out" || ! grep -q '^sat$' "$scratch/one.out"; then
+wit_answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/one.out" | tr '\n' ' ' | sed 's/ $//' || true)
+if [ "$z3_rc" -ne 0 ] || grep -q '(error' "$scratch/one.out" || [ "$wit_answers" != "sat" ]; then
   cat "$scratch/one.out"
   echo "verdict: Unknown (witness query failed with status $z3_rc)"
   exit 3
 fi
-bytes=$(grep -E '\(m[0-9]+ #x[0-9a-f]{2}\)' "$scratch/one.out" | sed -E 's/.*\(m([0-9]+) #x([0-9a-f]{2})\).*/\1 \2/' | sort -n | awk '{printf " %s", $2}')
+byte_lines=$(grep -E '\(m[0-9]+ #x[0-9a-f]{2}\)' "$scratch/one.out" | sed -E 's/.*\(m([0-9]+) #x([0-9a-f]{2})\).*/\1 \2/' || true)
+byte_count=$(printf '%s\n' "$byte_lines" | awk 'NF == 2 { c++ } END { print c + 0 }')
+if [ -n "$contract_bytes" ] && [ "$byte_count" -ne "$contract_bytes" ]; then
+  cat "$scratch/one.out"
+  echo "verdict: Unknown (incomplete witness: expected $contract_bytes bytes, got $byte_count)"
+  exit 3
+fi
+bytes=$(printf '%s\n' "$byte_lines" | awk 'NF == 2' | sort -n | awk '{printf " %s", $2}')
 echo "bytes:$bytes"
-grep -E '\|(arg\.[0-9]+|A\.ret|B\.ret)\|' "$scratch/one.out" | sed -E 's/^[ (]*\|([^|]+)\| ([^)]+)\).*/\1 = \2/'
+bindings=$(grep -E '\|(arg\.[0-9]+|A\.ret|B\.ret)\|' "$scratch/one.out" | sed -E 's/^[ (]*\|([^|]+)\| ([^)]+)\).*/\1 = \2/' || true)
+if [ -n "$bindings" ]; then
+  printf '%s\n' "$bindings"
+fi
 case "$failing" in
   1) echo "verdict: UndefinedA" ;;
   2) echo "verdict: UndefinedB" ;;

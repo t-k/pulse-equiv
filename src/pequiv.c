@@ -329,6 +329,7 @@ typedef struct {
   bool forbids_argmem_read;
   uint32_t attr_groups[MAX_ATTR_REFS];
   int attr_group_lines[MAX_ATTR_REFS];
+  bool attr_group_is_call[MAX_ATTR_REFS];
   int attr_group_count;
 } fn_t;
 
@@ -669,7 +670,7 @@ static void parse_trailer(cur_t *cur, fn_t *fn) {
   while (cur->pos < cur->count) {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
-      record_attr_group_ref(fn, id, cur->line);
+      record_attr_group_ref(fn, id, cur->line, true);
       continue;
     }
     expect(cur, ",");
@@ -1334,6 +1335,9 @@ static void parse_call(cur_t *cur, ins_t *ins) {
       (ins->arg_range.present && ins->arg_range.bits != ins->ty.bits)) {
     unsupported(cur->line, "range attribute width does not match the call type");
   }
+  if (ins->arg_noundef[0] && ins->arg_range.present) {
+    unsupported(cur->line, "combining noundef and range on a cttz argument is not supported");
+  }
   ins->op = OP_CTTZ;
 }
 
@@ -1667,7 +1671,11 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
        so a large table elsewhere in the module does not stop the parse. */
     size_t width = end - start;
     if (!in_body) {
-      if (width >= 10 && strncmp(text + start, "attributes", 10) == 0) {
+      size_t lead = 0;
+      while (lead < width && (text[start + lead] == ' ' || text[start + lead] == '\t')) {
+        lead++;
+      }
+      if (width - lead >= 10 && strncmp(text + start + lead, "attributes", 10) == 0) {
         attr_table_add(&attr_table, text + start, width, line);
         start = end + 1;
         continue;

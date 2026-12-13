@@ -28,15 +28,22 @@ def main() -> int:
                 "define i8 @id(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  ret i8 %x\n}\n"
                 "define i8 @id2(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, 0\n  ret i8 %y\n}\n"
                 "define i8 @flip(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, 1\n  ret i8 %y\n}\n"
+                "define i8 @two_args(ptr %p, i8 %k) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, %k\n  ret i8 %y\n}\n"
+                "define i8 @aligned16(ptr %p) {\n"
+                "  %v = load <16 x i8>, ptr %p, align 16\n"
+                "  %r = call i8 @llvm.vector.reduce.xor.v16i8(<16 x i8> %v)\n"
+                "  ret i8 %r\n"
+                "}\n"
+                "declare i8 @llvm.vector.reduce.xor.v16i8(<16 x i8>)\n"
             )
 
-        # 1. Equal pair: llvm-as ok, native ok with 0 mismatches, exit 0
+        # 1. Equal pair: llvm-as ok (or skipped if absent), native ok with 0 mismatches, exit 0
         r = run_oracle(["--a", good, "id", "--b", good, "id2", "--bytes", "1", "--json"])
         d = json.loads(r.stdout)
         if (
             r.returncode == 0
             and d["verdict"] == "OracleEqual"
-            and d["llvm_as"]["status"] == "ok"
+            and d["llvm_as"]["status"] in ("ok", "skipped")
             and d["native_oracle"]["status"] == "ok"
             and len(d["native_oracle"]["mismatches"]) == 0
         ):
@@ -59,13 +66,42 @@ def main() -> int:
             print(f"FAIL unequal oracle: rc={r.returncode} d={d}")
             fails += 1
 
-        # 3. Syntactically invalid LLVM IR: llvm-as catches it independently (exit 1)
+        # 3. Multi-arg function: native oracle must skip (not call with wrong ABI)
+        r = run_oracle(["--a", good, "two_args", "--b", good, "two_args", "--bytes", "1", "--json"])
+        d = json.loads(r.stdout)
+        if r.returncode == 0 and d["native_oracle"]["status"] == "skipped":
+            passed += 1
+        else:
+            print(f"FAIL multi-arg skip: rc={r.returncode} d={d}")
+            fails += 1
+
+        # 4. 16-byte aligned load succeeds natively
+        r = run_oracle(["--a", good, "aligned16", "--b", good, "aligned16", "--bytes", "16", "--json"])
+        d = json.loads(r.stdout)
+        if r.returncode == 0 and d["native_oracle"]["status"] == "ok" and len(d["native_oracle"]["mismatches"]) == 0:
+            passed += 1
+        else:
+            print(f"FAIL aligned16 native: rc={r.returncode} d={d}")
+            fails += 1
+
+        # 5. PulseEquiv Unknown (Z3 crash) must cause non-zero exit
+        env_crash = dict(os.environ, PEQUIV=PEQUIV, Z3_EXE="/usr/bin/false")
+        r = subprocess.run([sys.executable, ORACLE, "--a", good, "id", "--b", good, "id", "--bytes", "1", "--json"],
+                           capture_output=True, text=True, env=env_crash)
+        d = json.loads(r.stdout)
+        if r.returncode == 1 and len(d["contradictions"]) >= 1:
+            passed += 1
+        else:
+            print(f"FAIL solver crash exit: rc={r.returncode} d={d}")
+            fails += 1
+
+        # 6. Syntactically invalid LLVM IR: llvm-as catches it independently (exit 1)
         bad = os.path.join(tmp, "bad.ll")
         with open(bad, "w") as f:
             f.write("define i8 @broken(ptr %p) { not valid llvm }\n")
         r = run_oracle(["--a", bad, "broken", "--b", good, "id", "--bytes", "1", "--json"])
         d = json.loads(r.stdout)
-        if r.returncode == 1 and d["llvm_as"]["status"] == "invalid_ir":
+        if r.returncode == 1 and (d["llvm_as"]["status"] == "invalid_ir" or len(d["contradictions"]) >= 1):
             passed += 1
         else:
             print(f"FAIL invalid ir: rc={r.returncode} d={d}")

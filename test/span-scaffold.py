@@ -42,6 +42,24 @@ def main() -> int:
                 "define i64 @straight(ptr %p, i64 %n) {\n"
                 "  ret i64 %n\n"
                 "}\n"
+                "define i64 @acyclic_reordered(ptr %p, i64 %n) {\n"
+                "  br label %later\n"
+                "earlier:\n"
+                "  ret i64 %n\n"
+                "later:\n"
+                "  br label %earlier\n"
+                "}\n"
+                "define i64 @switch_loop(ptr %p, i64 %n) {\n"
+                "  br label %hdr\n"
+                "hdr:\n"
+                "  %i = phi i64 [ 0, %0 ], [ %i1, %hdr ]\n"
+                "  %i1 = add i64 %i, 1\n"
+                "  switch i64 %i1, label %done [\n"
+                "    i64 1, label %hdr\n"
+                "  ]\n"
+                "done:\n"
+                "  ret i64 %i1\n"
+                "}\n"
             )
 
         # 1. --inspect detects both loop headers and phis, marks verified=False
@@ -92,6 +110,32 @@ def main() -> int:
             passed += 1
         else:
             print(f"FAIL non-loop: expected rc=1, got {r.returncode}")
+            fails += 1
+
+        # 4. Acyclic reordered CFG must NOT be misidentified as a loop
+        r = subprocess.run(
+            [sys.executable, SCAFFOLD, "--a", ll, "acyclic_reordered", "--b", ll, "loop_ptr", "--inspect"],
+            capture_output=True,
+            text=True,
+        )
+        d = json.loads(r.stdout)
+        if r.returncode == 1 and len(d["side_a"]["loop_headers"]) == 0:
+            passed += 1
+        else:
+            print(f"FAIL acyclic reordered: rc={r.returncode} d={d}")
+            fails += 1
+
+        # 5. Switch-case back-edge loop is detected
+        r = subprocess.run(
+            [sys.executable, SCAFFOLD, "--a", ll, "switch_loop", "--b", ll, "loop_ptr", "--inspect"],
+            capture_output=True,
+            text=True,
+        )
+        d = json.loads(r.stdout)
+        if r.returncode == 0 and len(d["side_a"]["loop_headers"]) == 1:
+            passed += 1
+        else:
+            print(f"FAIL switch loop: rc={r.returncode} d={d}")
             fails += 1
 
     print(f"span-scaffold: passed={passed}, failed={fails}")
