@@ -55,6 +55,9 @@ translate() { # FILE FN OUT SIDE
 }
 translate "$A_LL" "$FN_A" "$work/a.tokens" A
 translate "$B_LL" "$FN_B" "$work/b.tokens" B
+if [ "${#OUT_FLAGS[@]}" -gt 0 ]; then
+  echo "contract: disjoint output buffer (${OUT_FLAGS[*]})"
+fi
 # A run that exceeds the limit proves nothing: report it as Unknown.
 limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0

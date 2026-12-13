@@ -359,6 +359,7 @@ typedef struct {
   uint32_t out_bytes;
   bool out_init_zero;
   bool out_writeonly;
+  bool out_readonly;
   uint32_t attr_groups[MAX_ATTR_REFS];
   int attr_group_lines[MAX_ATTR_REFS];
   bool attr_group_is_call[MAX_ATTR_REFS];
@@ -1664,7 +1665,7 @@ static void parse_define(cur_t *cur, fn_t *fn) {
   static const char *const harmless[] = {"noundef",   "zeroext", "signext", "dso_local",
                                          "internal",  "hidden",  "private", "local_unnamed_addr",
                                          "unnamed_addr", "fastcc"};
-  static const char *const harmless_param[] = {"noundef", "readonly", "nonnull", "noalias",
+  static const char *const harmless_param[] = {"noundef", "nonnull", "noalias",
                                                "nocapture", "zeroext", "signext"};
   expect(cur, "define");
   bool have_type = false;
@@ -1715,6 +1716,10 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       }
       if (known) {
         cur->pos++;
+      } else if (accept(cur, "readonly")) {
+        if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param) {
+          fn->out_readonly = true;
+        }
       } else if (accept(cur, "captures")) {
         /* captures(address) lets the body observe the address only, and
            captures(address_is_null) only whether it is null; the accepted subset cannot store,
@@ -2056,6 +2061,9 @@ static void resolve_slots(fn_t *fn) {
     if ((ins->op == OP_LOAD || ins->op == OP_STORE) && ins->slot1 < 0) {
       if (ins->op == OP_LOAD && fn->out_writeonly) {
         unsupported(ins->line, "load from a writeonly output parameter is not supported");
+      }
+      if (ins->op == OP_STORE && fn->out_readonly) {
+        unsupported(ins->line, "store to a readonly output parameter is not supported");
       }
       if (ins->load_lg > 4) {
         unsupported(ins->line, "access with align %u on output buffer is not supported (at most 16)",
@@ -3930,6 +3938,7 @@ static int usage(void) {
                   "  --only K emits query K alone and asks the solver for the witness.\n"
                   "       pequiv fstar --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
                   "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n"
+                  "  (--out-param models a disjoint writable output buffer of M bytes, non-aliasing with inputs.)\n"
                   "       pequiv tokens --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
                   "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n");
   return 2;

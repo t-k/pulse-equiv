@@ -295,6 +295,27 @@ define i8 @f(ptr writeonly %out) {
 """)
     expect_reject(["tokens", "--fn", wo, "f", "--out-param", "0", "--out-bytes", "1"], "load from a writeonly output parameter")
 
+    ro_param = os.path.join(td, "ro_param.ll")
+    write_ll(ro_param, """
+define void @f(ptr readonly %out) {
+  store i8 1, ptr %out, align 1
+  ret void
+}
+""")
+    expect_reject(["tokens", "--fn", ro_param, "f", "--out-param", "0", "--out-bytes", "1"],
+                  "store to a readonly output parameter")
+
+    ro_gep = os.path.join(td, "ro_gep.ll")
+    write_ll(ro_gep, """
+define void @f(ptr readonly %out) {
+  %p = getelementptr inbounds i8, ptr %out, i64 1
+  store i8 1, ptr %p, align 1
+  ret void
+}
+""")
+    expect_reject(["tokens", "--fn", ro_gep, "f", "--out-param", "0", "--out-bytes", "2"],
+                  "store to a readonly output parameter")
+
     init_over = os.path.join(td, "init_over.ll")
     write_ll(init_over, """
 define void @f(ptr initializes((0, 8)) %out) {

@@ -80,12 +80,17 @@ def strip_fstar_comments(text):
     return "".join(out)
 
 
+def require(cond, msg):
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def check_fstar_hygiene():
     files = sorted(
         glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
         + glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fsti"))
     )
-    assert files, "no F* files found under proof/fstar/"
+    require(bool(files), "no F* files found under proof/fstar/")
     violations = []
     for path in files:
         with open(path, "r", encoding="utf-8") as f:
@@ -95,7 +100,7 @@ def check_fstar_hygiene():
                 line_no = stripped[: m.start()].count("\n") + 1
                 violations.append(f"{os.path.relpath(path, ROOT)}:{line_no}: forbidden '{label}'")
     if violations:
-        raise AssertionError("F* soundness hygiene violations:\n  " + "\n  ".join(violations))
+        raise RuntimeError("F* soundness hygiene violations:\n  " + "\n  ".join(violations))
     return len(files)
 
 
@@ -105,34 +110,36 @@ def check_driver_hygiene():
         src = f.read()
     eq_hits = [m.start() for m in re.finditer(r"Equal \(checked\)", src)]
     ne_hits = [m.start() for m in re.finditer(r"NotEqual \(replayed\)", src)]
-    assert len(eq_hits) == 1, f"expected exactly 1 'Equal (checked)' site in driver.ml, found {len(eq_hits)}"
-    assert len(ne_hits) == 1, f"expected exactly 1 'NotEqual (replayed)' site in driver.ml, found {len(ne_hits)}"
-    assert "Kern.check " in src, "driver.ml must call Kern.check"
-    assert "Kern.refute " in src, "driver.ml must call Kern.refute"
+    require(len(eq_hits) == 1, f"expected exactly 1 'Equal (checked)' site in driver.ml, found {len(eq_hits)}")
+    require(len(ne_hits) == 1, f"expected exactly 1 'NotEqual (replayed)' site in driver.ml, found {len(ne_hits)}")
+    require("Kern.check " in src, "driver.ml must call Kern.check")
+    require("Kern.refute " in src, "driver.ml must call Kern.refute")
     # Verify Equal (checked) is gated by `if ok then` after `let ok = Kern.check`.
     eq_window = src[max(0, eq_hits[0] - 250) : eq_hits[0] + 40]
-    assert "let ok = Kern.check" in eq_window and "if ok then" in eq_window, (
-        "Equal (checked) in driver.ml is not directly gated by Kern.check"
+    require(
+        "let ok = Kern.check" in eq_window and "if ok then" in eq_window,
+        "Equal (checked) in driver.ml is not directly gated by Kern.check",
     )
     ne_window = src[max(0, ne_hits[0] - 250) : ne_hits[0] + 40]
-    assert "if Kern.refute" in ne_window, (
-        "NotEqual (replayed) in driver.ml is not directly gated by Kern.refute"
+    require(
+        "if Kern.refute" in ne_window,
+        "NotEqual (replayed) in driver.ml is not directly gated by Kern.refute",
     )
 
 
 def check_freshness():
-    assert os.path.isfile(PEQUIV), f"missing {PEQUIV}"
-    assert os.path.isfile(CHECKER), f"missing {CHECKER}"
+    require(os.path.isfile(PEQUIV), f"missing {PEQUIV}")
+    require(os.path.isfile(CHECKER), f"missing {CHECKER}")
     peq_m = os.path.getmtime(PEQUIV)
     for src in [os.path.join(ROOT, "src", "pequiv.c"), os.path.join(ROOT, "src", "attributes.h")]:
-        assert os.path.getmtime(src) <= peq_m, f"{PEQUIV} is older than {src}"
+        require(os.path.getmtime(src) <= peq_m, f"{PEQUIV} is older than {src}")
     chk_m = os.path.getmtime(CHECKER)
     sources = (
         glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
         + [os.path.join(ROOT, "tools", "driver.ml"), os.path.join(ROOT, "tools", "lrat_trim.ml")]
     )
     for src in sources:
-        assert os.path.getmtime(src) <= chk_m, f"{CHECKER} is older than {src}"
+        require(os.path.getmtime(src) <= chk_m, f"{CHECKER} is older than {src}")
 
 
 def check_fstar_tokens_roundtrip():
@@ -188,7 +195,7 @@ def check_fstar_tokens_roundtrip():
             capture_output=True,
             text=True,
         )
-        assert r.returncode == 0, f"F* round-trip check failed:\n{r.stdout}\n{r.stderr}"
+        require(r.returncode == 0, f"F* round-trip check failed:\n{r.stdout}\n{r.stderr}")
     return len(cases)
 
 
