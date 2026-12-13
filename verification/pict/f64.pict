@@ -1,0 +1,9 @@
+# IEEE 754 f64 / fcmp verification matrix (test/f64.py).
+# PRED:   ordered_eq, ordered_lt, ordered_gt, ordered_ne, ordered_ord, unordered_eq, unordered_lt, unordered_uno, const_false, const_true
+# CLASS:  zero_sign, finite_pair, subnormal, inf_pair, nan_pair
+# PATH:   smt, checked
+# WRAP:   direct, bitcast_key
+PRED:   ordered_eq, ordered_lt, ordered_gt, ordered_ne, ordered_ord, unordered_eq, unordered_lt, unordered_uno, const_false, const_true
+CLASS:  zero_sign, finite_pair, subnormal, inf_pair, nan_pair
+PATH:   smt, checked
+WRAP:   direct, bitcast_key

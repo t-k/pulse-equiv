@@ -497,6 +497,51 @@ let cmp_ptr (m:memory) (p:pred) (fl:flags) (x y:sval) : res value =
       else Bad EStuck
     | _ -> Ok (VInt None)
 
+let f64_is_nan (x:nat) : bool =
+  let x64 = x % pow2 64 in
+  let exp = (x64 / pow2 52) % pow2 11 in
+  let frac = x64 % pow2 52 in
+  exp = 2047 && frac <> 0
+
+let f64_is_zero (x:nat) : bool =
+  (x % pow2 63) = 0
+
+(* Order-preserving 64-bit unsigned key for non-NaN IEEE 754 binary64 values:
+   -0.0 and +0.0 map to 2^63; negatives map to bitwise NOT (~x); positives map to x + 2^63. *)
+let f64_key (x:nat) : nat =
+  let x64 = x % pow2 64 in
+  if x64 % pow2 63 = 0 then pow2 63
+  else if x64 >= pow2 63 then (pow2 64 - 1) - x64
+  else x64 + pow2 63
+
+let fcmp_scalar (p:fpred) (a b:nat) : nat =
+  let nan = f64_is_nan a || f64_is_nan b in
+  let ka = f64_key a in
+  let kb = f64_key b in
+  let ord_eq = not nan && ka = kb in
+  let ord_lt = not nan && ka < kb in
+  let ord_gt = not nan && ka > kb in
+  let r =
+    match p with
+    | FFalse -> false
+    | FOeq -> ord_eq
+    | FOgt -> ord_gt
+    | FOge -> ord_gt || ord_eq
+    | FOlt -> ord_lt
+    | FOle -> ord_lt || ord_eq
+    | FOne -> not nan && not ord_eq
+    | FOrd -> not nan
+    | FUeq -> nan || ord_eq
+    | FUgt -> nan || ord_gt
+    | FUge -> nan || ord_gt || ord_eq
+    | FUlt -> nan || ord_lt
+    | FUle -> nan || ord_lt || ord_eq
+    | FUne -> nan || not ord_eq
+    | FUno -> nan
+    | FTrue -> true
+  in
+  if r then 1 else 0
+
 let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & nat) =
   match i with
   | IBin dst op fl t a b ->
@@ -602,6 +647,17 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let? va = eval_operand e t a in
     let? (_, xs) = lanes_res t va in
     if List.Tot.for_all Some? xs then Ok (e, k) else Bad EUB
+  | IFCmp dst p a b ->
+    let? va = eval_operand e (TInt 64) a in
+    let? vb = eval_operand e (TInt 64) b in
+    (match va, vb with
+     | VInt sa, VInt sb ->
+       let r = match sa, sb with
+               | Some x, Some y -> Some (fcmp_scalar p x y)
+               | _, _ -> None
+       in
+       Ok ((dst, VInt r) :: e, k)
+     | _, _ -> Bad EStuck)
   | ITbl dst t ts idx ->
     if not (tbl_shape_ok t (length ts)) then Bad EStuck
     else

@@ -1,0 +1,4 @@
+PRED	CLASS	PATH	WRAP
+ordered_eq	zero_sign	checked	bitcast_key
+ordered_lt	nan_pair	checked	direct
+unordered_uno	nan_pair	smt	direct

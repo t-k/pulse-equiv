@@ -21,6 +21,7 @@ open PEquiv.Sym.Intr
 open PEquiv.Sym.Crc
 open PEquiv.Sym.Div
 open PEquiv.Sym.Tbl
+open PEquiv.Sym.F64
 module S = PEquiv.Sem
 
 type sres =
@@ -380,6 +381,14 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
          let (c', g) = snoundef_lanes c (slanes va) in
          Some (SOk c' e k g)
      | None -> None)
+  | IFCmp dst p a b ->
+    (match seval_operand e (TInt 64) a, seval_operand e (TInt 64) b with
+     | Some (SInt x), Some (SInt y) ->
+       if length x.bits <> 64 || length y.bits <> 64 then None
+       else
+         let (c', r) = sfcmp p c x y in
+         Some (SOk c' ((dst, SInt r) :: e) k (LConst true))
+     | _, _ -> None)
   | ITbl dst t ts idx ->
     if not (S.tbl_shape_ok t (length ts)) then None
     else
@@ -583,6 +592,23 @@ let sexec_noundef_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) 
 let sexec_noundef_some (sz:list lit) (c:circuit) (e:senv) (k:nat) (t:ty) (a:operand)
   : Lemma (requires senv_ok c e /\ Some? (seval_operand e t a) /\ t <> TPtr)
           (ensures Some? (sexec_instr sz c e k (INoundef t a))) = ()
+
+let sexec_fcmp_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                  (dst:nat) (p:fpred) (a b:operand)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (IFCmp dst p a b)
+                             (sexec_instr sz c e k (IFCmp dst p a b))) =
+  seval_operand_ok asg c e (TInt 64) a;
+  seval_operand_ok asg c e (TInt 64) b;
+  match seval_operand e (TInt 64) a, seval_operand e (TInt 64) b with
+  | Some (SInt x), Some (SInt y) ->
+    if length x.bits <> 64 || length y.bits <> 64 then ()
+    else begin
+      sfcmp_ok asg p c x y;
+      let (c', _) = sfcmp p c x y in
+      ext_senv asg c c' e
+    end
+  | _, _ -> ()
 
 let sexec_tbl_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (t:ty) (ts:list operand) (idx:operand)
@@ -799,6 +825,7 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
   | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc sz c e k dst t a zip ar rr
   | IRange dst t a r -> sexec_range_ok asg m orc sz c e k dst t a r
   | INoundef t a -> sexec_noundef_ok asg m orc sz c e k t a
+  | IFCmp dst p a b -> sexec_fcmp_ok asg m orc sz c e k dst p a b
   | ITbl dst t ts idx -> sexec_tbl_ok asg m orc sz c e k dst t ts idx
   | IReduce dst op t a -> sexec_reduce_ok asg m orc sz c e k dst op t a
   | IUn dst op t a -> sexec_un_ok asg m orc sz c e k dst op t a

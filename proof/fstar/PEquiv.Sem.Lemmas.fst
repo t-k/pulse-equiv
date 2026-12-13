@@ -79,6 +79,9 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
   | INoundef t a ->
     eval_mono e' e t a
+  | IFCmp dst _ a b ->
+    eval_mono e' e (TInt 64) a; eval_mono e' e (TInt 64) b;
+    (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
   | IFreeze dst t a ->
     eval_mono e' e t a;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())

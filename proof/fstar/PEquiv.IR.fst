@@ -30,6 +30,11 @@ let no_flags : flags =
 
 type pred = | Eq | Ne | Ugt | Uge | Ult | Ule | Sgt | Sge | Slt | Sle
 
+(* IEEE 754 binary64 comparison predicates (LLVM fcmp). *)
+type fpred =
+  | FFalse | FOeq | FOgt | FOge | FOlt | FOle | FOne | FOrd
+  | FUeq   | FUgt | FUge | FUlt | FUle | FUne | FUno | FTrue
+
 (* The operation of llvm.vector.reduce.<op> on integer vectors. *)
 type redop = | RAdd | RAnd | ROr | RXor | RUMax | RUMin | RSMax | RSMin
 
@@ -84,6 +89,8 @@ type instr =
   (* The noundef attribute on a call argument or result: undefined behaviour if any lane of a
      is poison; otherwise leaves the environment unchanged. *)
   | INoundef : t:ty -> a:operand -> instr
+  (* IEEE 754 binary64 floating-point comparison on two 64-bit bit-patterns, yielding i1. *)
+  | IFCmp : dst:nat -> p:fpred -> a:operand -> b:operand -> instr
   (* NEON TBL (llvm.aarch64.neon.tbl1 .. tbl4): the tables are <16 x i8> vectors, read as one
      table of 16 bytes each; each lane of idx, of type t (<8 x i8> or <16 x i8>), selects a byte
      of it, or 0 past its end. *)

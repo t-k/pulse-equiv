@@ -183,10 +183,11 @@ typedef struct {
   ty_kind_t kind;
   uint32_t lanes; /* 1 for TY_INT */
   uint32_t bits;  /* bits per lane */
+  bool is_float;  /* true for IEEE 754 binary64 `double` (bits == 64, lanes == 1) */
 } ty_t;
 
 static bool ty_eq(ty_t a, ty_t b) {
-  return a.kind == b.kind && a.lanes == b.lanes && a.bits == b.bits;
+  return a.kind == b.kind && a.lanes == b.lanes && a.bits == b.bits && a.is_float == b.is_float;
 }
 
 static uint32_t ty_total_bits(ty_t ty) {
@@ -196,6 +197,9 @@ static uint32_t ty_total_bits(ty_t ty) {
 static const char *ty_name(ty_t ty) {
   if (ty.kind == TY_PTR) {
     return "ptr";
+  }
+  if (ty.is_float) {
+    return "double";
   }
   if (ty.kind == TY_VEC) {
     return fmt_text("<%u x i%u>", ty.lanes, ty.bits);
@@ -233,6 +237,7 @@ typedef enum {
   OP_SADDSAT,
   OP_SSUBSAT,
   OP_ICMP,
+  OP_FCMP,
   OP_ZEXT,
   OP_SEXT,
   OP_TRUNC,
@@ -276,6 +281,7 @@ typedef struct {
   opnd_t a, b, c;
   bool nuw, nsw, exact, disjoint, nneg, samesign;
   const char *pred;
+  int fpred; /* index into fpred_names for OP_FCMP */
   bool zero_is_poison; /* also is_int_min_poison of llvm.abs */
   int reduce_op; /* index into reduce_names */
   int un_op;     /* index into un_names */
@@ -557,13 +563,61 @@ static ty_t parse_int_type(cur_t *cur) {
   if (bits < 1 || bits > MAX_SCALAR_BITS) {
     unsupported(cur->line, "integer type %s is outside i1..i%d", text, MAX_SCALAR_BITS);
   }
-  ty_t ty = {TY_INT, 1, (uint32_t)bits};
+  ty_t ty = {TY_INT, 1, (uint32_t)bits, false};
   return ty;
+}
+
+static u128 parse_f64_const(cur_t *cur) {
+  const char *text = next_tok(cur);
+  uint64_t bits = 0;
+  if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X') && text[2] != '\0') {
+    const char *hex = text + 2;
+    size_t hlen = strlen(hex);
+    if (hlen == 0 || hlen > 16) {
+      unsupported(cur->line, "invalid hex double constant '%s'", text);
+    }
+    for (size_t i = 0; i < hlen; i++) {
+      char c = hex[i];
+      bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+      if (!ok) {
+        unsupported(cur->line, "invalid hex double constant '%s'", text);
+      }
+    }
+    char *end = NULL;
+    bits = (uint64_t)strtoull(hex, &end, 16);
+    if (end != hex + hlen) {
+      unsupported(cur->line, "invalid hex double constant '%s'", text);
+    }
+    return (u128)bits;
+  }
+  /* Decimal/scientific float literal; tokenize splits '+' after 'e'/'E'. */
+  if (!(text[0] == '-' || (text[0] >= '0' && text[0] <= '9'))) {
+    unsupported(cur->line, "invalid double constant '%s'", text);
+  }
+  sb_t buf = {0};
+  sb_add(&buf, "%s", text);
+  size_t tlen = strlen(text);
+  if (tlen > 0 && (text[tlen - 1] == 'e' || text[tlen - 1] == 'E') && strcmp(peek(cur), "+") == 0) {
+    cur->pos++;
+    sb_add(&buf, "+%s", next_tok(cur));
+  }
+  const char *s = sb_text(&buf);
+  char *end = NULL;
+  double val = strtod(s, &end);
+  if (end == s || *end != '\0') {
+    unsupported(cur->line, "invalid double constant '%s'", s);
+  }
+  memcpy(&bits, &val, sizeof(bits));
+  return (u128)bits;
 }
 
 static ty_t parse_type(cur_t *cur) {
   if (accept(cur, "ptr")) {
-    ty_t ty = {TY_PTR, 1, 0};
+    ty_t ty = {TY_PTR, 1, 0, false};
+    return ty;
+  }
+  if (accept(cur, "double")) {
+    ty_t ty = {TY_INT, 1, 64, true};
     return ty;
   }
   if (accept(cur, "<")) {
@@ -574,7 +628,7 @@ static ty_t parse_type(cur_t *cur) {
     expect(cur, "x");
     ty_t lane = parse_int_type(cur);
     expect(cur, ">");
-    ty_t ty = {TY_VEC, lanes, lane.bits};
+    ty_t ty = {TY_VEC, lanes, lane.bits, false};
     return ty;
   }
   return parse_int_type(cur);
@@ -598,13 +652,13 @@ static opnd_t parse_operand(cur_t *cur, ty_t ty) {
   }
   if (ty.kind == TY_INT) {
     u128 *value = arena_alloc(sizeof(u128));
-    *value = parse_int_const(cur, ty.bits);
+    *value = ty.is_float ? parse_f64_const(cur) : parse_int_const(cur, ty.bits);
     opnd.lit = bv_lit(ty.bits, *value);
     opnd.lane_value = value;
     opnd.lane_count = 1;
     return opnd;
   }
-  ty_t lane_ty = {TY_INT, 1, ty.bits};
+  ty_t lane_ty = {TY_INT, 1, ty.bits, false};
   const char **lanes = arena_alloc(sizeof(char *) * ty.lanes);
   u128 *lane_value = arena_alloc(sizeof(u128) * ty.lanes);
   opnd.lane_value = lane_value;
@@ -741,8 +795,8 @@ static void parse_binop(cur_t *cur, ins_t *ins) {
     unsupported(cur->line, "flag does not apply to this instruction");
   }
   ins->ty = parse_type(cur);
-  if (ins->ty.kind == TY_PTR) {
-    unsupported(cur->line, "arithmetic on a pointer type");
+  if (ins->ty.kind == TY_PTR || ins->ty.is_float) {
+    unsupported(cur->line, "integer arithmetic on a non-integer type");
   }
   ins->a = parse_operand(cur, ins->ty);
   expect(cur, ",");
@@ -769,7 +823,7 @@ static void parse_div(cur_t *cur, ins_t *ins) {
     ins->exact = true;
   }
   ins->ty = parse_type(cur);
-  if (ins->ty.kind != TY_INT || ins->ty.lanes != 1) {
+  if (ins->ty.kind != TY_INT || ins->ty.lanes != 1 || ins->ty.is_float) {
     unsupported(cur->line, "division is only supported on scalar integers");
   }
   ins->a = parse_operand(cur, ins->ty);
@@ -790,6 +844,9 @@ static void parse_icmp(cur_t *cur, ins_t *ins) {
     unsupported(cur->line, "unsupported icmp predicate '%s'", pred);
   }
   ins->src_ty = parse_type(cur);
+  if (ins->src_ty.is_float) {
+    unsupported(cur->line, "icmp on floating-point type is not supported");
+  }
   /* Pointers are offsets from the buffer's base; only comparisons whose result does not
      depend on the base address are in the subset (PEquiv.Sem.cmp_ptr). */
   if (ins->src_ty.kind == TY_PTR && (ins->samesign || ins->pred[0] == 's')) {
@@ -800,6 +857,33 @@ static void parse_icmp(cur_t *cur, ins_t *ins) {
   ins->b = parse_operand(cur, ins->src_ty);
   ins->ty = ins->src_ty;
   ins->ty.bits = 1;
+}
+
+static const char *const fpred_names[] = {"false", "oeq", "ogt", "oge", "olt", "ole", "one", "ord",
+                                          "ueq",   "ugt", "uge", "ult", "ule", "une", "uno", "true"};
+static const char *const fpred_fstar[] = {"FFalse", "FOeq", "FOgt", "FOge", "FOlt", "FOle", "FOne", "FOrd",
+                                          "FUeq",   "FUgt", "FUge", "FUlt", "FUle", "FUne", "FUno", "FTrue"};
+
+static void parse_fcmp(cur_t *cur, ins_t *ins) {
+  const char *pred = next_tok(cur);
+  ins->fpred = -1;
+  for (int i = 0; i < 16; i++) {
+    if (strcmp(pred, fpred_names[i]) == 0) {
+      ins->fpred = i;
+      break;
+    }
+  }
+  if (ins->fpred < 0) {
+    unsupported(cur->line, "unsupported fcmp predicate or fast-math flag '%s'", pred);
+  }
+  ins->src_ty = parse_type(cur);
+  if (!ins->src_ty.is_float || ins->src_ty.bits != 64) {
+    unsupported(cur->line, "fcmp is only supported on scalar double");
+  }
+  ins->a = parse_operand(cur, ins->src_ty);
+  expect(cur, ",");
+  ins->b = parse_operand(cur, ins->src_ty);
+  ins->ty = (ty_t){TY_INT, 1, 1, false};
 }
 
 static void parse_cast(cur_t *cur, ins_t *ins) {
@@ -831,7 +915,8 @@ static void parse_cast(cur_t *cur, ins_t *ins) {
     return;
   }
   bool widening = ins->op != OP_TRUNC;
-  if (ins->src_ty.kind != ins->ty.kind || ins->src_ty.lanes != ins->ty.lanes ||
+  if (ins->src_ty.is_float || ins->ty.is_float || ins->src_ty.kind != ins->ty.kind ||
+      ins->src_ty.lanes != ins->ty.lanes ||
       (widening ? ins->src_ty.bits >= ins->ty.bits : ins->src_ty.bits <= ins->ty.bits)) {
     unsupported(cur->line, "cast between incompatible types %s and %s", ty_name(ins->src_ty), ty_name(ins->ty));
   }
@@ -861,7 +946,7 @@ static void parse_load(cur_t *cur, ins_t *ins) {
   if (ins->ty.kind == TY_PTR || ins->ty.bits % 8 != 0) {
     unsupported(cur->line, "load of type %s is not supported", ty_name(ins->ty));
   }
-  ty_t ptr_ty = {TY_PTR, 1, 0};
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
   expect(cur, ",");
   expect(cur, "ptr");
   ins->a = parse_operand(cur, ptr_ty);
@@ -907,7 +992,7 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
       (elem.bits != 8 && elem.bits != 16 && elem.bits != 32 && elem.bits != 64 && elem.bits != 128)) {
     unsupported(cur->line, "getelementptr element type %s is not supported", ty_name(elem));
   }
-  ty_t ptr_ty = {TY_PTR, 1, 0};
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
   expect(cur, ",");
   expect(cur, "ptr");
   ins->a = parse_operand(cur, ptr_ty);
@@ -992,7 +1077,7 @@ static int call_noundef_args(const ins_t *ins, opnd_t out_op[7], ty_t out_ty[7])
   ty_t ty_a = (ins->op == OP_REDUCE || ins->op == OP_CMP3) ? ins->src_ty : ins->ty;
   ty_t ty_b = (ins->op == OP_CMP3 || ins->op == OP_CRC) ? ins->src_ty : ins->ty;
   if (ins->op == OP_TBL) {
-    ty_t vec16 = {TY_VEC, 16, 8};
+    ty_t vec16 = {TY_VEC, 16, 8, false};
     for (int k = 0; k < ins->tbl_count; k++) {
       if (ins->tbl_noundef[k]) {
         out_op[n] = ins->tbl[k];
@@ -1184,7 +1269,7 @@ static bool parse_intrinsic_cmp3(cur_t *cur, ins_t *ins, const char *callee) {
   check_call_range(cur, ins, callee);
   expect(cur, "(");
   ty_t src = parse_type(cur);
-  if (src.kind != TY_INT || strcmp(callee + 11, fmt_text("i%u.i%u", ins->ty.bits, src.bits)) != 0) {
+  if (src.kind != TY_INT || src.is_float || strcmp(callee + 11, fmt_text("i%u.i%u", ins->ty.bits, src.bits)) != 0) {
     unsupported(cur->line, "call to '%s' does not match its argument and result types", callee);
   }
   while (accept(cur, "noundef")) {
@@ -1235,7 +1320,7 @@ static bool parse_intrinsic_crc(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "call to '%s' does not match its result type", callee);
   }
   check_call_range(cur, ins, callee);
-  ty_t data = {TY_INT, 1, table[k].data_bits};
+  ty_t data = {TY_INT, 1, table[k].data_bits, false};
   expect(cur, "(");
   if (!ty_eq(parse_type(cur), ins->ty)) {
     unsupported(cur->line, "the accumulator of '%s' does not match its result type", callee);
@@ -1270,8 +1355,8 @@ static bool parse_intrinsic_tbl(cur_t *cur, ins_t *ins, const char *callee) {
   }
   const char *rest = callee + sizeof prefix - 1;
   int n = rest[0] >= '1' && rest[0] <= '4' ? rest[0] - '0' : 0;
-  ty_t vec16 = {TY_VEC, 16, 8};
-  ty_t vec8 = {TY_VEC, 8, 8};
+  ty_t vec16 = {TY_VEC, 16, 8, false};
+  ty_t vec8 = {TY_VEC, 8, 8, false};
   bool shape = n > 0 && ((strcmp(rest + 1, ".v16i8") == 0 && ty_eq(ins->ty, vec16)) ||
                          (strcmp(rest + 1, ".v8i8") == 0 && ty_eq(ins->ty, vec8)));
   if (!shape) {
@@ -1317,6 +1402,9 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   }
   ins->ty = parse_type(cur);
   const char *callee = next_tok(cur);
+  if (ins->ty.is_float) {
+    unsupported(cur->line, "call to '%s' returning floating-point type is not supported", callee);
+  }
   if (strncmp(callee, "@llvm.vector.reduce.", 20) == 0) {
     parse_reduce(cur, ins, callee + 20);
     return;
@@ -1385,7 +1473,7 @@ static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t re
     ins->target_true = parse_label_ref(cur);
     return;
   }
-  ty_t bool_ty = {TY_INT, 1, 1};
+  ty_t bool_ty = {TY_INT, 1, 1, false};
   ins->op = OP_CONDBR;
   expect(cur, "i1");
   ins->c = parse_operand(cur, bool_ty);
@@ -1431,7 +1519,7 @@ static void parse_alloca(cur_t *cur, ins_t *ins) {
   }
   ins->alloca_size = count * (elem.bits / 8);
   ins->load_lg = parse_align_lg(cur, "alloca");
-  ins->ty = (ty_t){TY_PTR, 1, 0};
+  ins->ty = (ty_t){TY_PTR, 1, 0, false};
 }
 
 /* store <ty> <value>, ptr <p>, align N. Only into a local object (resolve_slots). */
@@ -1444,7 +1532,7 @@ static void parse_store(cur_t *cur, ins_t *ins) {
     unsupported(cur->line, "store of type %s is not supported", ty_name(ins->ty));
   }
   ins->a = parse_operand(cur, ins->ty);
-  ty_t ptr_ty = {TY_PTR, 1, 0};
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
   expect(cur, ",");
   expect(cur, "ptr");
   ins->b = parse_operand(cur, ptr_ty);
@@ -1469,7 +1557,7 @@ static void parse_lifetime(cur_t *cur, ins_t *ins) {
   expect(cur, ",");
   expect(cur, "ptr");
   (void)accept(cur, "nonnull");
-  ty_t ptr_ty = {TY_PTR, 1, 0};
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
   ins->a = parse_operand(cur, ptr_ty);
   expect(cur, ")");
   ins->op = OP_LIFE;
@@ -1515,6 +1603,9 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
   } else if (strcmp(opcode, "icmp") == 0) {
     ins->op = OP_ICMP;
     parse_icmp(cur, ins);
+  } else if (strcmp(opcode, "fcmp") == 0) {
+    ins->op = OP_FCMP;
+    parse_fcmp(cur, ins);
   } else if (strcmp(opcode, "zext") == 0 || strcmp(opcode, "sext") == 0 || strcmp(opcode, "trunc") == 0 ||
              strcmp(opcode, "bitcast") == 0) {
     ins->op = opcode[0] == 'z' ? OP_ZEXT : opcode[0] == 's' ? OP_SEXT : opcode[0] == 't' ? OP_TRUNC : OP_BITCAST;
@@ -2382,7 +2473,7 @@ static void emit_fsh(emit_t *em, const ins_t *ins) {
    first in the low bits), which is the table shifted right by 8 idx_i bits: past the end the
    shift empties it, and the lane is 0. Poison in any operand poisons the result. */
 static void emit_tbl(emit_t *em, const ins_t *ins) {
-  ty_t vec16 = {TY_VEC, 16, 8};
+  ty_t vec16 = {TY_VEC, 16, 8, false};
   uint32_t width = 128u * (uint32_t)ins->tbl_count;
   sb_t table = {0};
   sb_t poison = {0};
@@ -2615,7 +2706,7 @@ static void emit_terminator(emit_t *em, const ins_t *ins, int block, const char 
   if (ins->op == OP_BR) {
     return;
   }
-  ty_t bool_ty = {TY_INT, 1, 1};
+  ty_t bool_ty = {TY_INT, 1, 1, false};
   const char *c = val(em, ins->c, bool_ty, ins->line);
   sb_add(&em->undefined, " (and %s %s)", reach, poi(em, ins->c));
   if (strcmp(ins->target_true, ins->target_false) != 0) {
@@ -2674,6 +2765,46 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
   }
 }
 
+static void emit_fcmp(emit_t *em, const ins_t *ins) {
+  const char *a = val(em, ins->a, ins->src_ty, ins->line);
+  const char *b = val(em, ins->b, ins->src_ty, ins->line);
+  const char *nan_a = fmt_text("(and (= ((_ extract 62 52) %s) #b11111111111) (not (= ((_ extract 51 0) %s) (_ bv0 52))))", a, a);
+  const char *nan_b = fmt_text("(and (= ((_ extract 62 52) %s) #b11111111111) (not (= ((_ extract 51 0) %s) (_ bv0 52))))", b, b);
+  const char *nan = fmt_text("(or %s %s)", nan_a, nan_b);
+  const char *ka = fmt_text(
+      "(ite (= ((_ extract 62 0) %s) (_ bv0 63)) #x8000000000000000 "
+      "(ite (= ((_ extract 63 63) %s) #b1) (bvnot %s) (bvxor %s #x8000000000000000)))",
+      a, a, a, a);
+  const char *kb = fmt_text(
+      "(ite (= ((_ extract 62 0) %s) (_ bv0 63)) #x8000000000000000 "
+      "(ite (= ((_ extract 63 63) %s) #b1) (bvnot %s) (bvxor %s #x8000000000000000)))",
+      b, b, b, b);
+  const char *ord_eq = fmt_text("(and (not %s) (= %s %s))", nan, ka, kb);
+  const char *ord_lt = fmt_text("(and (not %s) (bvult %s %s))", nan, ka, kb);
+  const char *ord_gt = fmt_text("(and (not %s) (bvult %s %s))", nan, kb, ka);
+  const char *cond = "false";
+  switch (ins->fpred) {
+  case 0: cond = "false"; break;
+  case 1: cond = ord_eq; break;
+  case 2: cond = ord_gt; break;
+  case 3: cond = fmt_text("(or %s %s)", ord_gt, ord_eq); break;
+  case 4: cond = ord_lt; break;
+  case 5: cond = fmt_text("(or %s %s)", ord_lt, ord_eq); break;
+  case 6: cond = fmt_text("(and (not %s) (not %s))", nan, ord_eq); break;
+  case 7: cond = fmt_text("(not %s)", nan); break;
+  case 8: cond = fmt_text("(or %s %s)", nan, ord_eq); break;
+  case 9: cond = fmt_text("(or %s %s)", nan, ord_gt); break;
+  case 10: cond = fmt_text("(or %s %s %s)", nan, ord_gt, ord_eq); break;
+  case 11: cond = fmt_text("(or %s %s)", nan, ord_lt); break;
+  case 12: cond = fmt_text("(or %s %s %s)", nan, ord_lt, ord_eq); break;
+  case 13: cond = fmt_text("(or %s (not %s))", nan, ord_eq); break;
+  case 14: cond = nan; break;
+  case 15: cond = "true"; break;
+  default: unsupported(ins->line, "internal: bad fcmp predicate");
+  }
+  emit_def(em, ins, fmt_text("(ite %s #b1 #b0)", cond), fmt_text("(or %s %s)", poi(em, ins->a), poi(em, ins->b)));
+}
+
 static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reach) {
   {
     if (ins->op == OP_ICMP && ins->src_ty.kind == TY_PTR) {
@@ -2730,6 +2861,9 @@ static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reac
       break;
     case OP_FREEZE:
       emit_freeze(em, ins);
+      break;
+    case OP_FCMP:
+      emit_fcmp(em, ins);
       break;
     case OP_BR:
     case OP_CONDBR:
@@ -2867,7 +3001,7 @@ static int gep_steps(const ins_t *ins, ins_t steps[3]) {
   if (!(ins->op == OP_GEP && ins->gep_var && ins->gep_shift > 0)) {
     return 1;
   }
-  ty_t i64 = {TY_INT, 1, 64};
+  ty_t i64 = {TY_INT, 1, 64, false};
   opnd_t self = {0};
   self.ref = ins->dst;
   int n = 0;
@@ -2909,8 +3043,8 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
                                       "AShr", "UMax", "UMin", "SMax",    "SMin",    "UAddSat", "USubSat", "SAddSat",
                                       "SSubSat"};
   int dst = ins->dst != NULL ? dump_reg(d, ins->dst, ins->line) : 0;
-  ty_t ptr_ty = {TY_PTR, 1, 0};
-  ty_t i64 = {TY_INT, 1, 64};
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
+  ty_t i64 = {TY_INT, 1, 64, false};
   int cell = d->reg_count + ins->slot1 - 1; /* the register of a local object's state */
   if (ins->op == OP_ALLOCA) {
     sb_add(d->out, "IAlloca %d %d %u %s", dst, cell, ins->alloca_size, ins->alloca_live ? "true" : "false");
@@ -2945,6 +3079,10 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   case OP_ICMP:
     sb_add(d->out, "ICmp %d %s %s %s %s %s", dst, dump_pred(ins->pred), dump_flags(ins), dump_ty(ins->src_ty),
            dump_opnd(d, ins->a, ins->src_ty, ins->line), dump_opnd(d, ins->b, ins->src_ty, ins->line));
+    break;
+  case OP_FCMP:
+    sb_add(d->out, "IFCmp %d %s %s %s", dst, fpred_fstar[ins->fpred], dump_opnd(d, ins->a, ins->src_ty, ins->line),
+           dump_opnd(d, ins->b, ins->src_ty, ins->line));
     break;
   case OP_ZEXT:
   case OP_SEXT:
@@ -3003,7 +3141,7 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
            dump_ty(ins->src_ty), dump_opnd(d, ins->b, ins->src_ty, ins->line), ins->crc_fed);
     break;
   case OP_TBL: {
-    ty_t vec16 = {TY_VEC, 16, 8};
+    ty_t vec16 = {TY_VEC, 16, 8, false};
     sb_add(d->out, "ITbl %d %s [", dst, dump_ty(ins->ty));
     for (int k = 0; k < ins->tbl_count; k++) {
       sb_add(d->out, "%s%s", k ? "; " : "", dump_opnd(d, ins->tbl[k], vec16, ins->line));
@@ -3025,7 +3163,7 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
 
 static void dump_terminator(const dump_t *d, const ins_t *ins) {
   const fn_t *fn = d->fn;
-  ty_t bool_ty = {TY_INT, 1, 1};
+  ty_t bool_ty = {TY_INT, 1, 1, false};
   if (ins->op == OP_RET) {
     sb_add(d->out, "TRet %s %s", dump_ty(ins->ty), dump_opnd(d, ins->a, ins->ty, ins->line));
   } else if (ins->op == OP_BR) {
@@ -3184,8 +3322,8 @@ static int tok_pred(const char *pred) {
 static void tok_body_instr(const dump_t *d, const ins_t *ins) {
   sb_t *out = d->out;
   int dst = ins->dst != NULL ? dump_reg(d, ins->dst, ins->line) : 0;
-  ty_t ptr_ty = {TY_PTR, 1, 0};
-  ty_t i64 = {TY_INT, 1, 64};
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
+  ty_t i64 = {TY_INT, 1, 64, false};
   int cell = d->reg_count + ins->slot1 - 1; /* the register of a local object's state */
   if (ins->op == OP_ALLOCA) {
     sb_add(out, " 18 %d %d %u", dst, cell, ins->alloca_size);
@@ -3231,6 +3369,11 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
     sb_add(out, " 1 %d %d", dst, tok_pred(ins->pred));
     tok_flags(out, ins);
     tok_ty(out, ins->src_ty);
+    tok_opnd(d, ins->a, ins->src_ty, ins->line);
+    tok_opnd(d, ins->b, ins->src_ty, ins->line);
+    break;
+  case OP_FCMP:
+    sb_add(out, " 24 %d %d", dst, ins->fpred);
     tok_opnd(d, ins->a, ins->src_ty, ins->line);
     tok_opnd(d, ins->b, ins->src_ty, ins->line);
     break;
@@ -3332,7 +3475,7 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
     sb_add(out, " %u", ins->crc_fed);
     break;
   case OP_TBL: {
-    ty_t vec16 = {TY_VEC, 16, 8};
+    ty_t vec16 = {TY_VEC, 16, 8, false};
     sb_add(out, " 17 %d", dst);
     tok_ty(out, ins->ty);
     sb_add(out, " %d", ins->tbl_count);
@@ -3364,7 +3507,7 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
 
 static void tok_terminator(const dump_t *d, const ins_t *ins) {
   const fn_t *fn = d->fn;
-  ty_t bool_ty = {TY_INT, 1, 1};
+  ty_t bool_ty = {TY_INT, 1, 1, false};
   if (ins->op == OP_RET) {
     sb_add(d->out, " 0");
     tok_ty(d->out, ins->ty);

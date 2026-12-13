@@ -123,6 +123,14 @@ let range_ (ts:list nat) : option (range & list nat) =
   | 1 -> let? lo = nat_ (snd k) in let? hi = nat_ (snd lo) in Some (Some (fst lo, fst hi), snd hi)
   | _ -> None
 
+let fpred_of (n:nat) : option fpred =
+  match n with
+  | 0 -> Some FFalse | 1 -> Some FOeq | 2 -> Some FOgt | 3 -> Some FOge
+  | 4 -> Some FOlt   | 5 -> Some FOle | 6 -> Some FOne | 7 -> Some FOrd
+  | 8 -> Some FUeq   | 9 -> Some FUgt | 10 -> Some FUge | 11 -> Some FUlt
+  | 12 -> Some FUle  | 13 -> Some FUne | 14 -> Some FUno | 15 -> Some FTrue
+  | _ -> None
+
 let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
   let? k = nat_ ts in
   let? d = nat_ (snd k) in
@@ -214,6 +222,9 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
   | 23 ->
     let? t = ty_ r in let? a = operand_ fuel (snd t) in
     Some (INoundef (fst t) (fst a), snd a)
+  | 24 ->
+    let? p = enum_ fpred_of r in let? a = operand_ fuel (snd p) in let? b = operand_ fuel (snd a) in
+    Some (IFCmp dst (fst p) (fst a) (fst b), snd b)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

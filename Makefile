@@ -57,6 +57,22 @@ test-fuzz-smoke: build/pequiv-fuzz
 	    build/pequiv-fuzz "$$corpus" -max_total_time=$(FUZZ_SECONDS) -max_len=8192; \
 	  rc=$$?; rm -rf "$$corpus"; exit $$rc
 
+# Experimental targeted-fuzzing (../targeted-fuzzing) smoke test using Apple clang + libtf_fuzzer.a.
+TFUZZ_DIR ?= ../targeted-fuzzing
+TFUZZ_PLAT := $(shell uname -sm | tr ' ' -)
+TFUZZ_LIB ?= $(TFUZZ_DIR)/build/$(TFUZZ_PLAT)/libtf_fuzzer.a
+build/pequiv-tfuzz: fuzz/fuzz_pequiv.c src/pequiv.c src/attributes.h $(TFUZZ_LIB)
+	@mkdir -p build
+	$(CC) $(SAN_CFLAGS) -Wno-unused-function -fsanitize=fuzzer-no-link fuzz/fuzz_pequiv.c $(TFUZZ_LIB) -pthread -o $@
+
+.PHONY: test-tfuzz-smoke
+test-tfuzz-smoke: build/pequiv-tfuzz
+	@corpus=$$(mktemp -d "$${TMPDIR:-/tmp}/pequiv-tfuzz-corpus.XXXXXX"); \
+	  cp test/fixtures/*.ll "$$corpus/" || { rm -rf "$$corpus"; exit 1; }; \
+	  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+	    build/pequiv-tfuzz "$$corpus" -max_total_time=$(FUZZ_SECONDS) -max_len=8192; \
+	  rc=$$?; rm -rf "$$corpus"; exit $$rc
+
 # Independent-oracle cross-check (llvm-as + native clang execution) across test/cases.tsv.
 test-oracle: build/pequiv
 	PEQUIV=build/pequiv python3 test/oracle-corpus.py
@@ -71,7 +87,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestSlot Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.TestTbl Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Tbl Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.Instr Sym.Bits Sym.Slot Sym.Slot.Test Sym.Mem Sym.Mem.Test Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Refute.Test Decode Verdict.Tokens
+FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestSlot Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.TestTbl Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Tbl Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.F64 Sym.Instr Sym.Bits Sym.Slot Sym.Slot.Test Sym.Mem Sym.Mem.Test Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Refute.Test Decode Verdict.Tokens
 
 FSTAR_CACHE = build/fstar-cache
 FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))
