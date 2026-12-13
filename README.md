@@ -22,8 +22,8 @@ Unlike hand-written SMT-LIB models that can drift from shipped C code, PulseEqui
 Download the tarball for your platform from [GitHub Releases](https://github.com/t-k/pulse-equiv/releases) (`linux-x86_64` or `macos-arm64`), verify `SHA256SUMS`, and extract:
 
 ```sh
-tar -xzf pulse-equiv-v0.3.0-macos-arm64.tar.gz
-./pulse-equiv-v0.3.0-macos-arm64/bin/pequiv --version
+tar -xzf pulse-equiv-v0.3.1-macos-arm64.tar.gz
+./pulse-equiv-v0.3.1-macos-arm64/bin/pequiv --version
 ```
 
 ### Build from Source
@@ -113,7 +113,8 @@ python3 tools/pequiv-explain.py --a a.ll f --b b.ll f --profile-only
 | Checked | `Equal (checked)` | 0 | F\*-extracted LRAT checker verified the equivalence proof |
 | Checked | `NotEqual (replayed)` | 1 | Counterexample replayed through F\* concrete semantics |
 | Checked | `Unknown` | 2 | Solver failed, timed out, or proof was rejected |
-| Checked | `Refused (...)` | 3 | Outside the checked fragment or IR type signature mismatch |
+| Checked | `Refused (fuel exhausted: N; try a larger --fuel)` | 3 | Symbolic execution ran out of block budget (`--fuel N` per side); re-run with a larger `--fuel` |
+| Checked | `Refused (...)` | 3 | Outside the checked fragment, IR translation error, or signature mismatch (during symbolic execution, reports the first refusal encountered while exploring side A then side B) |
 | Span | `Equal (checked, every length)` | 0 | All cut-point obligations proved for every length `< 2^63` |
 | Span | `Unknown` / `Refused` | 2 / 3 | Invariant too weak, functions differ, or obligation refused |
 
@@ -129,10 +130,10 @@ PulseEquiv refuses unmodelled constructs rather than silently dropping semantics
 
 ## Architecture & Trusted Computing Base (TCB)
 
-- **Proved in F\*** (`proof/fstar/`, 56 modules, zero `admit`/`assume val`/`--lax`): IR semantics (`PEquiv.Sem`), symbolic execution with CFG merging and structural hashing (`PEquiv.Sym.*`, `PEquiv.Circuit.*`), miter soundness (`PEquiv.Miter`), CNF generation (`PEquiv.Cnf`), LRAT proof checking (`PEquiv.Lrat`), concrete counterexample replay (`PEquiv.Refute`), and strong induction for Span mode (`PEquiv.Span.*`).
+- **Proved in F\*** (`proof/fstar/`, 58 modules, zero `admit`/`assume val`/`--lax`): IR semantics (`PEquiv.Sem`), symbolic execution with CFG merging and structural hashing (`PEquiv.Sym.*`, `PEquiv.Circuit.*`), miter soundness (`PEquiv.Miter`), CNF generation (`PEquiv.Cnf`), LRAT proof checking (`PEquiv.Lrat`), concrete counterexample replay (`PEquiv.Refute`), and strong induction for Span mode (`PEquiv.Span.*`).
 - **Outside the TCB**: the SAT solver (CaDiCaL), its proof file, LRAT proof trimming (`tools/lrat_trim.ml`), the OCaml driver (`tools/driver.ml`), and Span certificates (`.cert.fst`). A lying solver is rejected.
 - **Inside the TCB**: the F\* semantics, the C translator (`src/pequiv.c`, `src/attributes.h`), `PEquiv.Decode`, `read_tokens` in `tools/driver.ml`, F\* extraction, and the OCaml compiler.
-- **Automated TCB Audit (`make test-tcb`)**: `tools/tcb-audit.py` checks zero admits across all 56 F\* modules, verifies `tools/driver.ml` verdict gating, checks binary freshness, and proves via F\* NBE that `pequiv tokens` decodes to the exact `pequiv fstar` term.
+- **Automated TCB Audit (`make test-tcb`)**: `tools/tcb-audit.py` checks zero admits across all 58 F\* modules, verifies `tools/driver.ml` verdict gating, checks binary freshness, and proves via F\* NBE that `pequiv tokens` decodes to the exact `pequiv fstar` term.
 
 ## Development & Testing
 
@@ -142,6 +143,7 @@ make test-asan        # Core + attributes under ASan + UBSan
 make test-f64         # IEEE 754 binary64 & fcmp (SMT + checked)
 make test-outbuf      # Writable output buffers: poison / zero / symbolic (checked)
 make test-ovf         # llvm.{u,s}{add,sub,mul}.with.overflow + extractvalue (SMT + checked)
+make test-fuel-refusal # Checked-mode fuel exhaustion vs outside-fragment refusal diagnostics
 make test-span-synth  # Automatic 1-cut and 16-byte NEON SIMD 2-cut Span certificate synthesis
 make test-tcb         # TCB soundness hygiene + F* NBE fstar/tokens round-trip audit
 make test-oracle      # Independent llvm-as + native clang cross-check across test/cases.tsv

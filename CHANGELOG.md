@@ -3,6 +3,11 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+- **Checked-mode fuel exhaustion diagnostics**: `PEquiv.Sym.Front.srunm_r`, `PEquiv.Miter.miter_r`, `PEquiv.Verdict.problem`, and `tools/driver.ml` now distinguish symbolic-execution fuel exhaustion from constructs outside the checked fragment. Exhausting `--fuel` prints `verdict: Refused (fuel exhausted: <N>; try a larger --fuel)` (exit code 3, unchanged) instead of `Refused (outside the checked fragment)`.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
