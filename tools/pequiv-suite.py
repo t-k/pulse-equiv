@@ -26,6 +26,20 @@ from datetime import datetime, timezone
 PEQUIV_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def sha256_tree(dirpath: str, suffix: str) -> str:
+    h = hashlib.sha256()
+    if os.path.isdir(dirpath):
+        for name in sorted(os.listdir(dirpath)):
+            if name.endswith(suffix):
+                p = os.path.join(dirpath, name)
+                if os.path.isfile(p):
+                    h.update(name.encode("utf-8"))
+                    h.update(b"\0")
+                    h.update((sha256_file(p) or "").encode("utf-8"))
+                    h.update(b"\n")
+    return h.hexdigest()
+
+
 def sha256_file(path: str):
     if not path or not os.path.isfile(path):
         return None
@@ -596,10 +610,15 @@ def main(argv=None) -> int:
                 built_ll[bname] = emit_build(bidx, bname, builds_spec[bname], repo_root, work_dir)
 
             tool_hashes = {
-                "pequiv_sha256": sha256_file(resolved_pequiv),
+                "smt_pequiv_sha256": sha256_file(resolved_pequiv),
+                "smt_check_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "scripts", "pequiv-check")),
+                "checked_pequiv_sha256": sha256_file(default_pequiv),
                 "pair_checker_sha256": sha256_file(pair_checker),
                 "check_pair_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-pair.sh")),
                 "check_span_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-span.sh")),
+                "span_driver_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "span-driver.ml")),
+                "lrat_trim_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "lrat_trim.ml")),
+                "fstar_proofs_sha256": sha256_tree(os.path.join(PEQUIV_ROOT, "proof", "fstar"), ".fst"),
             }
             max_workers = max(1, min(args.jobs, len(selected)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:

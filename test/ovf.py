@@ -192,6 +192,27 @@ define i1 @f(ptr %_p, i128 %a, i128 %b) {
     r = run([PEQUIV, "tokens", "--fn", wide_mul, "f"])
     assert r.returncode == 2 and "above 64 bits" in r.stderr, r.stderr
 
+    # Synthetic register names must NEVER collide with valid LLVM names like %__ovf_v_0 / %__ovf_f_0.
+    col_a = os.path.join(td, "col_a.ll")
+    col_b = os.path.join(td, "col_b.ll")
+    write_ll(col_a, """
+define i8 @col(ptr %_p, i8 %__ovf_v_0, i8 %__ovf_f_0) {
+  %p = call { i8, i1 } @llvm.sadd.with.overflow.i8(i8 %__ovf_v_0, i8 %__ovf_f_0)
+  %v = extractvalue { i8, i1 } %p, 0
+  %r = add i8 %v, %__ovf_v_0
+  ret i8 %r
+}
+""")
+    write_ll(col_b, """
+define i8 @col(ptr %_p, i8 %a, i8 %b) {
+  %s = add i8 %a, %b
+  %r = add i8 %s, %a
+  ret i8 %r
+}
+""")
+    check_smt(col_a, col_b, "col", expect_eq=True, bytes_n=1)
+    check_checked(col_a, col_b, "col", expect_eq=True, bytes_n=1, fuel=6)
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="pequiv-ovf-") as td:

@@ -2098,9 +2098,10 @@ static void lower_ovf(fn_t *fn) {
   int map_count = 0;
   for (int i = 0; i < fn->ins_count; i++) {
     if (fn->ins[i].op == OP_OVF) {
+      /* '!' is not a valid LLVM unquoted identifier char, so %!... can never collide with input IR. */
       maps[map_count].orig = fn->ins[i].dst;
-      maps[map_count].val_reg = fmt_text("%%__ovf_v_%d", map_count);
-      maps[map_count].flag_reg = fmt_text("%%__ovf_f_%d", map_count);
+      maps[map_count].val_reg = fmt_text("%%!ovf_v_%d", map_count);
+      maps[map_count].flag_reg = fmt_text("%%!ovf_f_%d", map_count);
       maps[map_count].elem_ty = fn->ins[i].ty;
       map_count++;
     }
@@ -2141,9 +2142,9 @@ static void lower_ovf(fn_t *fn) {
         } else if (src->ovf_kind == 1) {
           v.op = OP_ADD;
           push_lowered(out, &out_count, &v);
-          const char *t1 = fmt_text("%%__ovf_t1_%d", id);
-          const char *t2 = fmt_text("%%__ovf_t2_%d", id);
-          const char *t3 = fmt_text("%%__ovf_t3_%d", id);
+          const char *t1 = fmt_text("%%!ovf_t1_%d", id);
+          const char *t2 = fmt_text("%%!ovf_t2_%d", id);
+          const char *t3 = fmt_text("%%!ovf_t3_%d", id);
           ins_t x1 = {0}; x1.line = line; x1.op = OP_XOR; x1.dst = t1; x1.ty = t; x1.a = src->a; x1.b = make_reg_opnd(vr);
           ins_t x2 = {0}; x2.line = line; x2.op = OP_XOR; x2.dst = t2; x2.ty = t; x2.a = src->b; x2.b = make_reg_opnd(vr);
           ins_t a3 = {0}; a3.line = line; a3.op = OP_AND; a3.dst = t3; a3.ty = t; a3.a = make_reg_opnd(t1); a3.b = make_reg_opnd(t2);
@@ -2163,9 +2164,9 @@ static void lower_ovf(fn_t *fn) {
         } else if (src->ovf_kind == 3) {
           v.op = OP_SUB;
           push_lowered(out, &out_count, &v);
-          const char *t1 = fmt_text("%%__ovf_t1_%d", id);
-          const char *t2 = fmt_text("%%__ovf_t2_%d", id);
-          const char *t3 = fmt_text("%%__ovf_t3_%d", id);
+          const char *t1 = fmt_text("%%!ovf_t1_%d", id);
+          const char *t2 = fmt_text("%%!ovf_t2_%d", id);
+          const char *t3 = fmt_text("%%!ovf_t3_%d", id);
           ins_t x1 = {0}; x1.line = line; x1.op = OP_XOR; x1.dst = t1; x1.ty = t; x1.a = src->a; x1.b = src->b;
           ins_t x2 = {0}; x2.line = line; x2.op = OP_XOR; x2.dst = t2; x2.ty = t; x2.a = src->a; x2.b = make_reg_opnd(vr);
           ins_t a3 = {0}; a3.line = line; a3.op = OP_AND; a3.dst = t3; a3.ty = t; a3.a = make_reg_opnd(t1); a3.b = make_reg_opnd(t2);
@@ -2179,10 +2180,10 @@ static void lower_ovf(fn_t *fn) {
           v.op = OP_MUL;
           push_lowered(out, &out_count, &v);
           ty_t wt = {TY_INT, 1, t.bits * 2, false};
-          const char *za = fmt_text("%%__ovf_za_%d", id);
-          const char *zb = fmt_text("%%__ovf_zb_%d", id);
-          const char *pr = fmt_text("%%__ovf_p_%d", id);
-          const char *hi = fmt_text("%%__ovf_hi_%d", id);
+          const char *za = fmt_text("%%!ovf_za_%d", id);
+          const char *zb = fmt_text("%%!ovf_zb_%d", id);
+          const char *pr = fmt_text("%%!ovf_p_%d", id);
+          const char *hi = fmt_text("%%!ovf_hi_%d", id);
           ins_t c1 = {0}; c1.line = line; c1.op = OP_ZEXT; c1.dst = za; c1.src_ty = t; c1.ty = wt; c1.a = src->a;
           ins_t c2 = {0}; c2.line = line; c2.op = OP_ZEXT; c2.dst = zb; c2.src_ty = t; c2.ty = wt; c2.a = src->b;
           ins_t pm = {0}; pm.line = line; pm.op = OP_MUL; pm.dst = pr; pm.ty = wt; pm.a = make_reg_opnd(za); pm.b = make_reg_opnd(zb);
@@ -2198,11 +2199,11 @@ static void lower_ovf(fn_t *fn) {
           v.op = OP_MUL;
           push_lowered(out, &out_count, &v);
           ty_t wt = {TY_INT, 1, t.bits * 2, false};
-          const char *sa = fmt_text("%%__ovf_sa_%d", id);
-          const char *sb = fmt_text("%%__ovf_sb_%d", id);
-          const char *pr = fmt_text("%%__ovf_p_%d", id);
-          const char *tr = fmt_text("%%__ovf_tr_%d", id);
-          const char *se = fmt_text("%%__ovf_se_%d", id);
+          const char *sa = fmt_text("%%!ovf_sa_%d", id);
+          const char *sb = fmt_text("%%!ovf_sb_%d", id);
+          const char *pr = fmt_text("%%!ovf_p_%d", id);
+          const char *tr = fmt_text("%%!ovf_tr_%d", id);
+          const char *se = fmt_text("%%!ovf_se_%d", id);
           ins_t c1 = {0}; c1.line = line; c1.op = OP_SEXT; c1.dst = sa; c1.src_ty = t; c1.ty = wt; c1.a = src->a;
           ins_t c2 = {0}; c2.line = line; c2.op = OP_SEXT; c2.dst = sb; c2.src_ty = t; c2.ty = wt; c2.a = src->b;
           ins_t pm = {0}; pm.line = line; pm.op = OP_MUL; pm.dst = pr; pm.ty = wt; pm.a = make_reg_opnd(sa); pm.b = make_reg_opnd(sb);
@@ -3715,7 +3716,7 @@ static void dump_fstar(const fn_t *fn, sb_t *out) {
     d.reg_name[d.reg_count++] = fn->args[i].name;
   }
   for (int c = 0; c < sym_n; c++) {
-    d.reg_name[d.reg_count++] = fmt_text("%%__out_init_%d", c);
+    d.reg_name[d.reg_count++] = fmt_text("%%!out_init_%d", c);
   }
   for (int i = 0; i < fn->ins_count; i++) {
     if (fn->ins[i].dst != NULL) {
@@ -4161,7 +4162,7 @@ static void dump_tokens(const fn_t *fn, sb_t *out) {
     d.reg_name[d.reg_count++] = fn->args[i].name;
   }
   for (int c = 0; c < sym_n; c++) {
-    d.reg_name[d.reg_count++] = fmt_text("%%__out_init_%d", c);
+    d.reg_name[d.reg_count++] = fmt_text("%%!out_init_%d", c);
   }
   for (int i = 0; i < fn->ins_count; i++) {
     if (fn->ins[i].dst != NULL) {
