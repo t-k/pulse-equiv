@@ -35,8 +35,9 @@ tar -xzf pulse-equiv-v0.2.0-macos-arm64.tar.gz
 ```sh
 git clone https://github.com/t-k/pulse-equiv.git
 cd pulse-equiv
-make build/pequiv          # C translator (SMT mode)
+make build/pequiv           # C translator (SMT mode)
 make -j8 build/pair-checker # F*-extracted LRAT proof checker (Checked mode, optional)
+make -j8 build/span-checker # Precompiled span-mode checker (Span mode, optional)
 ```
 
 ## Quick Start

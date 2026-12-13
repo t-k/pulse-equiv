@@ -71,11 +71,11 @@ test-outbuf: build/pequiv build/pair-checker
 test-ovf: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv python3 test/ovf.py
 
-test-span-synth: build/pequiv verify-fstar
+test-span-synth: build/pequiv build/span-checker
 	python3 test/span-synth.py
 
 # Trusted Computing Base (TCB) audit: F* soundness hygiene, driver audit, fstar/tokens round-trip, freshness.
-test-tcb: build/pequiv build/pair-checker
+test-tcb: build/pequiv build/pair-checker build/span-checker
 	python3 tools/tcb-audit.py
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).
@@ -88,7 +88,7 @@ clean:
 # F* core: IR syntax, executable semantics, the definition of equivalence, and
 # concrete evaluations checked by the normaliser.
 FSTAR ?= $(HOME)/.local/share/toolchains/fstar/current/bin/fstar.exe
-FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestSlot Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.TestTbl Sem.TestF64 Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Tbl Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.F64 Sym.Instr Sym.Bits Sym.Slot Sym.Slot.Test Sym.Mem Sym.Mem.Test Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Refute.Test Decode Verdict.Tokens
+FSTAR_MODULES = IR Sem Equiv Sem.Test Sem.TestSlot Sem.TestIntr Sem.TestCrc Sem.TestDiv Sem.TestTbl Sem.TestF64 Sem.Lemmas Sem.Shift Trie Circuit Circuit.Test Circuit.Word Circuit.Arith Circuit.Shift Circuit.Mul Circuit.Div Sym.Scalar Sym.Ops Sym.Value Sym.Lanes Sym.Tbl Sym.Ptr Sym.Intr Sym.Crc Sym.Div Sym.F64 Sym.Instr Sym.Bits Sym.Slot Sym.Slot.Test Sym.Mem Sym.Mem.Test Sym.Run Sym.Merge Sym.Front Inputs Span.Live Span.Inv Span.Asg Miter Equiv.Span Span.Good Span.Obl Span.Thm Cnf Lrat Verdict Verdict.Span Refute Refute.Test Decode Decode.Span Verdict.Tokens Verdict.Span.Tokens
 
 FSTAR_CACHE = build/fstar-cache
 FSTAR_CHECKED = $(patsubst %,$(FSTAR_CACHE)/PEquiv.%.fst.checked,$(FSTAR_MODULES))
@@ -147,6 +147,23 @@ build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	  || { cat build.log; exit 1; }
 	@mv build/pair-checker.tmp/checker $@ && rm -rf build/pair-checker.tmp
 
+# Precompiled span-mode checker (tools/check-span.sh), extracted once from PEquiv.Verdict.Span.Tokens.
+SPAN_ENTRIES = decodes problems shape check
+build/span-checker: $(FSTAR_CHECKED) tools/span-driver.ml tools/lrat_trim.ml tools/cert_parse.ml
+	@rm -rf build/span-checker.tmp && mkdir -p build/span-checker.tmp/cache
+	@$(FSTAR) --include proof/fstar --include $(FSTAR_CACHE) --cache_dir build/span-checker.tmp/cache --already_cached PEquiv \
+	  --codegen OCaml $(patsubst %,--custard_entry PEquiv.Verdict.Span.Tokens.%,$(SPAN_ENTRIES)) \
+	  -o build/span-checker.tmp/Kern.ml proof/fstar/PEquiv.Verdict.Span.Tokens.fst > build/span-checker.tmp/extract.log 2>&1 \
+	  || { cat build/span-checker.tmp/extract.log; exit 1; }
+	@for e in $(SPAN_ENTRIES); do grep -q "^let rec pEquiv_Verdict_Span_Tokens_$$e \|^let pEquiv_Verdict_Span_Tokens_$$e " build/span-checker.tmp/Kern.ml \
+	  || { echo "build/span-checker: the extraction has no PEquiv.Verdict.Span.Tokens.$$e"; exit 1; }; \
+	  echo "let $$e = pEquiv_Verdict_Span_Tokens_$$e" >> build/span-checker.tmp/Kern.ml; done
+	@cp tools/span-driver.ml tools/lrat_trim.ml tools/cert_parse.ml build/span-checker.tmp/
+	@cd build/span-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" opam exec --switch pequiv -- \
+	  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml cert_parse.ml span-driver.ml -o checker > build.log 2>&1 \
+	  || { cat build.log; exit 1; }
+	@mv build/span-checker.tmp/checker $@ && rm -rf build/span-checker.tmp
+
 # The number lists of `pequiv tokens` decode to the terms of `pequiv fstar` on the whole corpus,
 # through F* alone (about 25 s; test/diff-fstar.py checks the same and runs the semantics too).
 .PHONY: test-decode
@@ -159,13 +176,13 @@ test-e2e-checked: build/pequiv build/pair-checker e2e-ir
 	test/e2e-checked.sh
 
 # Span mode (every buffer length) on pulsetok's span_is_pure_ascii, with
-# source and certificate mutants (needs ../pulsetok and verify-fstar).
+# source and certificate mutants (needs ../pulsetok and build/span-checker).
 .PHONY: test-span-checked
-test-span-checked: build/pequiv verify-fstar
+test-span-checked: build/pequiv build/span-checker
 	test/span-checked.sh
 
 # The two certified pairs of span mode must stay Equal; the Layer 2 test of
 # the mutation run on the span modules (needs the IR from test-span-checked).
 .PHONY: test-span-complete
-test-span-complete: build/pequiv verify-fstar
+test-span-complete: build/pequiv build/span-checker
 	test/span-complete.sh

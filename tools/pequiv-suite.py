@@ -368,7 +368,11 @@ def run_one_check(
         }
 
         ckey = None
-        if cache_dir:
+        can_use_cache = bool(cache_dir) and not (
+            (mode == "checked" and not (tool_hashes or {}).get("pair_checker_sha256"))
+            or (mode == "span" and not (tool_hashes or {}).get("span_checker_sha256"))
+        )
+        if can_use_cache:
             ckey = cache_key_for_check({
                 "mode": mode,
                 "sha_a": sha_a,
@@ -619,7 +623,9 @@ def main(argv=None) -> int:
                 "pair_checker_sha256": sha256_file(pair_checker),
                 "check_pair_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-pair.sh")),
                 "check_span_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-span.sh")),
+                "span_checker_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "build", "span-checker")),
                 "span_driver_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "span-driver.ml")),
+                "cert_parse_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "cert_parse.ml")),
                 "lrat_trim_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "lrat_trim.ml")),
                 "fstar_proofs_sha256": sha256_tree(os.path.join(PEQUIV_ROOT, "proof", "fstar"), ".fst"),
             }

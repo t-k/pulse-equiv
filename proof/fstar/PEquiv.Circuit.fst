@@ -422,12 +422,26 @@ let rec ext_bval (asg:assignment) (c c':circuit) (bs:list lit)
 (* ---- addition ---- *)
 
 let full_add (c:circuit) (x y cin:lit) : circuit & lit & lit =
-  let (c1, t) = mk_xor c x y in
-  let (c2, s) = mk_xor c1 t cin in
-  let (c3, g) = mk_and c2 x y in
-  let (c4, p) = mk_and c3 t cin in
-  let (c5, cout) = mk_or c4 g p in
-  (c5, s, cout)
+  match x, y, cin with
+  | LConst true, _, _ ->
+    let (c1, s) = mk_xor c (lnot y) cin in
+    let (c2, cout) = mk_or c1 y cin in
+    (c2, s, cout)
+  | _, LConst true, _ ->
+    let (c1, s) = mk_xor c (lnot x) cin in
+    let (c2, cout) = mk_or c1 x cin in
+    (c2, s, cout)
+  | _, _, LConst true ->
+    let (c1, t) = mk_xor c x y in
+    let (c2, cout) = mk_or c1 x y in
+    (c2, lnot t, cout)
+  | _ ->
+    let (c1, t) = mk_xor c x y in
+    let (c2, s) = mk_xor c1 t cin in
+    let (c3, g) = mk_and c2 x y in
+    let (c4, p) = mk_and c3 t cin in
+    let (c5, cout) = mk_or c4 g p in
+    (c5, s, cout)
 
 let full_add_ok (asg:assignment) (c:circuit) (x y cin:lit)
   : Lemma (requires wf c x /\ wf c y /\ wf c cin)
@@ -435,25 +449,57 @@ let full_add_ok (asg:assignment) (c:circuit) (x y cin:lit)
                     ext c c' /\ wf c' s /\ wf c' cout /\
                     b2n (lval asg c' s) + 2 * b2n (lval asg c' cout) ==
                     b2n (lval asg c x) + b2n (lval asg c y) + b2n (lval asg c cin))) =
-  let (c1, t) = mk_xor c x y in
-  mk_xor_ok asg c x y;
-  ext_wf c c1 cin; ext_lval asg c c1 cin;
-  let (c2, s) = mk_xor c1 t cin in
-  mk_xor_ok asg c1 t cin;
-  ext_trans c c1 c2;
-  ext_wf c c2 x; ext_wf c c2 y; ext_lval asg c c2 x; ext_lval asg c c2 y;
-  let (c3, g) = mk_and c2 x y in
-  mk_and_ok asg c2 x y;
-  ext_trans c c2 c3; ext_trans c1 c2 c3;
-  ext_wf c1 c3 t; ext_lval asg c1 c3 t;
-  ext_wf c c3 cin; ext_lval asg c c3 cin;
-  let (c4, p) = mk_and c3 t cin in
-  mk_and_ok asg c3 t cin;
-  ext_wf c3 c4 g; ext_lval asg c3 c4 g;
-  let (c5, cout) = mk_or c4 g p in
-  mk_or_ok asg c4 g p;
-  ext_trans c3 c4 c5; ext_trans c c3 c5; ext_trans c2 c3 c5;
-  ext_wf c2 c5 s; ext_lval asg c2 c5 s
+  match x, y, cin with
+  | LConst true, _, _ ->
+    lnot_ok asg c y;
+    let (c1, s) = mk_xor c (lnot y) cin in
+    mk_xor_ok asg c (lnot y) cin;
+    ext_wf c c1 y; ext_lval asg c c1 y;
+    ext_wf c c1 cin; ext_lval asg c c1 cin;
+    let (c2, _) = mk_or c1 y cin in
+    mk_or_ok asg c1 y cin;
+    ext_trans c c1 c2;
+    ext_wf c1 c2 s; ext_lval asg c1 c2 s
+  | _, LConst true, _ ->
+    lnot_ok asg c x;
+    let (c1, s) = mk_xor c (lnot x) cin in
+    mk_xor_ok asg c (lnot x) cin;
+    ext_wf c c1 x; ext_lval asg c c1 x;
+    ext_wf c c1 cin; ext_lval asg c c1 cin;
+    let (c2, _) = mk_or c1 x cin in
+    mk_or_ok asg c1 x cin;
+    ext_trans c c1 c2;
+    ext_wf c1 c2 s; ext_lval asg c1 c2 s
+  | _, _, LConst true ->
+    let (c1, t) = mk_xor c x y in
+    mk_xor_ok asg c x y;
+    ext_wf c c1 x; ext_lval asg c c1 x;
+    ext_wf c c1 y; ext_lval asg c c1 y;
+    let (c2, _) = mk_or c1 x y in
+    mk_or_ok asg c1 x y;
+    ext_trans c c1 c2;
+    ext_wf c1 c2 t; ext_lval asg c1 c2 t;
+    lnot_ok asg c2 t
+  | _ ->
+    let (c1, t) = mk_xor c x y in
+    mk_xor_ok asg c x y;
+    ext_wf c c1 cin; ext_lval asg c c1 cin;
+    let (c2, s) = mk_xor c1 t cin in
+    mk_xor_ok asg c1 t cin;
+    ext_trans c c1 c2;
+    ext_wf c c2 x; ext_wf c c2 y; ext_lval asg c c2 x; ext_lval asg c c2 y;
+    let (c3, g) = mk_and c2 x y in
+    mk_and_ok asg c2 x y;
+    ext_trans c c2 c3; ext_trans c1 c2 c3;
+    ext_wf c1 c3 t; ext_lval asg c1 c3 t;
+    ext_wf c c3 cin; ext_lval asg c c3 cin;
+    let (c4, p) = mk_and c3 t cin in
+    mk_and_ok asg c3 t cin;
+    ext_wf c3 c4 g; ext_lval asg c3 c4 g;
+    let (c5, cout) = mk_or c4 g p in
+    mk_or_ok asg c4 g p;
+    ext_trans c3 c4 c5; ext_trans c c3 c5; ext_trans c2 c3 c5;
+    ext_wf c2 c5 s; ext_lval asg c2 c5 s
 
 let add_step_arith (n:nat) (s cout x y cin rest co xt yt:nat)
   : Lemma (requires s + 2 * cout == x + y + cin /\ rest + pow2 n * co == xt + yt + cout)

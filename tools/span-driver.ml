@@ -5,19 +5,12 @@
    a counterexample: the invariant of a cut may just be too weak. *)
 let now = Unix.gettimeofday
 
-let write_dimacs path (f : Z.t list list) =
-  let oc = open_out path in
-  let nvars = List.fold_left (List.fold_left (fun m l -> max m (abs (Z.to_int l)))) 0 f in
-  Printf.fprintf oc "p cnf %d %d\n" nvars (List.length f);
-  List.iter (fun cl -> List.iter (fun l -> output_string oc (Z.to_string l); output_char oc ' ') cl;
-                       output_string oc "0\n") f;
-  close_out oc;
-  (nvars, List.length f)
+let mk_step id lits hints = { Kern.id; lits; hints }
 
 let parse_lrat path =
-  let (rows, n, kept) = Lrat_trim.read path in
+  let (steps, n, kept) = Lrat_trim.read_steps mk_step path in
   Printf.printf "  proof: %d steps, %d kept\n%!" n kept;
-  List.map (fun (r : Lrat_trim.row) -> { Kern.id = Z.of_int r.id; lits = Lrat_trim.z_list r.lits; hints = Lrat_trim.z_list r.hints }) rows
+  steps
 
 let parse_model path =
   let ic = open_in path in
@@ -58,9 +51,15 @@ let describe truth (inputs : (Z.t * Z.t) list) (slots, width) =
   end
 
 let () =
+  if Array.length Sys.argv <> 6 then (prerr_endline "usage: span-checker DIR SOLVER A.tokens B.tokens CERT.fst"; exit 4);
   let dir = Sys.argv.(1) and solver = Sys.argv.(2) in
-  let probs = Kern.problems () in
-  let shapes = List.map (fun (l, w) -> (Z.to_int l, Z.to_int w)) (Kern.shape ()) in
+  let (ta, tb, tc) = try (Lrat_trim.read_tokens Sys.argv.(3), Lrat_trim.read_tokens Sys.argv.(4), Cert_parse.parse_file Sys.argv.(5))
+    with Failure msg -> Printf.printf "verdict: Refused (%s)\n" msg; exit 3 in
+  if not (Kern.decodes ta tb tc) then (print_endline "verdict: Refused (tokens or certificate do not decode)"; exit 3);
+  let probs = match Kern.problems ta tb tc with
+    | None -> print_endline "verdict: Refused (outside the checked span fragment)"; exit 3
+    | Some ps -> ps in
+  let shapes = List.map (fun (l, w) -> (Z.to_int l, Z.to_int w)) (Kern.shape tc) in
   let name i = if i = 0 then "entry" else Printf.sprintf "cut %d" (i - 1) in
   let results = List.mapi (fun i p ->
       match p with
@@ -70,7 +69,7 @@ let () =
         let proof = Filename.concat dir (Printf.sprintf "obl%d.lrat" i) in
         let log = Filename.concat dir (Printf.sprintf "obl%d.log" i) in
         let t0 = now () in
-        let (nvars, nclauses) = write_dimacs cnf f in
+        let (nvars, nclauses) = Lrat_trim.write_dimacs cnf f in
         let t1 = now () in
         match Lrat_trim.empty_clause_step f with
         | Some (id, hint) ->
@@ -78,7 +77,7 @@ let () =
             (name i) nvars nclauses (t1 -. t0);
           `Proof [{ Kern.id = Z.of_int id; lits = []; hints = [Z.of_int hint] }]
         | None ->
-        let rc = Sys.command (Printf.sprintf "%s -q --lrat --no-binary %s %s > %s 2>&1" solver
+        let rc = Sys.command (Printf.sprintf "%s -q --lrat %s %s > %s 2>&1" solver
                                 (Filename.quote cnf) (Filename.quote proof) (Filename.quote log)) in
         Printf.printf "%s: %d vars, %d clauses (build %.2fs); solver exit %d (%.2fs)\n%!"
           (name i) nvars nclauses (t1 -. t0) rc (now () -. t1);
@@ -97,7 +96,7 @@ let () =
    | None -> ());
   let proofs = List.map (function `Proof p -> p | _ -> []) results in
   let t = now () in
-  let ok = Kern.check proofs in
+  let ok = Kern.check ta tb tc proofs in
   Printf.printf "proofs: %d obligations, %d steps (check %.2fs)\n" (List.length proofs)
     (List.fold_left (fun a p -> a + List.length p) 0 proofs) (now () -. t);
   if ok then (print_endline "verdict: Equal (checked, every length)"; exit 0)

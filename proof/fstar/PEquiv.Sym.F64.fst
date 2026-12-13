@@ -256,7 +256,10 @@ let sfcmp (p:fpred) (c:circuit) (x y:sscalar{length x.bits = 64 /\ length y.bits
   let (c3, pois) = mk_or c2 x.poison y.poison in
   (c3, { bits = [bit]; poison = pois })
 
-#push-options "--z3rlimit 40 --fuel 2 --ifuel 1"
+let bval_one (asg:assignment) (c:circuit) (b:lit)
+  : Lemma (requires wf c b) (ensures wfs c [b] /\ length [b] == 1 /\ bval asg c [b] == b2n (lval asg c b)) = ()
+
+#push-options "--z3rlimit 120 --fuel 1 --ifuel 1"
 let sfcmp_ok (asg:assignment) (p:fpred) (c:circuit)
              (x y:sscalar{length x.bits = 64 /\ length y.bits = 64})
   : Lemma (requires sc_ok c x /\ sc_ok c y)
@@ -276,5 +279,6 @@ let sfcmp_ok (asg:assignment) (p:fpred) (c:circuit)
   mk_or_ok asg c2 x.poison y.poison;
   let (c3, _) = mk_or c2 x.poison y.poison in
   ext_trans c c2 c3;
-  ext_wf c2 c3 bit; ext_lval asg c2 c3 bit
+  ext_wf c2 c3 bit; ext_lval asg c2 c3 bit;
+  bval_one asg c3 bit
 #pop-options

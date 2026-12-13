@@ -52,30 +52,37 @@ done <<'EOF'
 128 128 OracleEqual
 EOF
 
-while IFS=$'\t' read -r op shape flag rhs cfg rel; do
-  [ "$op" = OP ] && continue
+gen_binop_list="$work/binop.in"
+awk 'NR > 1 && NF > 0 { print }' verification/pict/binop_pairs.tsv > "$gen_binop_list"
+gen_binop_count=$(wc -l < "$gen_binop_list" | tr -d ' ')
+xargs -P "${TEST_JOBS:-8}" -L 1 bash -c '
+  set -euo pipefail
+  work=$1 llvm_as=$2 op=$3 shape=$4 flag=$5 rhs=$6 cfg=$7 rel=$8
   name="binop_${op}_${shape}_${flag}_${rhs}_${cfg}_${rel}"
   expected=$(test/gen-binop-case.sh "$op" "$shape" "$flag" "$rhs" "$cfg" "$rel" "$work/$name.a.ll" "$work/$name.b.ll")
   if [ -x "$llvm_as" ] && [ -z "${TEST_SKIP_LLVM_AS:-}" ]; then
-    # The generator must produce IR that LLVM itself accepts.
     "$llvm_as" "$work/$name.a.ll" -o /dev/null
     "$llvm_as" "$work/$name.b.ll" -o /dev/null
   fi
-  job "$name" "$expected" - "$work/$name.a.ll" f "$work/$name.b.ll" f 32
-  generated=$((generated + 1))
-done < verification/pict/binop_pairs.tsv
+  printf "%s\037%s\037-\037%s\037f\037%s\037f\03732\n" "$name" "$expected" "$work/$name.a.ll" "$work/$name.b.ll"
+' _ "$work" "$llvm_as" < "$gen_binop_list" >> "$jobs_file"
+generated=$((generated + gen_binop_count))
 
-while IFS=$'\t' read -r op shape arg cfg rel; do
-  [ "$op" = OP ] && continue
+gen_intr3_list="$work/intr3.in"
+awk 'NR > 1 && NF > 0 { print }' verification/pict/intr3.tsv > "$gen_intr3_list"
+gen_intr3_count=$(wc -l < "$gen_intr3_list" | tr -d ' ')
+xargs -P "${TEST_JOBS:-8}" -L 1 bash -c '
+  set -euo pipefail
+  work=$1 llvm_as=$2 op=$3 shape=$4 arg=$5 cfg=$6 rel=$7
   name="intr3_${op}_${shape}_${arg}_${cfg}_${rel}"
   expected=$(test/gen-intr3-case.sh "$op" "$shape" "$arg" "$cfg" "$rel" "$work/$name.a.ll" "$work/$name.b.ll")
   if [ -x "$llvm_as" ] && [ -z "${TEST_SKIP_LLVM_AS:-}" ]; then
     "$llvm_as" "$work/$name.a.ll" -o /dev/null
     "$llvm_as" "$work/$name.b.ll" -o /dev/null
   fi
-  job "$name" "$expected" - "$work/$name.a.ll" f "$work/$name.b.ll" f 48
-  generated=$((generated + 1))
-done < verification/pict/intr3.tsv
+  printf "%s\037%s\037-\037%s\037f\037%s\037f\03748\n" "$name" "$expected" "$work/$name.a.ll" "$work/$name.b.ll"
+' _ "$work" "$llvm_as" < "$gen_intr3_list" >> "$jobs_file"
+generated=$((generated + gen_intr3_count))
 
 tr '\037\n' '\0\0' < "$jobs_file" | xargs -0 -n 8 -P "${TEST_JOBS:-8}" test/run-case.sh > "$work/results.txt"
 # A solver error must never be read as an equal verdict, whatever the answers say.

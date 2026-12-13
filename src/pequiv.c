@@ -3139,41 +3139,50 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
 static void emit_fcmp(emit_t *em, const ins_t *ins) {
   const char *a = val(em, ins->a, ins->src_ty, ins->line);
   const char *b = val(em, ins->b, ins->src_ty, ins->line);
-  const char *nan_a = fmt_text("(and (= ((_ extract 62 52) %s) #b11111111111) (not (= ((_ extract 51 0) %s) (_ bv0 52))))", a, a);
-  const char *nan_b = fmt_text("(and (= ((_ extract 62 52) %s) #b11111111111) (not (= ((_ extract 51 0) %s) (_ bv0 52))))", b, b);
-  const char *nan = fmt_text("(or %s %s)", nan_a, nan_b);
-  const char *ka = fmt_text(
-      "(ite (= ((_ extract 62 0) %s) (_ bv0 63)) #x8000000000000000 "
-      "(ite (= ((_ extract 63 63) %s) #b1) (bvnot %s) (bvxor %s #x8000000000000000)))",
-      a, a, a, a);
-  const char *kb = fmt_text(
-      "(ite (= ((_ extract 62 0) %s) (_ bv0 63)) #x8000000000000000 "
-      "(ite (= ((_ extract 63 63) %s) #b1) (bvnot %s) (bvxor %s #x8000000000000000)))",
-      b, b, b, b);
-  const char *ord_eq = fmt_text("(and (not %s) (= %s %s))", nan, ka, kb);
-  const char *ord_lt = fmt_text("(and (not %s) (bvult %s %s))", nan, ka, kb);
-  const char *ord_gt = fmt_text("(and (not %s) (bvult %s %s))", nan, kb, ka);
-  const char *cond = "false";
+  const char *body = "false";
+  bool need_keys = true;
   switch (ins->fpred) {
-  case 0: cond = "false"; break;
-  case 1: cond = ord_eq; break;
-  case 2: cond = ord_gt; break;
-  case 3: cond = fmt_text("(or %s %s)", ord_gt, ord_eq); break;
-  case 4: cond = ord_lt; break;
-  case 5: cond = fmt_text("(or %s %s)", ord_lt, ord_eq); break;
-  case 6: cond = fmt_text("(and (not %s) (not %s))", nan, ord_eq); break;
-  case 7: cond = fmt_text("(not %s)", nan); break;
-  case 8: cond = fmt_text("(or %s %s)", nan, ord_eq); break;
-  case 9: cond = fmt_text("(or %s %s)", nan, ord_gt); break;
-  case 10: cond = fmt_text("(or %s %s %s)", nan, ord_gt, ord_eq); break;
-  case 11: cond = fmt_text("(or %s %s)", nan, ord_lt); break;
-  case 12: cond = fmt_text("(or %s %s %s)", nan, ord_lt, ord_eq); break;
-  case 13: cond = fmt_text("(or %s (not %s))", nan, ord_eq); break;
-  case 14: cond = nan; break;
-  case 15: cond = "true"; break;
+  case 0: body = "false"; need_keys = false; break;
+  case 1: body = "(and (not _nan) (= _ka _kb))"; break;
+  case 2: body = "(and (not _nan) (bvult _kb _ka))"; break;
+  case 3: body = "(and (not _nan) (bvule _kb _ka))"; break;
+  case 4: body = "(and (not _nan) (bvult _ka _kb))"; break;
+  case 5: body = "(and (not _nan) (bvule _ka _kb))"; break;
+  case 6: body = "(and (not _nan) (not (= _ka _kb)))"; break;
+  case 7: body = "(not _nan)"; need_keys = false; break;
+  case 8: body = "(or _nan (= _ka _kb))"; break;
+  case 9: body = "(or _nan (bvult _kb _ka))"; break;
+  case 10: body = "(or _nan (bvule _kb _ka))"; break;
+  case 11: body = "(or _nan (bvult _ka _kb))"; break;
+  case 12: body = "(or _nan (bvule _ka _kb))"; break;
+  case 13: body = "(or _nan (not (= _ka _kb)))"; break;
+  case 14: body = "_nan"; need_keys = false; break;
+  case 15: body = "true"; need_keys = false; break;
   default: unsupported(ins->line, "internal: bad fcmp predicate");
   }
-  emit_def(em, ins, fmt_text("(ite %s #b1 #b0)", cond), fmt_text("(or %s %s)", poi(em, ins->a), poi(em, ins->b)));
+  const char *expr;
+  if (ins->fpred == 0 || ins->fpred == 15) {
+    expr = ins->fpred == 0 ? "#b0" : "#b1";
+  } else if (!need_keys) {
+    expr = fmt_text(
+        "(let ((_a %s) (_b %s)) "
+        "(let ((_nan (or (and (= ((_ extract 62 52) _a) #b11111111111) (not (= ((_ extract 51 0) _a) (_ bv0 52)))) "
+        "(and (= ((_ extract 62 52) _b) #b11111111111) (not (= ((_ extract 51 0) _b) (_ bv0 52))))))) "
+        "(ite %s #b1 #b0)))",
+        a, b, body);
+  } else {
+    expr = fmt_text(
+        "(let ((_a %s) (_b %s)) "
+        "(let ((_nan (or (and (= ((_ extract 62 52) _a) #b11111111111) (not (= ((_ extract 51 0) _a) (_ bv0 52)))) "
+        "(and (= ((_ extract 62 52) _b) #b11111111111) (not (= ((_ extract 51 0) _b) (_ bv0 52)))))) "
+        "(_ka (ite (= ((_ extract 62 0) _a) (_ bv0 63)) #x8000000000000000 "
+        "(ite (= ((_ extract 63 63) _a) #b1) (bvnot _a) (bvxor _a #x8000000000000000)))) "
+        "(_kb (ite (= ((_ extract 62 0) _b) (_ bv0 63)) #x8000000000000000 "
+        "(ite (= ((_ extract 63 63) _b) #b1) (bvnot _b) (bvxor _b #x8000000000000000))))) "
+        "(ite %s #b1 #b0)))",
+        a, b, body);
+  }
+  emit_def(em, ins, expr, fmt_text("(or %s %s)", poi(em, ins->a), poi(em, ins->b)));
 }
 
 static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reach) {
@@ -4341,6 +4350,69 @@ int main(int argc, char **argv) {
       dump_fstar(fn, &out);
     }
     return write_out(&out);
+  }
+  if (argc >= 2 && strcmp(argv[1], "pair-tokens") == 0) {
+    const char *pa = NULL, *na = NULL, *pb = NULL, *nb = NULL, *oa = NULL, *ob = NULL;
+    g_out_cfg = (out_cfg_t){-1, 0, OUT_INIT_POISON};
+    bool saw_out_init = false;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "--a") == 0 && i + 2 < argc) {
+        pa = argv[i + 1]; na = argv[i + 2]; i += 2;
+      } else if (strcmp(argv[i], "--b") == 0 && i + 2 < argc) {
+        pb = argv[i + 1]; nb = argv[i + 2]; i += 2;
+      } else if (strcmp(argv[i], "--out-a") == 0 && i + 1 < argc) {
+        oa = argv[++i];
+      } else if (strcmp(argv[i], "--out-b") == 0 && i + 1 < argc) {
+        ob = argv[++i];
+      } else if (strcmp(argv[i], "--out-param") == 0 && i + 1 < argc) {
+        g_out_cfg.param = (int)parse_cli_number(argv[++i], 0, MAX_ARGS - 1, "out-param");
+      } else if (strcmp(argv[i], "--out-bytes") == 0 && i + 1 < argc) {
+        g_out_cfg.bytes = parse_cli_number(argv[++i], 1, MAX_OUT_BYTES, "out-bytes");
+      } else if (strcmp(argv[i], "--out-init") == 0 && i + 1 < argc) {
+        const char *imode = argv[++i];
+        if (strcmp(imode, "poison") == 0) g_out_cfg.init = OUT_INIT_POISON;
+        else if (strcmp(imode, "zero") == 0) g_out_cfg.init = OUT_INIT_ZERO;
+        else if (strcmp(imode, "symbolic") == 0) g_out_cfg.init = OUT_INIT_SYMBOLIC;
+        else { fprintf(stderr, "unsupported: --out-init must be 'poison', 'zero', or 'symbolic'\n"); return 2; }
+        saw_out_init = true;
+      } else {
+        return usage();
+      }
+    }
+    if (pa == NULL || na == NULL || pb == NULL || nb == NULL || oa == NULL || ob == NULL ||
+        !is_function_name(na) || !is_function_name(nb)) {
+      return usage();
+    }
+    if ((g_out_cfg.param >= 0) != (g_out_cfg.bytes > 0) || (saw_out_init && g_out_cfg.bytes == 0)) {
+      fprintf(stderr, "unsupported: --out-param and --out-bytes must be given together\n");
+      return 2;
+    }
+    const fn_t *fa = parse_module(pa, na);
+    sb_t tok_a = {0}, sig_a = {0};
+    dump_tokens(fa, &tok_a);
+    dump_sig(fa, &sig_a);
+    const fn_t *fb = parse_module(pb, nb);
+    sb_t tok_b = {0}, sig_b = {0};
+    dump_tokens(fb, &tok_b);
+    dump_sig(fb, &sig_b);
+    if (sig_a.len != sig_b.len || memcmp(sig_a.text, sig_b.text, sig_a.len) != 0) {
+      size_t la = sig_a.len, lb = sig_b.len;
+      while (la > 0 && sig_a.text[la - 1] == '\n') la--;
+      while (lb > 0 && sig_b.text[lb - 1] == '\n') lb--;
+      fprintf(stderr, "signature mismatch: %.*s vs %.*s\n", (int)la, sig_a.text, (int)lb, sig_b.text);
+      return 3;
+    }
+    FILE *fa_out = fopen(oa, "wb");
+    if (fa_out == NULL || (tok_a.len > 0 && fwrite(tok_a.text, 1, tok_a.len, fa_out) != tok_a.len) || fclose(fa_out) != 0) {
+      fprintf(stderr, "error: failed to write %s\n", oa);
+      return 4;
+    }
+    FILE *fb_out = fopen(ob, "wb");
+    if (fb_out == NULL || (tok_b.len > 0 && fwrite(tok_b.text, 1, tok_b.len, fb_out) != tok_b.len) || fclose(fb_out) != 0) {
+      fprintf(stderr, "error: failed to write %s\n", ob);
+      return 4;
+    }
+    return 0;
   }
   if (argc < 2 || strcmp(argv[1], "emit") != 0) {
     return usage();

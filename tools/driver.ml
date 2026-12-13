@@ -7,19 +7,12 @@
    usage: checker DIR SOLVER BYTES FUEL A.tokens B.tokens *)
 let now = Unix.gettimeofday
 
-let write_dimacs path (f : Z.t list list) =
-  let oc = open_out path in
-  let nvars = List.fold_left (List.fold_left (fun m l -> max m (abs (Z.to_int l)))) 0 f in
-  Printf.fprintf oc "p cnf %d %d\n" nvars (List.length f);
-  List.iter (fun cl -> List.iter (fun l -> output_string oc (Z.to_string l); output_char oc ' ') cl;
-                       output_string oc "0\n") f;
-  close_out oc;
-  (nvars, List.length f)
-
 (* The proof, trimmed to the steps the empty clause needs (Lrat_trim). *)
+let mk_step id lits hints = { Kern.id; lits; hints }
+
 let parse_lrat path =
-  let (rows, _, _) = Lrat_trim.read path in
-  List.map (fun (r : Lrat_trim.row) -> { Kern.id = Z.of_int r.id; lits = Lrat_trim.z_list r.lits; hints = Lrat_trim.z_list r.hints }) rows
+  let (steps, _, _) = Lrat_trim.read_steps mk_step path in
+  steps
 
 (* The solver's assignment ("v 1 -2 ... 0" lines), as the set of true variables. *)
 let parse_model path =
@@ -83,20 +76,7 @@ and word_side bits base side k =
     r := Z.add (Z.shift_left !r 1) (if b then Z.one else Z.zero)
   done; !r
 
-(* A number list as `pequiv tokens` writes it: decimal numbers separated by spaces and newlines,
-   and nothing else. Anything else is refused here rather than read loosely. *)
-let max_list_bytes = 64 * 1024 * 1024
-
-let read_tokens path =
-  let ic = open_in_bin path in
-  let len = in_channel_length ic in
-  if len > max_list_bytes then (close_in ic; failwith (path ^ ": the number list is too long"));
-  let text = really_input_string ic len in
-  close_in ic;
-  String.iter (fun c -> match c with
-      | '0' .. '9' | ' ' | '\n' -> ()
-      | _ -> failwith (path ^ ": the number list has a character other than a digit, space or newline")) text;
-  List.map Z.of_string (List.filter (fun w -> w <> "") (String.split_on_char ' ' (String.map (fun c -> if c = '\n' then ' ' else c) text)))
+let read_tokens = Lrat_trim.read_tokens
 
 let nat_arg i =
   let a = Sys.argv.(i) in
@@ -116,7 +96,7 @@ let () =
   | None -> print_endline "verdict: Refused (outside the checked fragment)"; exit 3
   | Some (f, inputs) ->
     let cnf = Filename.concat dir "problem.cnf" and proof = Filename.concat dir "proof.lrat" in
-    let (nvars, nclauses) = write_dimacs cnf f in
+    let (nvars, nclauses) = Lrat_trim.write_dimacs cnf f in
     let t1 = now () in
     let check_steps steps t2 =
       let t3 = now () in
@@ -129,7 +109,7 @@ let () =
       Printf.printf "clauses: %d vars, %d clauses (build %.2fs); one is empty, so no solver run\n%!" nvars nclauses (t1 -. t0);
       check_steps [{ Kern.id = Z.of_int id; lits = []; hints = [Z.of_int hint] }] t1
     | None ->
-    let rc = Sys.command (Printf.sprintf "%s -q --lrat --no-binary %s %s > %s 2>&1" solver
+    let rc = Sys.command (Printf.sprintf "%s -q --lrat %s %s > %s 2>&1" solver
                             (Filename.quote cnf) (Filename.quote proof)
                             (Filename.quote (Filename.concat dir "solver.log"))) in
     let t2 = now () in

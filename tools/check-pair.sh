@@ -55,20 +55,41 @@ if [ ! -x "$CHECKER" ]; then
   exit 4
 fi
 # A checker older than a proof module or the driver is not the one they describe.
-stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" -newer "$CHECKER" -print | head -n 1)"
+stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" -newer "$CHECKER" -print -quit)"
 if [ -n "$stale" ]; then
   echo "check-pair: $CHECKER is older than $stale; run make build/pair-checker" >&2
   exit 4
 fi
 # CaDiCaL 3 prints only part of the model unless asked for every literal (--modelalllits), and
 # the witness of a NotEqual verdict is read from that model (test/fixtures/witness-model.ll).
+probe_cadical_alllits() {
+  local bin="$1" cache="$ROOT/build/.cadical-alllits" cached="" flag=""
+  [ -n "$bin" ] || return 0
+  if [ -f "$cache" ] && [ "$cache" -nt "$bin" ]; then
+    cached="$(<"$cache")"
+    if [ "${cached%%|*}" = "$bin" ]; then
+      printf '%s' "${cached#*|}"
+      return 0
+    fi
+  fi
+  if "$bin" --help 2>/dev/null | grep -q -- --modelalllits; then flag=" --modelalllits=true"; fi
+  if [ -d "$ROOT/build" ]; then
+    printf '%s|%s' "$bin" "$flag" > "$cache.tmp.$$" 2>/dev/null && mv -f "$cache.tmp.$$" "$cache" 2>/dev/null || rm -f "$cache.tmp.$$"
+  fi
+  printf '%s' "$flag"
+}
 all_lits=""
-if cadical --help 2>/dev/null | grep -q -- --modelalllits; then all_lits=" --modelalllits=true"; fi
 if [ -n "${PEQUIV_SOLVER:-}" ]; then
   SOLVER="$PEQUIV_SOLVER"
   solver_cmd=${SOLVER%% *}
-  if [ "$(basename "$solver_cmd")" = cadical ]; then SOLVER="$SOLVER$all_lits"; fi
+  if [ "$(basename "$solver_cmd")" = cadical ]; then
+    cadical_bin="$(command -v "$solver_cmd" 2>/dev/null || true)"
+    all_lits="$(probe_cadical_alllits "$cadical_bin")"
+    SOLVER="$SOLVER$all_lits"
+  fi
 else
+  cadical_bin="$(command -v cadical 2>/dev/null || true)"
+  all_lits="$(probe_cadical_alllits "$cadical_bin")"
   # CaDiCaL's default configuration, joined by its --unsat configuration when it has not answered
   # after PEQUIV_PORTFOLIO_DELAY seconds (tools/solver-portfolio.pl).
   delay="${PEQUIV_PORTFOLIO_DELAY:-60}"
@@ -79,26 +100,16 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
 # /bin/bash 3.2 exits 0 when `set -eu` stops at an unset variable and an EXIT trap runs, and
 # status 0 means Equal here; so the trap turns a status 0 without a verdict into 4.
 trap 'st=$?; rm -rf "$work"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then echo "check-pair.sh: stopped before a verdict" >&2; st=4; fi; exit "$st"' EXIT
-# The translator refuses IR outside the accepted subset; that is a verdict too.
-translate() { # FILE FN OUT SIDE
-  if ! "$PEQUIV_BIN" tokens --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3" 2> "$3.err"; then
-    echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
-    exit 3
-  fi
-  if ! "$PEQUIV_BIN" sig --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3.sig" 2> "$3.err"; then
-    echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
-    exit 3
-  fi
-}
-# Snapshot inputs once so tokens and signature always come from the exact same bytes.
-cp -- "$A_LL" "$work/a.ll"
-cp -- "$B_LL" "$work/b.ll"
-translate "$work/a.ll" "$FN_A" "$work/a.tokens" A
-translate "$work/b.ll" "$FN_B" "$work/b.tokens" B
-SIG_A="$(cat "$work/a.tokens.sig")"
-SIG_B="$(cat "$work/b.tokens.sig")"
-if [ "$SIG_A" != "$SIG_B" ]; then
-  echo "verdict: Refused (signature mismatch: $SIG_A vs $SIG_B)"
+# Translate both functions and verify signature match in a single pequiv invocation
+# (each file is read once into memory, avoiding TOCTOU and extra subprocesses).
+set +e
+"$PEQUIV_BIN" pair-tokens --a "$A_LL" "$FN_A" --b "$B_LL" "$FN_B" \
+  --out-a "$work/a.tokens" --out-b "$work/b.tokens" \
+  ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} 2> "$work/pair.err"
+trc=$?
+set -e
+if [ "$trc" -ne 0 ]; then
+  echo "verdict: Refused ($(head -n 1 "$work/pair.err" | tr -cd '[:print:]'))"
   finished=1
   exit 3
 fi

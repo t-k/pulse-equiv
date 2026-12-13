@@ -21,6 +21,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PEQUIV = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
 CHECKER = os.path.join(ROOT, "build", "pair-checker")
+SPAN_CHECKER = os.path.join(ROOT, "build", "span-checker")
 FSTAR = os.environ.get(
     "FSTAR",
     os.path.expanduser("~/.local/share/toolchains/fstar/current/bin/fstar.exe"),
@@ -136,21 +137,45 @@ def check_driver_hygiene():
         is not None,
         "NotEqual (replayed) in driver.ml is not directly in the true branch of Kern.refute",
     )
+    span_driver = os.path.join(ROOT, "tools", "span-driver.ml")
+    with open(span_driver, "r", encoding="utf-8") as f:
+        ssrc = f.read()
+    seq_hits = [m.start() for m in re.finditer(r"Equal \(checked, every length\)", ssrc)]
+    require(len(seq_hits) == 1, f"expected exactly 1 'Equal (checked, every length)' site in span-driver.ml, found {len(seq_hits)}")
+    require(
+        re.search(
+            r"let\s+ok\s*=\s*Kern\.check\b[^\n]*\n(?:(?!\blet\b|\belse\b).)*?\bif\s+ok\s+then\s*\(\s*print_endline\s+\"verdict:\s+Equal\s+\(checked,\s+every\s+length\)\";\s*exit\s+0\s*\)",
+            ssrc,
+            re.S,
+        )
+        is not None,
+        "Equal (checked, every length) in span-driver.ml is not directly in the true branch of Kern.check",
+    )
+    for ml in glob.glob(os.path.join(ROOT, "tools", "*.ml")):
+        with open(ml, "r", encoding="utf-8") as f:
+            require("Obj.magic" not in f.read(), f"forbidden Obj.magic in {os.path.relpath(ml, ROOT)}")
 
 
 def check_freshness():
     require(os.path.isfile(PEQUIV), f"missing {PEQUIV}")
     require(os.path.isfile(CHECKER), f"missing {CHECKER}")
+    require(os.path.isfile(SPAN_CHECKER), f"missing {SPAN_CHECKER}")
     peq_m = os.path.getmtime(PEQUIV)
     for src in [os.path.join(ROOT, "src", "pequiv.c"), os.path.join(ROOT, "src", "attributes.h")]:
         require(os.path.getmtime(src) <= peq_m, f"{PEQUIV} is older than {src}")
     chk_m = os.path.getmtime(CHECKER)
-    sources = (
-        glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
-        + [os.path.join(ROOT, "tools", "driver.ml"), os.path.join(ROOT, "tools", "lrat_trim.ml")]
-    )
+    fstar_srcs = glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
+    sources = fstar_srcs + [os.path.join(ROOT, "tools", "driver.ml"), os.path.join(ROOT, "tools", "lrat_trim.ml")]
     for src in sources:
         require(os.path.getmtime(src) <= chk_m, f"{CHECKER} is older than {src}")
+    schk_m = os.path.getmtime(SPAN_CHECKER)
+    span_sources = fstar_srcs + [
+        os.path.join(ROOT, "tools", "span-driver.ml"),
+        os.path.join(ROOT, "tools", "lrat_trim.ml"),
+        os.path.join(ROOT, "tools", "cert_parse.ml"),
+    ]
+    for src in span_sources:
+        require(os.path.getmtime(src) <= schk_m, f"{SPAN_CHECKER} is older than {src}")
 
 
 def check_fstar_tokens_roundtrip():

@@ -15,7 +15,7 @@
 use strict;
 use warnings;
 use POSIX ();
-use Time::HiRes qw(time sleep);
+use Time::HiRes qw(time sleep alarm);
 
 sub usage { die "solver-portfolio: usage: solver-portfolio.pl DELAY FIRST [THEN] -- ARGS... CNF PROOF\n"; }
 
@@ -73,16 +73,47 @@ sub clean {
 }
 
 for my $sig (qw(INT TERM HUP)) {
-  $SIG{$sig} = sub { stop_all(); clean(); exit 128 + 15; };
+  $SIG{$sig} = sub { alarm(0); stop_all(); clean(); exit 128 + 15; };
 }
+# Unsafe ALRM handler interrupts blocking waitpid(-1, 0) immediately on macOS Perl.
+my $alrm_action = POSIX::SigAction->new(sub { die "ALRM\n"; });
+$alrm_action->safe(0);
+POSIX::sigaction(POSIX::SIGALRM(), $alrm_action);
 
 start(0);
 my $second_at = time + $delay;
 while (1) {
+  if (@cmds == 2 && !defined $pid[1] && !$done[1] && time >= $second_at) {
+    start(1);
+  }
+  my $waiting = grep { !$done[$_] } 0 .. $#cmds;
+  last unless $waiting;
+  my ($p, $raw, $errno) = (-1, 0, 0);
+  eval {
+    if (@cmds == 2 && !defined $pid[1] && !$done[1]) {
+      my $rem = $second_at - time;
+      die "ALRM\n" if $rem <= 0;
+      alarm($rem);
+    }
+    $p = waitpid(-1, 0);
+    $raw = $?;
+    $errno = $!;
+    alarm(0);
+  };
+  my $err = $@;
+  alarm(0);
+  if ($p <= 0) {
+    if ($err && $err eq "ALRM\n") {
+      next;
+    }
+    die $err if $err;
+    last if $p == -1 && $errno == POSIX::ECHILD();
+    next;
+  }
+  die $err if $err && $err ne "ALRM\n";
   for my $i (0 .. $#cmds) {
-    next unless defined $pid[$i];
-    next unless waitpid($pid[$i], POSIX::WNOHANG()) == $pid[$i];
-    my $st = $? >> 8;
+    next unless defined $pid[$i] && $pid[$i] == $p;
+    my $st = $raw >> 8;
     $pid[$i] = undef;
     $done[$i] = 1;
     if ($st == 10 || $st == 20) {
@@ -92,16 +123,11 @@ while (1) {
       clean();
       exit $st;
     }
-    $last_status = (($? & 127) ? 128 + ($? & 127) : $st) || 1;
+    $last_status = (($raw & 127) ? 128 + ($raw & 127) : $st) || 1;
     $last_failed = $i;
     $second_at = time if $i == 0;
+    last;
   }
-  if (@cmds == 2 && !defined $pid[1] && !$done[1] && time >= $second_at) {
-    start(1);
-  }
-  my $waiting = grep { !$done[$_] } 0 .. $#cmds;
-  last unless $waiting;
-  sleep 0.02;
 }
 # Every command failed: show what the last one said.
 if (open(my $fh, '<', out_file($last_failed))) { local $/; print <$fh>; close $fh; }
