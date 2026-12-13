@@ -74,17 +74,29 @@ let whole (f:func) (m:S.memory) (orc:S.oracle) (args:list S.value) : ctx =
 
 let never (_:nat) : bool = false
 
-let side (num:nat) (n:nat) (v:view) (e:senv) (f:func) (budget:nat) (c:circuit)
-  : option (circuit & list leaf) =
+noeq type side_result =
+  | SideOk : circuit -> list leaf -> side_result
+  | SideOutOfFuel : side_result
+  | SideUnsupported : side_result
+
+let side_r (num:nat) (n:nat) (v:view) (e:senv) (f:func) (budget:nat) (c:circuit)
+  : side_result =
   match nth f.blocks 0 with
-  | None -> None
+  | None -> SideUnsupported
   | Some b0 ->
-    if Cons? b0.phis then None
+    if Cons? b0.phis then SideUnsupported
     else
       let base = 8 * n + 64 * length f.params in
-      match srunm (freeze_var base num) v f never budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] [] [] with
-      | None -> None
-      | Some (c', ls, _) -> Some (c', ls)
+      match srunm_r (freeze_var base num) v f never budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] [] [] with
+      | SROk c' ls _ -> SideOk c' ls
+      | SROutOfFuel -> SideOutOfFuel
+      | SRUnsupported -> SideUnsupported
+
+let side (num:nat) (n:nat) (v:view) (e:senv) (f:func) (budget:nat) (c:circuit)
+  : option (circuit & list leaf) =
+  match side_r num n v e f budget c with
+  | SideOk c' ls -> Some (c', ls)
+  | _ -> None
 
 let side_ok (asg:assignment) (f:func) (m:S.memory) (orc:S.oracle) (args:list S.value)
             (num:nat) (n:nat) (v:view) (e:senv) (budget:nat) (c:circuit)
@@ -107,7 +119,7 @@ let side_ok (asg:assignment) (f:func) (m:S.memory) (orc:S.oracle) (args:list S.v
         assert (S.run f m orc (fuel + 1) args == L.brun f m orc fuel 0 ev 0) in
       Classical.forall_intro aux;
       let base = 8 * n + 64 * length f.params in
-      srunm_ok asg x (freeze_var base num) v never budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] [] []
+      srunm_r_ok asg x (freeze_var base num) v never budget c [{ blk = 0; g = LConst true; env = e; k = 0 }] [] []
     end
 
 let first_width (ls:list leaf) : nat =
@@ -138,20 +150,35 @@ let differ_m (c:circuit) (la lb:list leaf) : option (circuit & lit) =
 (* The whole buffer as a view: offset 0, n bytes. *)
 let whole_view (n:nat) (sm:smem) : view = { org = zeros 64; size = const_bits 64 n; win = sm }
 
-let miter (n:nat) (fa fb:func) (budget:nat) : option (circuit & lit) =
-  if fa.params <> fb.params || n >= pow2 64 then None
+noeq type miter_result =
+  | MOk : circuit -> lit -> miter_result
+  | MOutOfFuel : miter_result
+  | MUnsupported : miter_result
+
+let miter_r (n:nat) (fa fb:func) (budget:nat) : miter_result =
+  if fa.params <> fb.params || n >= pow2 64 then MUnsupported
   else
     let (c0, sm) = init_mem n empty 0 in
     let v = whole_view n sm in
     match init_args (8 * n) c0 fa.params 0 with
-    | None -> None
+    | None -> MUnsupported
     | Some (c1, e) ->
-      match side 0 n v e fa budget c1 with
-      | None -> None
-      | Some (c2, la) ->
-        match side 1 n v e fb budget c2 with
-        | None -> None
-        | Some (c3, lb) -> differ_m c3 la lb
+      match side_r 0 n v e fa budget c1 with
+      | SideOutOfFuel -> MOutOfFuel
+      | SideUnsupported -> MUnsupported
+      | SideOk c2 la ->
+        match side_r 1 n v e fb budget c2 with
+        | SideOutOfFuel -> MOutOfFuel
+        | SideUnsupported -> MUnsupported
+        | SideOk c3 lb ->
+          match differ_m c3 la lb with
+          | None -> MUnsupported
+          | Some (c4, bad) -> MOk c4 bad
+
+let miter (n:nat) (fa fb:func) (budget:nat) : option (circuit & lit) =
+  match miter_r n fa fb budget with
+  | MOk c bad -> Some (c, bad)
+  | _ -> None
 
 (* Both runs reach the same defined value, so one amount of fuel shows it. *)
 let join (fa fb:func) (m:S.memory) (oa ob:S.oracle) (args:list S.value) (v:nat)

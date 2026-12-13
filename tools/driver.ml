@@ -93,8 +93,13 @@ let () =
   if not (Kern.decodes ta tb) then (print_endline "verdict: Refused (a number list does not decode)"; exit 3);
   let t0 = now () in
   match Kern.problem bytes ta tb fuel with
-  | None -> print_endline "verdict: Refused (outside the checked fragment)"; exit 3
-  | Some (f, inputs) ->
+  | Kern.PEquiv_Verdict_ProbFuelExhausted ->
+    Printf.printf "verdict: Refused (fuel exhausted: %s; try a larger --fuel)\n" (Z.to_string fuel);
+    exit 3
+  | Kern.PEquiv_Verdict_ProbUnsupported ->
+    print_endline "verdict: Refused (outside the checked fragment)";
+    exit 3
+  | Kern.PEquiv_Verdict_ProbOk (f, inputs) ->
     let cnf = Filename.concat dir "problem.cnf" and proof = Filename.concat dir "proof.lrat" in
     let (nvars, nclauses) = Lrat_trim.write_dimacs cnf f in
     let t1 = now () in

@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-span-synth test-tcb clean
+.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -24,6 +24,7 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/oracle.py
 	PEQUIV=build/pequiv python3 test/suite.py
 	PEQUIV=build/pequiv python3 test/compare.py
+	PEQUIV=build/pequiv python3 test/fuel-refusal.py
 	python3 test/span-scaffold.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
@@ -70,6 +71,9 @@ test-outbuf: build/pequiv build/pair-checker
 
 test-ovf: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv python3 test/ovf.py
+
+test-fuel-refusal: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/fuel-refusal.py
 
 test-span-synth: build/pequiv build/span-checker
 	python3 test/span-synth.py

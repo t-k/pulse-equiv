@@ -29,14 +29,20 @@ let rec in_gates_n (gs:list gate) (n:nat{n == length gs}) : list (nat & nat) =
    its id plus one. *)
 let in_gates (c:circuit) : list (nat & nat) = in_gates_n c.gates c.size
 
-(* What the driver needs: the clauses and the input gates. *)
-let problem (n:nat) (fa fb:func) (fuel:nat) : option (cnf & list (nat & nat)) =
-  match miter n fa fb fuel with
-  | None -> None
-  | Some (c, bad) ->
+type problem_result =
+  | ProbOk : cnf -> list (nat & nat) -> problem_result
+  | ProbFuelExhausted : problem_result
+  | ProbUnsupported : problem_result
+
+(* What the driver needs: the clauses and the input gates, or why problem construction refused. *)
+let problem (n:nat) (fa fb:func) (fuel:nat) : problem_result =
+  match miter_r n fa fb fuel with
+  | MOutOfFuel -> ProbFuelExhausted
+  | MUnsupported -> ProbUnsupported
+  | MOk c bad ->
     (match to_cnf c bad with
-     | None -> None
-     | Some f -> Some (f, in_gates c))
+     | None -> ProbUnsupported
+     | Some f -> ProbOk f (in_gates c))
 
 let check (n:nat) (fa fb:func) (fuel:nat) (proof:list step) : bool =
   match cnf_of n fa fb fuel with

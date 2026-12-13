@@ -480,39 +480,53 @@ let rec part_ok (asg:assignment) (x:ctx) (c:circuit) (stop:nat -> bool) (es:list
   | [] -> ()
   | _ :: tl -> part_ok asg x c stop tl
 
+(* Outcome of symbolic execution with merging, distinguishing fuel exhaustion
+   from constructs outside the checked fragment. *)
+noeq type srun_result =
+  | SROk : circuit -> list leaf -> list entry -> srun_result
+  | SROutOfFuel : srun_result
+  | SRUnsupported : srun_result
+
 (* Explores the frontier until it is empty. Returns the leaves (returns) and
    the entries that reached a cut point. The entries first given are run even
    when they stand at a cut point. *)
-let rec srunm (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
-              (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
-  : Tot (option (circuit & list leaf & list entry)) (decreases budget) =
+let rec srunm_r (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
+                (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : Tot srun_result (decreases budget) =
   match fr with
-  | [] -> Some (c, leaves, cuts)
+  | [] -> SROk c leaves cuts
   | e0 :: _ ->
-    if budget = 0 then None
+    if budget = 0 then SROutOfFuel
     else
       let b = min_blk fr e0.blk in
       match first_k b fr with
-      | None -> None
+      | None -> SRUnsupported
       | Some k0 ->
         match split b k0 fr with
-        | ([], _) -> None
+        | ([], _) -> SRUnsupported
         | (s0 :: stl, rest) ->
           let (c1, em) = merge_all c s0 stl in
           match step fvk v f c1 em with
-          | None -> None
+          | None -> SRUnsupported
           | Some (c2, succs, newleaves) ->
             let (here, go) = part stop succs in
-            srunm fvk v f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts)
+            srunm_r fvk v f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts)
+
+let srunm (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
+          (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : option (circuit & list leaf & list entry) =
+  match srunm_r fvk v f stop budget c fr leaves cuts with
+  | SROk c' ls cs -> Some (c', ls, cs)
+  | _ -> None
 
 #push-options "--z3rlimit 150"
-let rec srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
-                 (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+let rec srunm_r_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
+                   (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
   : Lemma (requires front_ok asg x c fr /\ leaves_ok asg x c leaves /\ front_ok asg x c cuts /\
                     mworld asg x fvk v c)
-          (ensures (match srunm fvk v x.f stop budget c fr leaves cuts with
-                    | None -> True
-                    | Some (c', ls, cs) -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs))
+          (ensures (match srunm_r fvk v x.f stop budget c fr leaves cuts with
+                    | SROk c' ls cs -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs
+                    | _ -> True))
           (decreases budget) =
   match fr with
   | [] -> ()
@@ -544,9 +558,18 @@ let rec srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop
             front_append asg x c2 here cuts;
             leaves_append asg x c2 newleaves leaves;
             mworld_ext asg x fvk v c1 c2;
-            srunm_ok asg x fvk v stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts);
-            match srunm fvk v x.f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts) with
-            | None -> ()
-            | Some (c3, _, _) -> ext_trans c c2 c3
+            srunm_r_ok asg x fvk v stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts);
+            match srunm_r fvk v x.f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts) with
+            | SROk c3 _ _ -> ext_trans c c2 c3
+            | _ -> ()
     end
 #pop-options
+
+let srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
+             (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : Lemma (requires front_ok asg x c fr /\ leaves_ok asg x c leaves /\ front_ok asg x c cuts /\
+                    mworld asg x fvk v c)
+          (ensures (match srunm fvk v x.f stop budget c fr leaves cuts with
+                    | None -> True
+                    | Some (c', ls, cs) -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs)) =
+  srunm_r_ok asg x fvk v stop budget c fr leaves cuts

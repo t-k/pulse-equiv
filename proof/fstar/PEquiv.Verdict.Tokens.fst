@@ -17,10 +17,10 @@ let pair (ta tb:list nat) : option (func & func) =
 
 let decodes (ta tb:list nat) : bool = Some? (pair ta tb)
 
-let problem (n:nat) (ta tb:list nat) (fuel:nat) =
+let problem (n:nat) (ta tb:list nat) (fuel:nat) : V.problem_result =
   match pair ta tb with
   | Some (fa, fb) -> V.problem n fa fb fuel
-  | None -> None
+  | None -> V.ProbUnsupported
 
 let check (n:nat) (ta tb:list nat) (fuel:nat) (proof:list PEquiv.Lrat.step) : bool =
   match pair ta tb with

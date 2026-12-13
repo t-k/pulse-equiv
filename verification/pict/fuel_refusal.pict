@@ -1,0 +1,5 @@
+# Checked-mode refusal reason distinction: fuel exhaustion vs outside checked fragment.
+SIDE_A: ok_1blk, ok_4blk, unsupported
+SIDE_B: ok_1blk, ok_4blk, unsupported
+FUEL: 0, 2, 8
+CLI: check_pair, compare_text, compare_json
