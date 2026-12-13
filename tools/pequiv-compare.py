@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -181,6 +182,14 @@ def ascii_preview(bytes_hex: list[str]) -> str:
     return "".join(chars)
 
 
+def default_host_target() -> str:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if sys_name == "Darwin":
+        return "arm64-apple-macos14" if mach in ("arm64", "aarch64") else "x86_64-apple-macos14"
+    return "aarch64-unknown-linux-gnu" if mach in ("arm64", "aarch64") else "x86_64-unknown-linux-gnu"
+
+
 def main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     t0 = time.monotonic()
@@ -197,7 +206,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fn", help="Function name in --header")
     ap.add_argument("--a", nargs=2, metavar=("FILE", "FN"), help="Side A (.ll or .c) and function name")
     ap.add_argument("--b", nargs=2, metavar=("FILE", "FN"), help="Side B (.ll or .c) and function name")
-    ap.add_argument("--target", default="arm64-apple-macos14", help="Default clang target triple for C inputs")
+    ap.add_argument("--target", default=default_host_target(), help="Default clang target triple for C inputs")
     ap.add_argument("--target-a", help="Override target triple for side A")
     ap.add_argument("--target-b", help="Override target triple for side B")
     ap.add_argument("--define-a", action="append", default=[], help="Preprocessor -D macro for side A (repeatable)")

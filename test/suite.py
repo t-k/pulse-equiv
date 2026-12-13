@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,17 @@ SUITE = os.path.join(ROOT, "tools", "pequiv-suite.py")
 PICT_TSV = os.path.join(ROOT, "verification", "pict", "suite.tsv")
 PEQUIV = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
 PAIR_CHECKER = os.path.join(ROOT, "build", "pair-checker")
+
+
+def host_target() -> str:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if sys_name == "Darwin":
+        return "arm64-apple-macos14" if mach in ("arm64", "aarch64") else "x86_64-apple-macos14"
+    return "aarch64-unknown-linux-gnu" if mach in ("arm64", "aarch64") else "x86_64-unknown-linux-gnu"
+
+
+TARGET = host_target()
 
 
 def run_suite(args):
@@ -66,12 +78,12 @@ def main() -> int:
                 continue
 
             if bkind == "header":
-                build_a = {"kind": "header", "header": "kern.h", "fn": "test_scan", "target": "arm64-apple-macos14"}
+                build_a = {"kind": "header", "header": "kern.h", "fn": "test_scan", "target": TARGET}
                 build_b = {
                     "kind": "header",
                     "header": "kern.h",
                     "fn": "test_scan",
-                    "target": "arm64-apple-macos14",
+                    "target": TARGET,
                     "defines": ["USE_ALT"],
                 }
                 fn_a = fn_b = "pequiv_entry"
@@ -80,8 +92,8 @@ def main() -> int:
                 elif mut_kind == "noop":
                     build_b["mutate"] = {"find": "NON_EXISTENT_TOKEN", "replace": "X"}
             else:
-                build_a = {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}
-                build_b = {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}
+                build_a = {"kind": "source", "source": "fn.c", "target": TARGET}
+                build_b = {"kind": "source", "source": "fn.c", "target": TARGET}
                 fn_a, fn_b = "impl_fn", "spec_fn"
                 if mut_kind == "valid":
                     build_b["mutate"] = {"find": "p[0] ^ DEP_XOR", "replace": "p[0] ^ 1U"}
@@ -151,12 +163,12 @@ def main() -> int:
                         "suite": tag,
                         "base_dir": ".",
                         "builds": {
-                            "orig": {"kind": "header", "header": "kern.h", "fn": "test_scan", "target": "arm64-apple-macos14"},
+                            "orig": {"kind": "header", "header": "kern.h", "fn": "test_scan", "target": TARGET},
                             "mut": {
                                 "kind": "header",
                                 "header": "kern.h",
                                 "fn": "test_scan",
-                                "target": "arm64-apple-macos14",
+                                "target": TARGET,
                                 "defines": ["USE_ALT"],
                                 "mutate": {"file": mut_file, "find": find, "replace": rep_txt},
                             },
@@ -189,7 +201,7 @@ def main() -> int:
                 {
                     "schema_version": 1,
                     "base_dir": ".",
-                    "builds": {"a": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}},
+                    "builds": {"a": {"kind": "source", "source": "fn.c", "target": TARGET}},
                     "checks": [
                         {
                             "name": "empty-expect",
@@ -221,7 +233,7 @@ def main() -> int:
                     "schema_version": 1,
                     "base_dir": ".",
                     "builds": {
-                        "../escaped": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"},
+                        "../escaped": {"kind": "source", "source": "fn.c", "target": TARGET},
                     },
                     "checks": [
                         {
@@ -250,7 +262,7 @@ def main() -> int:
                     "schema_version": 1,
                     "base_dir": ".",
                     "builds": {
-                        "a": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14", "extra_flags": ["-o", escaped_path]},
+                        "a": {"kind": "source", "source": "fn.c", "target": TARGET, "extra_flags": ["-o", escaped_path]},
                     },
                     "checks": [
                         {
@@ -312,7 +324,7 @@ def main() -> int:
                     "schema_version": 1,
                     "suite": "cache-demo",
                     "base_dir": ".",
-                    "builds": {"a": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}},
+                    "builds": {"a": {"kind": "source", "source": "fn.c", "target": TARGET}},
                     "checks": [
                         {
                             "name": "fn-smt",
@@ -367,7 +379,7 @@ def main() -> int:
                         "schema_version": 1,
                         "suite": "outbuf-demo",
                         "base_dir": ".",
-                        "builds": {"ob": {"kind": "source", "source": "ob.c", "target": "arm64-apple-macos14"}},
+                        "builds": {"ob": {"kind": "source", "source": "ob.c", "target": TARGET}},
                         "checks": [
                             {
                                 "name": "ob-checked",
