@@ -62,6 +62,27 @@ def main() -> int:
             print(f"FAIL OracleEqual text: rc={r.returncode} out={r.stdout!r}")
             fails += 1
 
+        # 4. Static SAT gate-breakdown profiler (--profile-only) identifies heavy udiv/mul hotspots
+        heavy = os.path.join(tmp, "heavy.ll")
+        with open(heavy, "w") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+                "define i64 @divmul(ptr %p, i64 %a, i64 %b) {\n"
+                "  %d = udiv i64 %a, %b\n"
+                "  %m = mul i64 %a, %b\n"
+                "  %r = add i64 %d, %m\n"
+                "  ret i64 %r\n"
+                "}\n"
+            )
+        r = run_explain(["--a", heavy, "divmul", "--b", heavy, "divmul", "--profile-only", "--json"])
+        d = json.loads(r.stdout)
+        top = d["gate_profile"]["top_hotspots"][0]
+        if r.returncode == 0 and top["op"] == "div/rem" and top["width"] == 64 and top["estimated_gates"] >= 20000:
+            passed += 1
+        else:
+            print(f"FAIL profile-only: rc={r.returncode} d={d}")
+            fails += 1
+
     print(f"explain: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
 
