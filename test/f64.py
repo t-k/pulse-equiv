@@ -361,6 +361,17 @@ def test_rejections(td):
         )
     expect_reject(padded, "f", "aligns f64 to 128 bits")
 
+    # Escaped characters in target datalayout (e.g. f64\3A128:128) must be rejected.
+    escaped_dl = os.path.join(td, "escaped_dl.ll")
+    with open(escaped_dl, "w", encoding="utf-8") as f:
+        f.write(
+            'target datalayout = "e-f64\\3A128:128-i64:64-n32:64-S128"\n\n'
+            "define double @f(ptr %p) {\n"
+            "  ret double 0.0\n"
+            "}\n"
+        )
+    expect_reject(escaped_dl, "f", "escaped characters in target datalayout")
+
     # Checked path must reject double vs i64 ABI signature mismatch (return and param).
     ret_d = os.path.join(td, "sig_ret_d.ll")
     ret_i = os.path.join(td, "sig_ret_i.ll")

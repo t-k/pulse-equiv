@@ -83,8 +83,11 @@ translate() { # FILE FN OUT SIDE
     exit 3
   fi
 }
-translate "$A_LL" "$FN_A" "$work/a.tokens" A
-translate "$B_LL" "$FN_B" "$work/b.tokens" B
+# Snapshot inputs once so tokens and signature always come from the exact same bytes.
+cp -- "$A_LL" "$work/a.ll"
+cp -- "$B_LL" "$work/b.ll"
+translate "$work/a.ll" "$FN_A" "$work/a.tokens" A
+translate "$work/b.ll" "$FN_B" "$work/b.tokens" B
 SIG_A="$(cat "$work/a.tokens.sig")"
 SIG_B="$(cat "$work/b.tokens.sig")"
 if [ "$SIG_A" != "$SIG_B" ]; then

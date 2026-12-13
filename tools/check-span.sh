@@ -28,9 +28,22 @@ translate() { # FILE FN OUT SIDE
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
+  if ! "$ROOT/build/pequiv" sig --fn "$1" "$2" > "$3.sig" 2> "$3.err"; then
+    echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
+    exit 3
+  fi
 }
-translate "$1" "$2" "$work/fa.txt" A
-translate "$3" "$4" "$work/fb.txt" B
+cp -- "$1" "$work/a.ll"
+cp -- "$3" "$work/b.ll"
+translate "$work/a.ll" "$2" "$work/fa.txt" A
+translate "$work/b.ll" "$4" "$work/fb.txt" B
+SIG_A="$(cat "$work/fa.txt.sig")"
+SIG_B="$(cat "$work/fb.txt.sig")"
+if [ "$SIG_A" != "$SIG_B" ]; then
+  echo "verdict: Refused (signature mismatch: $SIG_A vs $SIG_B)"
+  finished=1
+  exit 3
+fi
 {
   echo "module $mod"
   echo "open PEquiv.IR"

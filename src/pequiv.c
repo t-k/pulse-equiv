@@ -1788,6 +1788,9 @@ static void check_layout(const char *quoted, int line) {
     unsupported(line, "malformed target datalayout");
   }
   char *spec = arena_strndup(quoted + 1, len - 2);
+  if (strchr(spec, '\\') != NULL) {
+    unsupported(line, "escaped characters in target datalayout are not supported");
+  }
   for (char *item = strtok(spec, "-"); item != NULL; item = strtok(NULL, "-")) {
     unsigned a = 0, b = 0, c = 0, d = 0, e = 0;
     if (item[0] == 'i' && sscanf(item, "i%u:%u", &a, &b) == 2) {
@@ -3955,7 +3958,7 @@ static int usage(void) {
                   "       pequiv tokens --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
                   "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n"
                   "       pequiv sig --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
-                  "  Writes the canonical ABI signature (distinguishing double from i64 and void).\n");
+                  "  Writes the canonical IR type signature (distinguishing double from i64 and void).\n");
   return 2;
 }
 

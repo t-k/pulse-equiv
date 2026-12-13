@@ -114,20 +114,22 @@ def check_driver_hygiene():
     require(len(ne_hits) == 1, f"expected exactly 1 'NotEqual (replayed)' site in driver.ml, found {len(ne_hits)}")
     require("Kern.check " in src, "driver.ml must call Kern.check")
     require("Kern.refute " in src, "driver.ml must call Kern.refute")
-    # Verify Equal (checked) is in the true branch of `if ok then` after `let ok = Kern.check`,
-    # with no `else` intervening.
+    # Verify Equal (checked) is directly in the true branch of `let ok = Kern.check ... in`
+    # with no rebinding of `ok` and no intervening `else`.
     require(
         re.search(
-            r"let\s+ok\s*=\s*Kern\.check\b[^\n]*\n(?:(?!\belse\b).)*?\bif\s+ok\s+then\s*\(\s*print_endline\s+\"verdict:\s+Equal\s+\(checked\)\";\s*exit\s+0\s*\)",
+            r"let\s+ok\s*=\s*Kern\.check\b[^\n]*\n(?:(?!\blet\b|\belse\b).)*?\bif\s+ok\s+then\s*\(\s*print_endline\s+\"verdict:\s+Equal\s+\(checked\)\";\s*exit\s+0\s*\)",
             src,
             re.S,
         )
         is not None,
         "Equal (checked) in driver.ml is not directly in the true branch of Kern.check",
     )
+    # Verify NotEqual (replayed) is inside `if Kern.refute ... then begin ... end`
+    # with no `end` or `else` closing the true branch before print_endline.
     require(
         re.search(
-            r"if\s+Kern\.refute\b(?:(?!\belse\b).)*?print_endline\s+\"verdict:\s+NotEqual\s+\(replayed\)\";\s*exit\s+1",
+            r"if\s+Kern\.refute\b[^\n]*\bthen\s+begin\b(?:(?!\bend\b|\belse\b).)*?print_endline\s+\"verdict:\s+NotEqual\s+\(replayed\)\";\s*exit\s+1\s*\n\s*end\b",
             src,
             re.S,
         )
