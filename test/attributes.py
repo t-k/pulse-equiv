@@ -9,6 +9,7 @@ Covers:
   - P1-2: Z3 non-zero exit / empty output / second-phase failure must return Unknown (exit 3)
 """
 import csv
+import glob
 import os
 import shutil
 import stat
@@ -22,7 +23,18 @@ PEQUIV_CHECK = os.path.join(ROOT, "scripts", "pequiv-check")
 CHECK_PAIR = os.path.join(ROOT, "tools", "check-pair.sh")
 PAIR_CHECKER = os.path.join(ROOT, "build", "pair-checker")
 PICT_TSV = os.path.join(ROOT, "verification", "pict", "attributes.tsv")
-LLVM_AS = shutil.which("llvm-as") or "/opt/homebrew/opt/llvm/bin/llvm-as"
+LLVM_AS = (
+    shutil.which("llvm-as")
+    or next(
+        (
+            p
+            for p in ["/opt/homebrew/opt/llvm/bin/llvm-as"]
+            + sorted(glob.glob("/opt/homebrew/opt/llvm*/bin/llvm-as"), reverse=True)
+            if os.path.exists(p)
+        ),
+        "",
+    )
+)
 
 
 def make_pict_ir(kind: str, loc: str, load: str) -> tuple[str, bool]:

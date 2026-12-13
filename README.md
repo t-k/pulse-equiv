@@ -113,3 +113,20 @@ The CRC pairs compare the shipped hardware build with the shipped byte loop on 1
 Verdicts: `Equal (checked, every length)`, `Unknown` (an obligation is satisfiable: the invariant is too weak or the functions differ; the driver prints the length, live values and window of the assignment), `Refused` (an obligation could not be built).
 
 `make test-span-checked` builds `span_is_pure_ascii` from `../pulsetok` four ways (`scripts/emit-span-ir.sh`) and runs the cases of the PICT table `test/span/span.cases.tsv`: both pairs, five edits of the SIMD source, three edits of each certificate, and a lying solver; every edit must keep the pair from coming out Equal. The 27 cases take about 50 s with 8 jobs on an Apple M-series machine; NEON = scalar alone takes about 35 s (SAT 18 s for the 16-byte loop with CaDiCaL's `--unsat` preset, proof check 10 s).
+
+## Companion tools
+
+These wrappers delegate verdicts to the existing CLIs (`scripts/pequiv-check`, `tools/check-pair.sh`, `tools/check-span.sh`) and do not widen any soundness guarantee:
+
+- `tools/pequiv-report.py`: runs `smt` or `checked` mode and emits a machine-readable JSON verification record (verdict, contract, input/checker SHA-256, translator revision).
+- `tools/pequiv-explain.py`: formats counterexamples (`bytes`, scalar arguments, return bit-diffs) and diagnostic UB hints from the IR.
+- `tools/pequiv-oracle.py`: independently cross-checks inputs with `llvm-as`, native `clang` execution on boundary/witness vectors, and optional `alive-tv` when installed.
+- `tools/span-scaffold.py`: inspects loop headers and `phi` nodes in two functions and outputs an **unverified** `.cert.fst` scaffold to be completed and verified with `tools/check-span.sh`.
+
+## Recent hardening
+
+- Function attributes and attribute groups (`attributes #N = { ... }`, including call-site `#N` trailers) are validated in `src/attributes.h`; unmodelled contracts such as `noreturn`, unknown attributes, undefined/duplicate groups, and `memory(none)` on functions that load from the input pointer are refused (`Unsupported`).
+- `noundef` on call arguments and call results is modelled as `PEquiv.IR.INoundef` (immediate UB if any lane is poison) on both the SMT and checked paths.
+- Vector `freeze` is refused on the SMT path (which tracks one poison bit per vector) and remains supported with per-lane poison on the checked path.
+- `scripts/pequiv-check` checks the exit code and answer syntax of both Z3 invocations so solver crashes always yield `verdict: Unknown` with exit status 3 (modelled in `verification/tla/SolverCheck.tla`).
+- `make test-e2e-checked` depends on `e2e-ir`, regenerating `build/e2e` before running the checked suite.

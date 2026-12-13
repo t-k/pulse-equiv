@@ -19,6 +19,10 @@ build/pequiv-asan: src/pequiv.c src/attributes.h
 test: build/pequiv
 	PEQUIV=build/pequiv test/run-tests.sh
 	PEQUIV=build/pequiv python3 test/attributes.py
+	PEQUIV=build/pequiv python3 test/report.py
+	PEQUIV=build/pequiv python3 test/explain.py
+	PEQUIV=build/pequiv python3 test/oracle.py
+	python3 test/span-scaffold.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
 
