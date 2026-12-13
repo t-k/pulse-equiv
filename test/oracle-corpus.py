@@ -56,12 +56,20 @@ def run_one(case, env):
     try:
         data = json.loads(r.stdout)
     except json.JSONDecodeError:
-        return name, False, f"invalid JSON (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}", "error"
+        return name, False, f"invalid JSON (rc={r.returncode}): {r.stderr.strip() or r.stdout.strip()}", "error", "error"
 
+    llvm_st = data.get("llvm_as", {}).get("status", "unknown")
+    native = data.get("native_oracle", {})
+    native_st = native.get("status", "unknown")
     ok = r.returncode == 0 and data.get("verdict") == expected and not data.get("contradictions")
-    native_st = data.get("native_oracle", {}).get("status", "unknown")
-    detail = "" if ok else f"rc={r.returncode} verdict={data.get('verdict')} expected={expected} contras={data.get('contradictions')}"
-    return name, ok, detail, native_st
+    # For deterministic NotEqual pairs executed natively (without non-deterministic freeze),
+    # require native execution to actually observe a mismatch on the witness/boundary inputs.
+    if ok and expected == "NotEqual" and native_st == "ok":
+        has_freeze = ("freeze " in open(fa).read()) or ("freeze " in open(fb).read())
+        if not has_freeze and not native.get("mismatches"):
+            ok = False
+    detail = "" if ok else f"rc={r.returncode} verdict={data.get('verdict')} expected={expected} native={native_st} mismatches={len(native.get('mismatches', []))} contras={data.get('contradictions')}"
+    return name, ok, detail, native_st, llvm_st
 
 
 def main() -> int:
@@ -77,15 +85,18 @@ def main() -> int:
     failed = 0
     native_ok = 0
     native_skipped = 0
+    llvm_as_ok = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
         futs = [ex.submit(run_one, c, env) for c in cases]
         for fut in concurrent.futures.as_completed(futs):
-            name, ok, detail, native_st = fut.result()
+            name, ok, detail, native_st, llvm_st = fut.result()
             if native_st == "ok":
                 native_ok += 1
             elif native_st == "skipped":
                 native_skipped += 1
+            if llvm_st == "ok":
+                llvm_as_ok += 1
             if ok:
                 passed += 1
             else:
@@ -95,9 +106,9 @@ def main() -> int:
     elapsed = time.monotonic() - t0
     print(
         f"oracle-corpus: {passed}/{len(cases)} passed, {failed} failed "
-        f"(native_ok={native_ok}, native_skipped={native_skipped}, {elapsed:.2f}s)"
+        f"(llvm_as_ok={llvm_as_ok}, native_ok={native_ok}, native_skipped={native_skipped}, {elapsed:.2f}s)"
     )
-    return 0 if failed == 0 and native_ok > 0 else 1
+    return 0 if failed == 0 and llvm_as_ok == len(cases) and native_ok > 0 else 1
 
 
 if __name__ == "__main__":

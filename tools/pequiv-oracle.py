@@ -16,6 +16,7 @@ import argparse
 import glob
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -50,7 +51,7 @@ def parse_signature(ll_path: str, fn_name: str):
     with open(ll_path) as f:
         for line in f:
             s = line.strip()
-            if s.startswith("define ") and target in s:
+            if re.match(r"^define\s", s) and target in s:
                 m_ret = re.search(r"\bi(1|8|16|32|64)\s+@" + re.escape(fn_name) + r"\(", s)
                 if not m_ret:
                     return None, False
@@ -118,6 +119,83 @@ def parse_verdict_and_bytes(output: str):
     return verdict, witness_bytes
 
 
+def extract_target_module(src_path: str, orig_fn: str, new_fn: str, dst_path: str) -> str:
+    """Extract target/declare/attributes lines plus only the target function definition.
+
+    Tracks brace depth while ignoring LLVM comments (`;...`) and string literals (`"..."`),
+    and drops unrelated definitions and globals that could collide or fail codegen.
+    Returns the extracted target function text.
+    """
+    with open(src_path) as f:
+        lines = f.readlines()
+
+    def brace_delta(line: str) -> int:
+        in_str = False
+        delta = 0
+        for ch in line:
+            if ch == '"':
+                in_str = not in_str
+            elif not in_str:
+                if ch == ";":
+                    break
+                elif ch == "{":
+                    delta += 1
+                elif ch == "}":
+                    delta -= 1
+        return delta
+
+    out_lines = []
+    fn_lines = []
+    in_fn = False
+    keep_fn = False
+    depth = 0
+    def_re = re.compile(r"^\s*define\b")
+    fn_pat = re.compile(r"@" + re.escape(orig_fn) + r"\(")
+    top_keep_re = re.compile(r"^\s*(?:target\b|declare\b|attributes\b|!\d+\s*=)")
+
+    for line in lines:
+        if in_fn:
+            if keep_fn:
+                out_lines.append(line)
+                fn_lines.append(line)
+            depth += brace_delta(line)
+            if depth <= 0:
+                in_fn = False
+                keep_fn = False
+                depth = 0
+            continue
+        if def_re.match(line):
+            is_target = fn_pat.search(line) is not None
+            d = brace_delta(line)
+            if is_target:
+                rewritten = re.sub(r"\bdefine\s+(?:internal|private)\b", "define", line)
+                rewritten = fn_pat.sub(f"@{new_fn}(", rewritten, count=1)
+                out_lines.append(rewritten)
+                fn_lines.append(rewritten)
+            if d > 0:
+                in_fn = True
+                keep_fn = is_target
+                depth = d
+            continue
+        if top_keep_re.match(line):
+            out_lines.append(line)
+
+    with open(dst_path, "w") as f:
+        f.writelines(out_lines)
+    return "".join(fn_lines)
+
+
+def host_supports_intrinsics(fn_text: str) -> bool:
+    mach = platform.machine().lower()
+    is_arm64 = mach in ("arm64", "aarch64")
+    is_x86 = mach in ("x86_64", "amd64")
+    if "@llvm.aarch64." in fn_text and not is_arm64:
+        return False
+    if "@llvm.x86." in fn_text and not is_x86:
+        return False
+    return True
+
+
 def run_native_compare(file_a: str, fn_a: str, file_b: str, fn_b: str, nbytes: int, vectors):
     bits_a, single_ptr_a = parse_signature(file_a, fn_a)
     bits_b, single_ptr_b = parse_signature(file_b, fn_b)
@@ -131,37 +209,12 @@ def run_native_compare(file_a: str, fn_a: str, file_b: str, fn_b: str, nbytes: i
     mask = (1 << bits_a) - 1
 
     with tempfile.TemporaryDirectory(prefix="pequiv-oracle-") as tmp:
-        # Keep only the target function definition (renamed to oracle_fn_{a,b}) plus
-        # module-level target/declare/attributes lines, dropping unrelated definitions
-        # that could collide or fail codegen under -O0.
-        def prepare_module(src_path: str, orig_fn: str, new_fn: str, dst_path: str):
-            with open(src_path) as f:
-                lines = f.readlines()
-            out_lines = []
-            skip_body = False
-            for line in lines:
-                stripped = line.lstrip()
-                if skip_body:
-                    if stripped.startswith("}"):
-                        skip_body = False
-                    continue
-                if stripped.startswith("define "):
-                    if f"@{orig_fn}(" in line:
-                        line = re.sub(r"\bdefine\s+(?:internal|private)\b", "define", line)
-                        line = re.sub(r"@" + re.escape(orig_fn) + r"\(", f"@{new_fn}(", line, count=1)
-                        out_lines.append(line)
-                    else:
-                        if "}" not in line:
-                            skip_body = True
-                    continue
-                out_lines.append(line)
-            with open(dst_path, "w") as f:
-                f.writelines(out_lines)
-
         la = os.path.join(tmp, "a.ll")
         lb = os.path.join(tmp, "b.ll")
-        prepare_module(file_a, fn_a, "oracle_fn_a", la)
-        prepare_module(file_b, fn_b, "oracle_fn_b", lb)
+        txt_a = extract_target_module(file_a, fn_a, "oracle_fn_a", la)
+        txt_b = extract_target_module(file_b, fn_b, "oracle_fn_b", lb)
+        if not host_supports_intrinsics(txt_a) or not host_supports_intrinsics(txt_b):
+            return {"status": "skipped", "reason": f"target-specific intrinsic unsupported on host {platform.machine()}"}
 
         harness_c = os.path.join(tmp, "harness.c")
         rows = []

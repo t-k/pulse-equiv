@@ -39,7 +39,7 @@ e2e-ir: build/pequiv
 	E2E_EMIT_ONLY=1 PEQUIV=build/pequiv test/e2e-consumers.sh
 
 # libFuzzer + ASan + UBSan build (uses Homebrew LLVM clang on macOS when present).
-FUZZ_CC ?= $(shell for c in /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm/bin/clang clang; do [ -x "$$c" ] && echo "$$c" && break; done)
+FUZZ_CC ?= $(shell for c in /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm/bin/clang; do [ -x "$$c" ] && echo "$$c" && exit 0; done; command -v clang)
 FUZZ_SDK ?= $(shell xcrun --show-sdk-path 2>/dev/null)
 FUZZ_SYSROOT := $(if $(FUZZ_SDK),-isysroot $(FUZZ_SDK),)
 FUZZ_CFLAGS = $(FUZZ_SYSROOT) -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-function -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
@@ -52,7 +52,7 @@ build/pequiv-fuzz: fuzz/fuzz_pequiv.c src/pequiv.c src/attributes.h
 FUZZ_SECONDS ?= 10
 test-fuzz-smoke: build/pequiv-fuzz
 	@corpus=$$(mktemp -d "$${TMPDIR:-/tmp}/pequiv-fuzz-corpus.XXXXXX"); \
-	  cp test/fixtures/*.ll "$$corpus/"; \
+	  cp test/fixtures/*.ll "$$corpus/" || { rm -rf "$$corpus"; exit 1; }; \
 	  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 	    build/pequiv-fuzz "$$corpus" -max_total_time=$(FUZZ_SECONDS) -max_len=8192; \
 	  rc=$$?; rm -rf "$$corpus"; exit $$rc

@@ -37,6 +37,13 @@ def main() -> int:
                 "  ret i8 %r\n"
                 "}\n"
                 "declare i8 @llvm.vector.reduce.xor.v16i8(<16 x i8>)\n"
+                "@unrelated_global = global ptr @unrelated_fn\n"
+                "define internal i8 @unrelated_fn() { ; comment with }\n"
+                "  ret i8 0 }\n"
+                "define\ti8 @after_tricky(ptr %p) {\n"
+                "  %x = load i8, ptr %p, align 1\n"
+                "  ret i8 %x\n"
+                "}\n"
             )
 
         # 1. Equal pair: llvm-as ok (or skipped if absent), native ok with 0 mismatches, exit 0
@@ -85,6 +92,15 @@ def main() -> int:
             passed += 1
         else:
             print(f"FAIL aligned16 native: rc={r.returncode} d={d}")
+            fails += 1
+
+        # 4b. Tricky module with external global, comment '}', single-line '}', and tab after define
+        r = run_oracle(["--a", good, "after_tricky", "--b", good, "id", "--bytes", "1", "--json"])
+        d = json.loads(r.stdout)
+        if r.returncode == 0 and d["native_oracle"]["status"] == "ok" and len(d["native_oracle"]["mismatches"]) == 0:
+            passed += 1
+        else:
+            print(f"FAIL tricky extraction: rc={r.returncode} d={d}")
             fails += 1
 
         # 5. PulseEquiv Unknown (Z3 crash) must cause non-zero exit
