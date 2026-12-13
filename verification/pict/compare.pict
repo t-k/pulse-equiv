@@ -1,0 +1,9 @@
+# Unified compare CLI matrix (test/compare.py).
+# INPUT:  ll (raw LLVM IR), source (C source via emit-fn-ir.sh), header (C header via emit-ir.sh)
+# MODE:   smt, checked
+# REL:    equal, diff
+# REPORT: none, json
+INPUT:  ll, source, header
+MODE:   smt, checked
+REL:    equal, diff
+REPORT: none, json

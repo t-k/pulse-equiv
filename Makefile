@@ -23,6 +23,7 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/explain.py
 	PEQUIV=build/pequiv python3 test/oracle.py
 	PEQUIV=build/pequiv python3 test/suite.py
+	PEQUIV=build/pequiv python3 test/compare.py
 	python3 test/span-scaffold.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh

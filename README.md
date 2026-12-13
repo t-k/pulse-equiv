@@ -123,6 +123,7 @@ These wrappers delegate verdicts to the existing CLIs (`scripts/pequiv-check`, `
 - `tools/pequiv-oracle.py`: independently cross-checks inputs with `llvm-as`, native `clang` execution on boundary/witness vectors, and optional `alive-tv` when installed.
 - `tools/span-scaffold.py`: inspects loop headers and `phi` nodes in two functions and outputs an **unverified** `.cert.fst` scaffold to be completed and verified with `tools/check-span.sh`.
 - `tools/pequiv-suite.py`: runs a declarative JSON suite manifest (fresh IR builds, optional source mutations, parallel `smt` or `checked` checks, and a machine-readable JSON summary report) so downstream repositories can gate equivalence proofs with one command.
+- `tools/pequiv-compare.py`: one-command frontend that accepts C headers (`--header FILE --fn FN`), C sources (`.c`), or LLVM IR (`.ll`), compiles fresh IR when needed, runs `smt` or `checked` mode, formats any counterexample, and optionally cross-checks with `tools/pequiv-oracle.py` (`--oracle`) or writes an atomic JSON report (`--report`).
 
 ## Recent hardening
 
