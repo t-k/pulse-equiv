@@ -3,6 +3,20 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-12-13
+
+### Added
+- **Precompiled span-mode checker (`build/span-checker`)**: added `PEquiv.Decode.Span`, `PEquiv.Verdict.Span.Tokens`, and `tools/cert_parse.ml` so `tools/check-span.sh` runs a precompiled F*-extracted checker instead of running `fstar.exe` and `ocamlopt` on every invocation (cutting `span_ascii_ptr` from 1.66s to 0.18s and `test/span-synth.py` from 6.50s to 1.63s). Run `make -j8 build/span-checker` before using `tools/check-span.sh`.
+- **Single-process pair translation (`pequiv pair-tokens`)**: translates both sides and checks signature compatibility in one `pequiv` process, eliminating redundant file copies and subprocesses in `tools/check-pair.sh` and `tools/check-span.sh`.
+
+### Changed
+- **F*-verified CNF and LRAT optimizations**:
+  - Added cone-of-influence dead-gate elimination and Plaisted–Greenbaum polarity-aware Tseitin encoding in `PEquiv.Cnf.fst` (reducing CNF clauses by ~30% on 16-byte NEON span obligations).
+  - Added constant-carry absorption for `LConst true` inputs in `PEquiv.Circuit.full_add`.
+  - Replaced the 4-way LRAT trie and allocating `reduce` with an 8-way clause trie, split positive/negative 8-way variable tries, and zero-allocation tail-recursive `classify`/`all_false` in `PEquiv.Lrat.fst` (cutting LRAT checking time by 32–40%).
+- **Binary LRAT & fast I/O**: `tools/driver.ml`, `tools/span-driver.ml`, and `tools/lrat_trim.ml` now use CaDiCaL's binary LRAT format by default (with automatic ASCII fallback), flat CSR arrays, buffered DIMACS output, and direct byte-scanning token input.
+- **Zero-polling solver portfolio & parallel test generation**: `tools/solver-portfolio.pl` now uses blocking `waitpid` with `SIGALRM` instead of 20ms polling; `test/run-tests.sh` parallelizes PICT case generation and `llvm-as` checks; `src/pequiv.c` uses `let`-sharing in `emit_fcmp`; `tools/tcb-audit.py` and `tools/pequiv-suite.py` now audit and hash `build/span-checker` and `tools/cert_parse.ml`.
+
 ## [0.2.0] - 2026-12-13
 
 ### Changed

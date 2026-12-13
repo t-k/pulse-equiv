@@ -22,8 +22,8 @@ Unlike hand-written SMT-LIB models that can drift from shipped C code, PulseEqui
 Download the tarball for your platform from [GitHub Releases](https://github.com/t-k/pulse-equiv/releases) (`linux-x86_64` or `macos-arm64`), verify `SHA256SUMS`, and extract:
 
 ```sh
-tar -xzf pulse-equiv-v0.2.0-macos-arm64.tar.gz
-./pulse-equiv-v0.2.0-macos-arm64/bin/pequiv --version
+tar -xzf pulse-equiv-v0.3.0-macos-arm64.tar.gz
+./pulse-equiv-v0.3.0-macos-arm64/bin/pequiv --version
 ```
 
 ### Build from Source
