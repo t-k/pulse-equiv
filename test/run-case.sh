@@ -14,7 +14,7 @@ rc=$?
 verdict=$(printf '%s\n' "$output" | sed -n 's/^verdict: \([A-Za-z]*\).*/\1/p' | tail -n 1)
 if [ "$verdict" != "$expected" ] || [ "$rc" != "$want_rc" ]; then
   echo "FAIL $name: expected $expected, got ${verdict:-none} (exit $rc): $(printf '%s' "$output" | tr '\n' '|')"
-elif [ "$needle" != "-" ] && ! printf '%s\n' "$output" | grep -qF -- "$needle"; then
+elif [ "$needle" != "-" ] && [[ "$output" != *"$needle"* ]]; then
   echo "FAIL $name: output lacks '$needle': $(printf '%s' "$output" | tr '\n' '|')"
 else
   echo "PASS $name"
