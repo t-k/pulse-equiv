@@ -1,4 +1,7 @@
 build/
 docs.local/
+.codex/
+.worktree/
+states/
 *.checked
 .DS_Store
