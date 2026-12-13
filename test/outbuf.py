@@ -194,6 +194,25 @@ int checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
     check_pair(a_ll, "checked_add_u64", b_ll, "checked_add_u64", 0, 6, flags, expect_eq=True)
     check_pair(a_ll, "checked_add_u64", mut_ll, "checked_add_u64", 0, 6, flags, expect_eq=False)
 
+    # Under --out-init symbolic, prove *out is preserved for ALL 2^64 initial values on overflow,
+    # and catch a mutant that zeroes *out on overflow (which --out-init zero would miss!).
+    mut_zero_ll = os.path.join(td, "cadd_mut_zero.ll")
+    compile_c_to_ll("""
+#include <stdint.h>
+int checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+  uint64_t s = a + b;
+  if (s < a) {
+    if (a == 1) *out = 0;
+    return 0;
+  }
+  *out = s;
+  return 1;
+}
+""", mut_zero_ll)
+    sym_flags = ["--out-param", "2", "--out-bytes", "8", "--out-init", "symbolic"]
+    check_pair(a_ll, "checked_add_u64", b_ll, "checked_add_u64", 0, 6, sym_flags, expect_eq=True)
+    check_pair(a_ll, "checked_add_u64", mut_zero_ll, "checked_add_u64", 0, 6, sym_flags, expect_eq=False)
+
 
 def test_multichunk_and_rmw_and_ub(td):
     """Non-power-of-two size (5 bytes = 4+1 chunks), read-modify-write, OOB store, misaligned store."""
@@ -325,7 +344,9 @@ define void @f(ptr initializes((0, 8)) %out) {
 """)
     expect_reject(["tokens", "--fn", init_over, "f", "--out-param", "0", "--out-bytes", "4"], "exceeds --out-bytes")
     expect_reject(["tokens", "--fn", init_over, "f", "--out-param", "0", "--out-bytes", "8", "--out-init", "zero"],
-                  "initializes() attribute is not supported with --out-init zero")
+                  "initializes() attribute is only supported with --out-init poison")
+    expect_reject(["tokens", "--fn", init_over, "f", "--out-param", "0", "--out-bytes", "8", "--out-init", "symbolic"],
+                  "initializes() attribute is only supported with --out-init poison")
 
     nonptr = os.path.join(td, "nonptr.ll")
     write_ll(nonptr, """

@@ -338,10 +338,12 @@ typedef struct {
   const char *name;
 } arg_t;
 
+typedef enum { OUT_INIT_POISON = 0, OUT_INIT_ZERO = 1, OUT_INIT_SYMBOLIC = 2 } out_init_t;
+
 typedef struct {
-  int param;        /* 0-based parameter index for writable output buffer, or -1 */
-  uint32_t bytes;   /* output buffer size in bytes (0 = disabled, 1..MAX_OUT_BYTES) */
-  bool init_zero;   /* false = uninitialized (poison), true = zero-initialized */
+  int param;          /* 0-based parameter index for writable output buffer, or -1 */
+  uint32_t bytes;     /* output buffer size in bytes (0 = disabled, 1..MAX_OUT_BYTES) */
+  out_init_t init;    /* poison = uninitialized, zero = zero-initialized, symbolic = arbitrary initial bytes */
 } out_cfg_t;
 
 typedef struct {
@@ -360,7 +362,7 @@ typedef struct {
   bool forbids_argmem_write;
   int out_param;
   uint32_t out_bytes;
-  bool out_init_zero;
+  out_init_t out_init;
   bool out_writeonly;
   bool out_readonly;
   uint32_t attr_groups[MAX_ATTR_REFS];
@@ -369,7 +371,7 @@ typedef struct {
   int attr_group_count;
 } fn_t;
 
-static out_cfg_t g_out_cfg = {-1, 0, false};
+static out_cfg_t g_out_cfg = {-1, 0, OUT_INIT_POISON};
 
 /* ---------- reading and tokenizing ---------- */
 
@@ -1816,8 +1818,8 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "initializes")) {
         /* initializes((lo, hi), ...) promises bytes [lo, hi) are written before return;
            sound under --out-init poison when hi <= out_bytes because all [0, out_bytes) are checked. */
-        if (fn->out_init_zero) {
-          unsupported(cur->line, "initializes() attribute is not supported with --out-init zero");
+        if (fn->out_init != OUT_INIT_POISON) {
+          unsupported(cur->line, "initializes() attribute is only supported with --out-init poison");
         }
         expect(cur, "(");
         bool first_iv = true;
@@ -1901,7 +1903,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   fn_t *fn = arena_alloc(sizeof(fn_t));
   fn->out_param = g_out_cfg.param;
   fn->out_bytes = g_out_cfg.bytes;
-  fn->out_init_zero = g_out_cfg.init_zero;
+  fn->out_init = g_out_cfg.init;
   fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
   fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
   const char *wanted = fmt_text("@%s", fn_name);
@@ -3595,11 +3597,16 @@ static void dump_block(const dump_t *d, int block) {
     int cell = out_cell_reg(d);
     sb_add(d->out, "\n      IAlloca %d %d %u true", fn->out_param, cell, fn->out_bytes);
     emitted = true;
-    if (fn->out_init_zero) {
+    if (fn->out_init != OUT_INIT_POISON) {
       uint32_t offs[16], szs[16];
       int nchunks = out_chunks(fn->out_bytes, offs, szs);
       for (int c = 0; c < nchunks; c++) {
-        sb_add(d->out, ";\n      IStore %d (TInt %u) (OInt 0) (OInt %u) 0", cell, szs[c] * 8, offs[c]);
+        if (fn->out_init == OUT_INIT_ZERO) {
+          sb_add(d->out, ";\n      IStore %d (TInt %u) (OInt 0) (OInt %u) 0", cell, szs[c] * 8, offs[c]);
+        } else {
+          sb_add(d->out, ";\n      IStore %d (TInt %u) (OReg %d) (OInt %u) 0", cell, szs[c] * 8, fn->arg_count + c,
+                 offs[c]);
+        }
       }
     }
   }
@@ -3700,10 +3707,15 @@ static void dump_block(const dump_t *d, int block) {
 }
 
 static void dump_fstar(const fn_t *fn, sb_t *out) {
-  dump_t d = {fn, arena_alloc(sizeof(char *) * (size_t)(fn->ins_count + fn->arg_count + 1)), 0, out};
+  uint32_t sym_offs[16], sym_szs[16];
+  int sym_n = (fn->out_bytes > 0 && fn->out_init == OUT_INIT_SYMBOLIC) ? out_chunks(fn->out_bytes, sym_offs, sym_szs) : 0;
+  dump_t d = {fn, arena_alloc(sizeof(char *) * (size_t)(fn->ins_count + fn->arg_count + sym_n + 1)), 0, out};
   check_block_shape(fn);
   for (int i = 0; i < fn->arg_count; i++) {
     d.reg_name[d.reg_count++] = fn->args[i].name;
+  }
+  for (int c = 0; c < sym_n; c++) {
+    d.reg_name[d.reg_count++] = fmt_text("%%__out_init_%d", c);
   }
   for (int i = 0; i < fn->ins_count; i++) {
     if (fn->ins[i].dst != NULL) {
@@ -3713,6 +3725,9 @@ static void dump_fstar(const fn_t *fn, sb_t *out) {
   sb_add(out, "{ params = [");
   for (int i = 0; i < fn->arg_count; i++) {
     sb_add(out, "%s%s", i == 0 ? "" : "; ", dump_ty(fn->args[i].ty));
+  }
+  for (int c = 0; c < sym_n; c++) {
+    sb_add(out, "%s(TInt %u)", (fn->arg_count + c) == 0 ? "" : "; ", sym_szs[c] * 8);
   }
   range_t no_range = {0};
   sb_add(out, "];\n  ret_range = %s;\n  blocks = [\n", dump_range(fn->out_bytes > 0 ? no_range : fn->ret_range));
@@ -4017,7 +4032,7 @@ static void tok_block(const dump_t *d, int block) {
   uint32_t out_offs[16], out_szs[16];
   int out_nchunks = fn->out_bytes > 0 ? out_chunks(fn->out_bytes, out_offs, out_szs) : 0;
   if (block == 0 && fn->out_bytes > 0) {
-    body += 1 + (fn->out_init_zero ? out_nchunks : 0);
+    body += 1 + (fn->out_init != OUT_INIT_POISON ? out_nchunks : 0);
   }
   for (int k = phi_count; k + 1 < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
@@ -4039,9 +4054,13 @@ static void tok_block(const dump_t *d, int block) {
   if (block == 0 && fn->out_bytes > 0) {
     int cell = out_cell_reg(d);
     sb_add(d->out, " 18 %d %d %u 1", fn->out_param, cell, fn->out_bytes);
-    if (fn->out_init_zero) {
+    if (fn->out_init != OUT_INIT_POISON) {
       for (int c = 0; c < out_nchunks; c++) {
-        sb_add(d->out, " 22 %d 0 %u 1 0 1 %u 0", cell, out_szs[c] * 8, out_offs[c]);
+        if (fn->out_init == OUT_INIT_ZERO) {
+          sb_add(d->out, " 22 %d 0 %u 1 0 1 %u 0", cell, out_szs[c] * 8, out_offs[c]);
+        } else {
+          sb_add(d->out, " 22 %d 0 %u 0 %d 1 %u 0", cell, out_szs[c] * 8, fn->arg_count + c, out_offs[c]);
+        }
       }
     }
   }
@@ -4134,19 +4153,27 @@ static void tok_block(const dump_t *d, int block) {
 }
 
 static void dump_tokens(const fn_t *fn, sb_t *out) {
-  dump_t d = {fn, arena_alloc(sizeof(char *) * (size_t)(fn->ins_count + fn->arg_count + 1)), 0, out};
+  uint32_t sym_offs[16], sym_szs[16];
+  int sym_n = (fn->out_bytes > 0 && fn->out_init == OUT_INIT_SYMBOLIC) ? out_chunks(fn->out_bytes, sym_offs, sym_szs) : 0;
+  dump_t d = {fn, arena_alloc(sizeof(char *) * (size_t)(fn->ins_count + fn->arg_count + sym_n + 1)), 0, out};
   check_block_shape(fn);
   for (int i = 0; i < fn->arg_count; i++) {
     d.reg_name[d.reg_count++] = fn->args[i].name;
+  }
+  for (int c = 0; c < sym_n; c++) {
+    d.reg_name[d.reg_count++] = fmt_text("%%__out_init_%d", c);
   }
   for (int i = 0; i < fn->ins_count; i++) {
     if (fn->ins[i].dst != NULL) {
       d.reg_name[d.reg_count++] = fn->ins[i].dst;
     }
   }
-  sb_add(out, "%d", fn->arg_count);
+  sb_add(out, "%d", fn->arg_count + sym_n);
   for (int i = 0; i < fn->arg_count; i++) {
     tok_ty(out, fn->args[i].ty);
+  }
+  for (int c = 0; c < sym_n; c++) {
+    sb_add(out, " 0 %u", sym_szs[c] * 8);
   }
   range_t no_range = {0};
   tok_range(out, fn->out_bytes > 0 ? no_range : fn->ret_range);
@@ -4226,13 +4253,13 @@ static int usage(void) {
                   "  Writes an SMT-LIB2 script to stdout. Query 1: A undefined. Query 2: B undefined.\n"
                   "  Query 3: return values differ. Equal means all three are unsat.\n"
                   "  --only K emits query K alone and asks the solver for the witness.\n"
-                  "       pequiv fstar --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
+                  "       pequiv fstar --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero|symbolic]]\n"
                   "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n"
                   "  (--out-param models a disjoint, 16-byte-aligned writable output buffer of M bytes;\n"
-                  "   --out-init poison requires all M bytes written; --out-init zero assumes zero-initialized bytes.)\n"
-                  "       pequiv tokens --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
+                  "   --out-init poison requires all M bytes written; zero assumes 0; symbolic quantifies over all initial bytes.)\n"
+                  "       pequiv tokens --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero|symbolic]]\n"
                   "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n"
-                  "       pequiv sig --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
+                  "       pequiv sig --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero|symbolic]]\n"
                   "  Writes the canonical IR type signature (distinguishing double from i64 and void).\n");
   return 2;
 }
@@ -4253,7 +4280,7 @@ int main(int argc, char **argv) {
   if (argc >= 5 && (strcmp(argv[1], "fstar") == 0 || strcmp(argv[1], "tokens") == 0 || strcmp(argv[1], "sig") == 0)) {
     int mode = strcmp(argv[1], "tokens") == 0 ? 1 : strcmp(argv[1], "sig") == 0 ? 2 : 0;
     const char *fn_file = NULL, *fn_name = NULL;
-    g_out_cfg = (out_cfg_t){-1, 0, false};
+    g_out_cfg = (out_cfg_t){-1, 0, OUT_INIT_POISON};
     bool saw_out_init = false;
     for (int i = 2; i < argc; i++) {
       if (strcmp(argv[i], "--fn") == 0 && i + 2 < argc) {
@@ -4271,11 +4298,13 @@ int main(int argc, char **argv) {
       } else if (strcmp(argv[i], "--out-init") == 0 && i + 1 < argc) {
         const char *imode = argv[++i];
         if (strcmp(imode, "poison") == 0) {
-          g_out_cfg.init_zero = false;
+          g_out_cfg.init = OUT_INIT_POISON;
         } else if (strcmp(imode, "zero") == 0) {
-          g_out_cfg.init_zero = true;
+          g_out_cfg.init = OUT_INIT_ZERO;
+        } else if (strcmp(imode, "symbolic") == 0) {
+          g_out_cfg.init = OUT_INIT_SYMBOLIC;
         } else {
-          fprintf(stderr, "unsupported: --out-init must be 'poison' or 'zero'\n");
+          fprintf(stderr, "unsupported: --out-init must be 'poison', 'zero', or 'symbolic'\n");
           return 2;
         }
         saw_out_init = true;

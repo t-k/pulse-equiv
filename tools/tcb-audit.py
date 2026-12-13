@@ -174,6 +174,8 @@ def check_fstar_tokens_roundtrip():
              ["--out-param", "0", "--out-bytes", "4"]),
             ("outbuf_multi_zero", multi_ll, "multi",
              ["--out-param", "1", "--out-bytes", "5", "--out-init", "zero"]),
+            ("outbuf_multi_sym", multi_ll, "multi",
+             ["--out-param", "1", "--out-bytes", "5", "--out-init", "symbolic"]),
         ]
         for label, ll, fn, extra in specs:
             fstar_out = subprocess.check_output([PEQUIV, "fstar", "--fn", ll, fn] + extra, text=True).strip()

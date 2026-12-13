@@ -25,7 +25,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --out-init)
       if [ "$#" -lt 2 ]; then
-        echo "check-pair: --out-init requires 'poison' or 'zero'" >&2
+        echo "check-pair: --out-init requires 'poison', 'zero', or 'symbolic'" >&2
         exit 4
       fi
       OUT_INIT="$2"
