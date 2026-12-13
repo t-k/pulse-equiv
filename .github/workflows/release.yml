@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-14
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Build and verify version matches tag
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          make CC=/usr/bin/clang build/pequiv
+          ver="$(./build/pequiv --version)"
+          echo "built: $ver"
+          expected="pequiv ${TAG#v}"
+          if [ "$ver" != "$expected" ]; then
+            echo "version mismatch: expected '$expected', got '$ver'" >&2
+            exit 1
+          fi
+          pkg="pulse-equiv-${TAG}-${TARGET}"
+          mkdir -p "dist/${pkg}/bin"
+          cp build/pequiv "dist/${pkg}/bin/pequiv"
+          cp -R scripts tools "dist/${pkg}/"
+          cp README.md LICENSE CHANGELOG.md "dist/${pkg}/"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          python3 -c '
+          import os, re
+          tag = os.environ["TAG"].lstrip("v")
+          txt = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(tag)}\].*?(?=^## \[|\Z)", txt, re.M | re.S)
+          notes = m.group(0).strip() if m else f"Release v{tag}"
+          open("release-notes.md", "w", encoding="utf-8").write(notes + "\n")
+          '
+          gh release create "$TAG" artifacts/*.tar.gz artifacts/SHA256SUMS \
+            --title "PulseEquiv $TAG" \
+            --notes-file release-notes.md

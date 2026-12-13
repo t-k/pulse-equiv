@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define PEQUIV_VERSION "0.1.0"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
@@ -4275,6 +4277,10 @@ static uint32_t parse_cli_number(const char *text, uint32_t lo, uint32_t hi, con
 
 #ifndef PEQUIV_FUZZ
 int main(int argc, char **argv) {
+  if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+    printf("pequiv %s\n", PEQUIV_VERSION);
+    return 0;
+  }
   const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
   uint32_t bytes = 0;
   uint32_t only = 0;

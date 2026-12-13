@@ -28,7 +28,11 @@ probe() { # SCRIPT ARGS...
 }
 B="$ROOT/test/fixtures/basic.ll"
 C="$ROOT/test/fixtures/crc.ll"
-probe tools/check-pair.sh "$C" arm_cb_byte "$C" x86_byte 0 4000
+if [ -x "$ROOT/build/pair-checker" ]; then
+  probe tools/check-pair.sh "$C" arm_cb_byte "$C" x86_byte 0 4000
+else
+  echo "SKIP tools/check-pair.sh (build/pair-checker not built)"
+fi
 probe scripts/pequiv-check --a "$B" ret_five --b "$B" ret_five --bytes 16
 probe tools/check-span.sh "$C" arm_cb_byte "$C" x86_byte "$ROOT/test/fixtures/crc.ll"
 [ "$fail" = 0 ]

@@ -142,3 +142,7 @@ These wrappers delegate verdicts to the existing CLIs (`scripts/pequiv-check`, `
 - Vector `freeze` is refused on the SMT path (which tracks one poison bit per vector) and remains supported with per-lane poison on the checked path.
 - `scripts/pequiv-check` checks the exit code and answer syntax of both Z3 invocations so solver crashes always yield `verdict: Unknown` with exit status 3 (modelled in `verification/tla/SolverCheck.tla`).
 - `make test-fuzz-smoke` (libFuzzer + ASan/UBSan) and `make test-tfuzz-smoke` (`../targeted-fuzzing` `libtf_fuzzer.a` + ASan/UBSan) fuzz the C translator across default, SMT, and writable-output-buffer modes; `make test-oracle` cross-checks `test/cases.tsv` against `llvm-as` and native `clang` execution; `make test-e2e-checked` regenerates `build/e2e` via `e2e-ir` before running the checked suite.
+
+## License
+
+MIT License (see `LICENSE`).

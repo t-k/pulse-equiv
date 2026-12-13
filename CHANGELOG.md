@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to PulseEquiv are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - 2026-12-13
+
+### Added
+- **SMT equivalence checking (`scripts/pequiv-check`)**: translates pairs of LLVM IR functions into QF_BV SMT-LIB2 and verifies absence of undefined behaviour and output equality via Z3 (`OracleEqual`, `NotEqual`, `UndefinedA`, `UndefinedB`, `Unsupported`, `Unknown`).
+- **F*-verified LRAT checked path (`tools/check-pair.sh`, `build/pair-checker`)**: bit-blasts both functions in F* (`PEquiv.*`, 56 modules with zero `admit`/`assume val`), checks CaDiCaL LRAT proofs with an F*-extracted checker (`Equal (checked)`), and replays counterexamples through F* concrete semantics (`NotEqual (replayed)`).
+- **Span mode for arbitrary buffer lengths (`tools/check-span.sh`, `tools/span-synth.py`)**: proves equivalence of `(ptr, i64)` loop kernels for every buffer length `< 2^63` via strong induction on cut-point certificates, including automatic synthesis for 1-cut index/pointer loops and 2-cut 16-byte SIMD + 1-byte tail loops.
+- **IEEE 754 binary64 (`double`) and `fcmp`**: supports `double` values, hex/decimal float constants, `bitcast double <-> i64`, and all 16 `fcmp` predicates on both SMT and F* checked paths (checked against 2,304 hardware-verified rows in `PEquiv.Sem.TestF64`).
+- **Writable output buffers (`--out-param`, `--out-bytes`, `--out-init`)**: verifies functions that write into a disjoint, 16-byte-aligned output pointer parameter (`poison`, `zero`, and `symbolic` initial-byte modes), including `void`-returning and `range(...)`-returning functions.
+- **Checked arithmetic intrinsics**: supports `llvm.{u,s}{add,sub,mul}.with.overflow.iN` paired with `extractvalue` on both SMT and F* checked paths.
+- **Companion tools**: `tools/pequiv-compare.py` (one-command C/IR comparison CLI), `tools/pequiv-suite.py` (declarative JSON suite runner with SHA-256 verdict caching and PR Markdown summaries), `tools/pequiv-report.py`, `tools/pequiv-explain.py` (counterexample formatter + SAT gate-breakdown profiler), `tools/pequiv-oracle.py` (`llvm-as` + native `clang` cross-checker), and `tools/tcb-audit.py` (TCB soundness hygiene & F* NBE round-trip audit).
+- **Hardening & CI**: function/call-site attribute validation (`src/attributes.h`), `noundef` UB modelling, libFuzzer + ASan/UBSan smoke harness (`make test-fuzz-smoke`), independent-oracle corpus verification (`make test-oracle`), and GitHub Actions CI & Release workflows.
