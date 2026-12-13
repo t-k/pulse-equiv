@@ -160,17 +160,31 @@ def stage_mutated_file(main_path: str, mut_target: str, mut_text: str, mut_dir: 
     return main_path, [mut_dir] + list(include_dirs)
 
 
+ALLOWED_ISA = frozenset({
+    "avx2", "avx", "sse4.2", "sse4.1", "ssse3",
+    "bmi", "bmi2", "popcnt", "crc32", "pclmul", "aes", "sha2",
+})
+
+
 def emit_build(idx: int, name: str, spec: dict, repo_root: str, work_dir: str) -> str:
     if not isinstance(spec, dict):
         raise RuntimeError(f"build '{name}': specification must be an object")
     if "extra_flags" in spec:
-        raise RuntimeError(f"build '{name}': 'extra_flags' is not supported; use 'defines' and 'include_dirs'")
+        raise RuntimeError(f"build '{name}': 'extra_flags' is not supported; use 'defines', 'include_dirs', and 'isa'")
     kind = spec.get("kind")
     if kind not in ("header", "source"):
         raise RuntimeError(f"build '{name}': unsupported kind {kind!r} (expected 'header' or 'source')")
     target = spec["target"]
     defines = list(spec.get("defines", []))
     include_dirs = [expand_path(d, repo_root) for d in spec.get("include_dirs", [])]
+    raw_isa = spec.get("isa", [])
+    if not isinstance(raw_isa, list) or not all(isinstance(x, str) for x in raw_isa):
+        raise RuntimeError(f"build '{name}': 'isa' must be a list of ISA feature names")
+    isa_list = []
+    for feat in raw_isa:
+        if feat not in ALLOWED_ISA:
+            raise RuntimeError(f"build '{name}': unsupported isa {feat!r} (allowed: {', '.join(sorted(ALLOWED_ISA))})")
+        isa_list.append(feat)
 
     # Runner owns output paths (internal index), preventing collisions and path traversal.
     out_ll = os.path.join(work_dir, f"build_{idx}.ll")
@@ -208,6 +222,8 @@ def emit_build(idx: int, name: str, spec: dict, repo_root: str, work_dir: str) -
         cmd += ["--define", d]
     for inc in include_dirs:
         cmd += ["--include-dir", inc]
+    for feat in isa_list:
+        cmd += ["--isa", feat]
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:

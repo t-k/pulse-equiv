@@ -22,9 +22,12 @@ typedef struct {
   int cap;
 } attr_table_t;
 
-static void record_attr_group_ref(fn_t *fn, uint32_t id, int line, bool is_call) {
+static void record_attr_group_ref(fn_t *fn, uint32_t id, int line, bool is_call, bool is_memset) {
   for (int i = 0; i < fn->attr_group_count; i++) {
     if (fn->attr_groups[i] == id && fn->attr_group_is_call[i] == is_call) {
+      if (is_memset) {
+        fn->attr_group_is_memset[i] = true;
+      }
       return;
     }
   }
@@ -34,6 +37,7 @@ static void record_attr_group_ref(fn_t *fn, uint32_t id, int line, bool is_call)
   fn->attr_groups[fn->attr_group_count] = id;
   fn->attr_group_lines[fn->attr_group_count] = line;
   fn->attr_group_is_call[fn->attr_group_count] = is_call;
+  fn->attr_group_is_memset[fn->attr_group_count] = is_memset;
   fn->attr_group_count++;
 }
 
@@ -210,7 +214,7 @@ static void parse_fn_trailing_attrs(cur_t *cur, fn_t *fn) {
   while (cur->pos < cur->count && strcmp(peek(cur), "{") != 0) {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
-      record_attr_group_ref(fn, id, cur->line, false);
+      record_attr_group_ref(fn, id, cur->line, false, false);
     } else {
       parse_attr_item(cur, &fn->forbids_argmem_read, &fn->forbids_argmem_write, fn->out_bytes > 0, false);
     }
@@ -256,6 +260,9 @@ static void validate_fn_attr_groups(const attr_table_t *table, fn_t *fn) {
     expect(&cur, "}");
     if (cur.pos != cur.count) {
       unsupported(def->line, "unexpected token '%s' after attribute group #%u", peek(&cur), id);
+    }
+    if (fn->attr_group_is_memset[r] && dummy_write) {
+      unsupported(ref_line, "memset call-site attribute group #%u forbids memory writes", id);
     }
   }
   if (fn->forbids_argmem_read) {

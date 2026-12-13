@@ -1,0 +1,6 @@
+LEN	VAL_KIND	ALIGN	TARGET_KIND	REL
+len64	const_zero	align1	outbuf_poison	equal
+len64	const_zero	align1	outbuf_poison	mutated
+len16	runtime_scalar	align16	outbuf_zero	equal
+len7	const_nz	align1	alloca_local	equal
+len0	const_zero	align1	outbuf_zero	equal

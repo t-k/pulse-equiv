@@ -1,0 +1,9 @@
+KIND	SHAPE	LANE	MASK_SYNTAX	MODE	REL
+splat_poison	v16i8	first	zeroinit	checked	equal
+splat_poison	v16i8	first	zeroinit	checked	mutated
+splat_undef	v16i8	first	vec_lit	smt	equal
+splat_poison	v3i8	mid	splat_lit	checked	equal
+splat_reg	v4i32	last	rhs_vec	checked	equal
+insert_reg_base	v16i8	last	na	checked	equal
+insert_const_base	v2i64	last	na	smt	mutated
+insert_single_lane	v1i8	first	na	checked	equal

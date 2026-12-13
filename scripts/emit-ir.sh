@@ -2,7 +2,7 @@
 # Compile one function of a C header to LLVM IR through a thin wrapper, so the IR comes from
 # the shipped source and not from a transcription.
 #
-#   emit-ir.sh --header FILE --fn NAME --target TRIPLE -o OUT.ll [--define MACRO]... [--include-dir DIR]...
+#   emit-ir.sh --header FILE --fn NAME --target TRIPLE -o OUT.ll [--define MACRO]... [--include-dir DIR]... [--isa NAME]...
 #
 # The function must have the shape `uint32_t NAME(const uint8_t *)`. The wrapper is emitted as
 # @pequiv_entry. Auto-vectorization is off so a scalar reference stays scalar; explicit
@@ -19,6 +19,11 @@ while [ $# -gt 0 ]; do
     -o) out=$2; shift 2 ;;
     --define) flags+=("-D$2"); shift 2 ;;
     --include-dir) flags+=("-I$2"); shift 2 ;;
+    --isa)
+      case "$2" in
+        avx2|avx|sse4.2|sse4.1|ssse3|bmi|bmi2|popcnt|crc32|pclmul|aes|sha2) flags+=("-m$2"); shift 2 ;;
+        *) echo "emit-ir.sh: unsupported --isa $2" >&2; exit 2 ;;
+      esac ;;
     *) echo "emit-ir.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done

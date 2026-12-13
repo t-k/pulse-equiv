@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PEQUIV_VERSION "0.3.1"
+#define PEQUIV_VERSION "0.4.0"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
@@ -45,7 +45,9 @@ enum {
   MAX_CONTRACT_BYTES = 4096,
   MAX_SLOT_BYTES = 1024,
   MAX_OUT_BYTES = 64,
-  MAX_ATTR_REFS = 64
+  MAX_ATTR_REFS = 64,
+  MAX_CONST_GLOBALS = 64,
+  MAX_CONST_GLOBAL_BYTES = 256
 };
 
 /* ---------- arena: every allocation is released at exit, on success and on error ---------- */
@@ -263,6 +265,10 @@ typedef enum {
   OP_FREEZE,
   OP_OVF,     /* call { iN, i1 } @llvm.{u,s}{add,sub,mul}.with.overflow.iN (lowered before emit) */
   OP_EXTRACT, /* extractvalue { iN, i1 } %ovf, 0|1 (lowered before emit) */
+  OP_INSERTELEMENT, /* insertelement <N x iW> <vec>, iW <elt>, iK <idx> (lowered before emit) */
+  OP_SHUFFLEVECTOR, /* shufflevector <N x iW> <v1>, <N x iW> <v2>, <M x i32> <mask> (lowered before emit) */
+  OP_PTESTZ,  /* call i32 @llvm.x86.avx.ptestz.256(<4 x i64>, <4 x i64>) (lowered before emit) */
+  OP_MEMSET,  /* call void @llvm.memset.p0.{i64,i32}(ptr, i8, len, i1 false) (lowered before emit) */
   OP_BR,
   OP_CONDBR,
   OP_SWITCH,
@@ -288,6 +294,13 @@ typedef struct {
   const char *pred;
   int fpred;     /* index into fpred_names for OP_FCMP */
   int ovf_kind;  /* 0=uadd, 1=sadd, 2=usub, 3=ssub, 4=umul, 5=smul for OP_OVF; 0|1 index for OP_EXTRACT */
+  uint32_t vec_lane; /* constant lane index for OP_INSERTELEMENT / uniform mask index for OP_SHUFFLEVECTOR */
+  bool a_poison;     /* OP_INSERTELEMENT base or OP_SHUFFLEVECTOR v1 is poison/undef */
+  bool b_poison;     /* OP_SHUFFLEVECTOR v2 is poison/undef */
+  const char *global_name; /* @name for constant global array GEP or direct load (lowered before emit) */
+  uint32_t global_gep_len; /* N in getelementptr [N x i8], ptr @name, 0, idx; 0 for i8 element GEP or direct load */
+  uint32_t memset_len;     /* constant byte length for OP_MEMSET */
+  bool is_tail_call;       /* tail call marker on OP_MEMSET (carried to lowered OP_STORE for alloca check) */
   bool zero_is_poison; /* also is_int_min_poison of llvm.abs */
   int reduce_op; /* index into reduce_names */
   int un_op;     /* index into un_names */
@@ -349,6 +362,13 @@ typedef struct {
 } out_cfg_t;
 
 typedef struct {
+  const char *name; /* includes leading '@' */
+  uint32_t len;     /* 1..MAX_CONST_GLOBAL_BYTES */
+  uint8_t *bytes;
+  bool ambiguous;   /* true if redefined; refused if referenced */
+} const_global_t;
+
+typedef struct {
   const char *name;
   int line;
   ty_t ret_ty;
@@ -360,6 +380,8 @@ typedef struct {
   int ins_count;
   block_t *blocks;
   int block_count;
+  const_global_t const_globals[MAX_CONST_GLOBALS];
+  int const_global_count;
   bool forbids_argmem_read;
   bool forbids_argmem_write;
   int out_param;
@@ -370,6 +392,7 @@ typedef struct {
   uint32_t attr_groups[MAX_ATTR_REFS];
   int attr_group_lines[MAX_ATTR_REFS];
   bool attr_group_is_call[MAX_ATTR_REFS];
+  bool attr_group_is_memset[MAX_ATTR_REFS];
   int attr_group_count;
 } fn_t;
 
@@ -761,12 +784,12 @@ static const char *parse_label_ref(cur_t *cur) {
 /* After an instruction only harmless metadata may follow.
    !tbaa is NOT harmless: conflicting TBAA tags on overlapping accesses are UB in LLVM,
    so !tbaa is refused unless the C code is compiled with -fno-strict-aliasing. */
-static void parse_trailer(cur_t *cur, fn_t *fn) {
+static void parse_trailer_ex(cur_t *cur, fn_t *fn, bool is_memset) {
   static const char *const harmless[] = {"!llvm.loop", "!prof", "!dbg"};
   while (cur->pos < cur->count) {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
-      record_attr_group_ref(fn, id, cur->line, true);
+      record_attr_group_ref(fn, id, cur->line, true, is_memset);
       continue;
     }
     expect(cur, ",");
@@ -787,6 +810,8 @@ static void parse_trailer(cur_t *cur, fn_t *fn) {
     }
   }
 }
+
+static void parse_trailer(cur_t *cur, fn_t *fn) { parse_trailer_ex(cur, fn, false); }
 
 static bool binop_from_name(const char *name, op_t *op) {
   static const struct {
@@ -977,7 +1002,15 @@ static void parse_load(cur_t *cur, ins_t *ins) {
   ty_t ptr_ty = {TY_PTR, 1, 0, false};
   expect(cur, ",");
   expect(cur, "ptr");
-  ins->a = parse_operand(cur, ptr_ty);
+  if (peek(cur)[0] == '@') {
+    const char *gname = next_tok(cur);
+    if (gname[1] == '\0') {
+      unsupported(cur->line, "empty global name");
+    }
+    ins->global_name = gname;
+  } else {
+    ins->a = parse_operand(cur, ptr_ty);
+  }
   expect(cur, ",");
   expect(cur, "align");
   uint32_t align = parse_small(cur, "an alignment");
@@ -1013,6 +1046,54 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
   if (ins->nusw && !ins->inbounds) {
     unsupported(cur->line, "getelementptr nusw without inbounds is not supported");
   }
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
+  /* Constant global array GEP: getelementptr [inbounds] [nuw|nusw] [N x i8], ptr @name, i64 0, <idx_ty> <idx>. */
+  if (accept(cur, "[")) {
+    uint32_t arr_len = parse_small(cur, "an array length");
+    expect(cur, "x");
+    ty_t arr_elem = parse_int_type(cur);
+    if (arr_elem.bits != 8) {
+      unsupported(cur->line, "getelementptr array element type i%u is not supported (only i8)", arr_elem.bits);
+    }
+    expect(cur, "]");
+    if (arr_len < 1 || arr_len > MAX_CONST_GLOBAL_BYTES) {
+      unsupported(cur->line, "getelementptr array length %u is outside 1..%d", arr_len, MAX_CONST_GLOBAL_BYTES);
+    }
+    expect(cur, ",");
+    expect(cur, "ptr");
+    const char *gname = next_tok(cur);
+    if (gname[0] != '@' || gname[1] == '\0') {
+      unsupported(cur->line, "array getelementptr base must be a global symbol, found '%s'", gname);
+    }
+    expect(cur, ",");
+    ty_t idx0_ty = parse_int_type(cur);
+    if (peek(cur)[0] == '%' || parse_int_const(cur, idx0_ty.bits) != 0) {
+      unsupported(cur->line, "array getelementptr first index must be constant 0");
+    }
+    expect(cur, ",");
+    ty_t index_ty = parse_int_type(cur);
+    ins->global_name = gname;
+    ins->global_gep_len = arr_len;
+    if (peek(cur)[0] == '%') {
+      ins->gep_var = true;
+      ins->src_ty = index_ty;
+      ins->b = parse_operand(cur, index_ty);
+    } else {
+      if (peek(cur)[0] == '-') {
+        unsupported(cur->line, "getelementptr index must be a non-negative constant");
+      }
+      u128 index = parse_int_const(cur, index_ty.bits);
+      if ((index >> (index_ty.bits - 1)) & 1) {
+        unsupported(cur->line, "getelementptr index must be a non-negative constant");
+      }
+      if (index > MAX_CONTRACT_BYTES) {
+        unsupported(cur->line, "getelementptr index is too large");
+      }
+      ins->gep_offset = (uint64_t)index;
+    }
+    ins->ty = ptr_ty;
+    return;
+  }
   /* The step is the allocation size of the element type, which is its width in bytes for these
      types on both targets (i24 or i48 would be padded). */
   ty_t elem = parse_type(cur);
@@ -1020,10 +1101,20 @@ static void parse_gep(cur_t *cur, ins_t *ins) {
       (elem.bits != 8 && elem.bits != 16 && elem.bits != 32 && elem.bits != 64 && elem.bits != 128)) {
     unsupported(cur->line, "getelementptr element type %s is not supported", ty_name(elem));
   }
-  ty_t ptr_ty = {TY_PTR, 1, 0, false};
   expect(cur, ",");
   expect(cur, "ptr");
-  ins->a = parse_operand(cur, ptr_ty);
+  if (peek(cur)[0] == '@') {
+    if (elem.bits != 8) {
+      unsupported(cur->line, "global getelementptr with element type %s is not supported", ty_name(elem));
+    }
+    const char *gname = next_tok(cur);
+    if (gname[1] == '\0') {
+      unsupported(cur->line, "empty global name");
+    }
+    ins->global_name = gname;
+  } else {
+    ins->a = parse_operand(cur, ptr_ty);
+  }
   expect(cur, ",");
   ty_t index_ty = parse_int_type(cur);
   if (peek(cur)[0] == '%') {
@@ -1467,6 +1558,109 @@ static bool parse_ovf_call(cur_t *cur, ins_t *ins) {
   return true;
 }
 
+static bool parse_intrinsic_ptestz(cur_t *cur, ins_t *ins, const char *callee) {
+  if (strcmp(callee, "@llvm.x86.avx.ptestz.256") != 0) {
+    return false;
+  }
+  ty_t i32_ty = {TY_INT, 1, 32, false};
+  ty_t v4i64 = {TY_VEC, 4, 64, false};
+  if (!ty_eq(ins->ty, i32_ty)) {
+    unsupported(cur->line, "call to '%s' must return i32", callee);
+  }
+  check_call_range(cur, ins, callee);
+  expect(cur, "(");
+  for (int k = 0; k < 2; k++) {
+    if (k > 0) {
+      expect(cur, ",");
+    }
+    if (!ty_eq(parse_type(cur), v4i64)) {
+      unsupported(cur->line, "argument %d of '%s' must have type <4 x i64>", k, callee);
+    }
+    while (accept(cur, "noundef")) {
+      ins->arg_noundef[k] = true;
+    }
+    if (k == 0) {
+      ins->a = parse_operand(cur, v4i64);
+    } else {
+      ins->b = parse_operand(cur, v4i64);
+    }
+  }
+  expect(cur, ")");
+  ins->src_ty = v4i64;
+  ins->op = OP_PTESTZ;
+  return true;
+}
+
+static opnd_t parse_vec_or_poison(cur_t *cur, ty_t ty, bool *is_poison) {
+  if (accept(cur, "poison") || accept(cur, "undef")) {
+    *is_poison = true;
+    opnd_t zero = {0};
+    return zero;
+  }
+  *is_poison = false;
+  return parse_operand(cur, ty);
+}
+
+static void parse_insertelement(cur_t *cur, ins_t *ins) {
+  ins->ty = parse_type(cur);
+  if (ins->ty.kind != TY_VEC) {
+    unsupported(cur->line, "insertelement base must be a vector");
+  }
+  ins->a = parse_vec_or_poison(cur, ins->ty, &ins->a_poison);
+  expect(cur, ",");
+  ty_t lane_ty = {TY_INT, 1, ins->ty.bits, false};
+  ins->src_ty = parse_type(cur);
+  if (!ty_eq(ins->src_ty, lane_ty)) {
+    unsupported(cur->line, "insertelement element type does not match %s", ty_name(ins->ty));
+  }
+  ins->b = parse_operand(cur, lane_ty);
+  expect(cur, ",");
+  ty_t idx_ty = parse_int_type(cur);
+  if (peek(cur)[0] == '%') {
+    unsupported(cur->line, "insertelement with a non-constant index is not supported");
+  }
+  u128 idx = parse_int_const(cur, idx_ty.bits);
+  if (idx >= ins->ty.lanes) {
+    unsupported(cur->line, "insertelement index %s is out of range for %s", u128_text(idx), ty_name(ins->ty));
+  }
+  ins->vec_lane = (uint32_t)idx;
+  ins->op = OP_INSERTELEMENT;
+}
+
+static void parse_shufflevector(cur_t *cur, ins_t *ins) {
+  ins->src_ty = parse_type(cur);
+  if (ins->src_ty.kind != TY_VEC) {
+    unsupported(cur->line, "shufflevector operand must be a vector");
+  }
+  ins->a = parse_vec_or_poison(cur, ins->src_ty, &ins->a_poison);
+  expect(cur, ",");
+  if (!ty_eq(parse_type(cur), ins->src_ty)) {
+    unsupported(cur->line, "shufflevector operands have different types");
+  }
+  ins->b = parse_vec_or_poison(cur, ins->src_ty, &ins->b_poison);
+  expect(cur, ",");
+  ty_t mask_ty = parse_type(cur);
+  if (mask_ty.kind != TY_VEC || mask_ty.bits != 32) {
+    unsupported(cur->line, "shufflevector mask must be <M x i32>");
+  }
+  opnd_t mask = parse_operand(cur, mask_ty);
+  if (mask.ref != NULL || mask.lane_count != mask_ty.lanes) {
+    unsupported(cur->line, "shufflevector mask must be a constant vector");
+  }
+  u128 c0 = mask.lane_value[0];
+  for (uint32_t i = 1; i < mask.lane_count; i++) {
+    if (mask.lane_value[i] != c0) {
+      unsupported(cur->line, "shufflevector is only supported for uniform splat masks");
+    }
+  }
+  if (c0 >= (u128)ins->src_ty.lanes * 2) {
+    unsupported(cur->line, "shufflevector mask index %s is out of range", u128_text(c0));
+  }
+  ins->ty = (ty_t){TY_VEC, mask_ty.lanes, ins->src_ty.bits, false};
+  ins->vec_lane = (uint32_t)c0;
+  ins->op = OP_SHUFFLEVECTOR;
+}
+
 static void parse_extractvalue(cur_t *cur, ins_t *ins) {
   expect(cur, "{");
   ty_t elem = parse_int_type(cur);
@@ -1514,7 +1708,8 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   }
   if (parse_intrinsic_binop(cur, ins, callee) || parse_intrinsic_unop(cur, ins, callee) ||
       parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee) ||
-      parse_intrinsic_crc(cur, ins, callee) || parse_intrinsic_tbl(cur, ins, callee)) {
+      parse_intrinsic_crc(cur, ins, callee) || parse_intrinsic_tbl(cur, ins, callee) ||
+      parse_intrinsic_ptestz(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -1646,10 +1841,86 @@ static void parse_store(cur_t *cur, ins_t *ins) {
   ins->load_lg = parse_align_lg(cur, "store");
 }
 
-/* call void @llvm.lifetime.{start,end}.p0(i64 <size>, ptr [nonnull] <p>) */
-static void parse_lifetime(cur_t *cur, ins_t *ins) {
+/* call void @llvm.lifetime.{start,end}.p0(...) or @llvm.memset.p0.{i64,i32}(...) */
+static void parse_void_call(cur_t *cur, ins_t *ins) {
   expect(cur, "void");
   const char *callee = next_tok(cur);
+  if (strcmp(callee, "@llvm.memset.p0.i64") == 0 || strcmp(callee, "@llvm.memset.p0.i32") == 0) {
+    uint32_t len_bits = callee[strlen(callee) - 1] == '4' ? 64 : 32;
+    expect(cur, "(");
+    expect(cur, "ptr");
+    uint32_t deref_bytes = 0;
+    uint32_t align = 1;
+    for (;;) {
+      if (accept(cur, "noundef")) {
+        ins->arg_noundef[0] = true;
+      } else if (accept(cur, "nonnull") || accept(cur, "writeonly") || accept(cur, "nocapture")) {
+        /* Safe pointer parameter attributes for a slot/output-buffer destination. */
+      } else if (accept(cur, "captures")) {
+        expect(cur, "(");
+        expect(cur, "none");
+        expect(cur, ")");
+      } else if (accept(cur, "align")) {
+        align = parse_small(cur, "a memset alignment");
+        if (align == 0 || (align & (align - 1)) != 0 || align > 16) {
+          unsupported(cur->line, "memset with align %u; only powers of two up to 16 are supported", align);
+        }
+      } else if (accept(cur, "dereferenceable")) {
+        expect(cur, "(");
+        deref_bytes = parse_small(cur, "a dereferenceable byte count");
+        expect(cur, ")");
+      } else {
+        break;
+      }
+    }
+    ty_t ptr_ty = {TY_PTR, 1, 0, false};
+    ins->a = parse_operand(cur, ptr_ty);
+    expect(cur, ",");
+    expect(cur, "i8");
+    for (;;) {
+      if (accept(cur, "noundef")) {
+        ins->arg_noundef[1] = true;
+      } else if (accept(cur, "zeroext") || accept(cur, "signext")) {
+        /* ABI extension hints on i8 value. */
+      } else {
+        break;
+      }
+    }
+    ty_t i8_ty = {TY_INT, 1, 8, false};
+    ins->b = parse_operand(cur, i8_ty);
+    expect(cur, ",");
+    ty_t len_ty = parse_int_type(cur);
+    if (len_ty.bits != len_bits) {
+      unsupported(cur->line, "memset length type i%u does not match %s", len_ty.bits, callee);
+    }
+    while (accept(cur, "noundef")) {
+    }
+    if (peek(cur)[0] == '%' || peek(cur)[0] == '-') {
+      unsupported(cur->line, "memset requires a non-negative constant length");
+    }
+    u128 len_val = parse_int_const(cur, len_bits);
+    if (len_val > MAX_SLOT_BYTES) {
+      unsupported(cur->line, "memset length %s exceeds %d bytes", u128_text(len_val), MAX_SLOT_BYTES);
+    }
+    expect(cur, ",");
+    expect(cur, "i1");
+    while (accept(cur, "noundef")) {
+    }
+    if (peek(cur)[0] == '%' || parse_int_const(cur, 1) != 0) {
+      unsupported(cur->line, "volatile memset is not supported");
+    }
+    expect(cur, ")");
+    if (deref_bytes > (uint32_t)len_val) {
+      unsupported(cur->line, "memset dereferenceable(%u) exceeds memset length %u", deref_bytes, (uint32_t)len_val);
+    }
+    ins->load_lg = 0;
+    while ((1U << ins->load_lg) < align) {
+      ins->load_lg++;
+    }
+    ins->memset_len = (uint32_t)len_val;
+    ins->op = OP_MEMSET;
+    return;
+  }
   if (strcmp(callee, "@llvm.lifetime.start.p0") == 0) {
     ins->life_start = true;
   } else if (strcmp(callee, "@llvm.lifetime.end.p0") != 0) {
@@ -1687,8 +1958,9 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
   }
   if (strcmp(first, "call") == 0 || ((strcmp(first, "tail") == 0 || strcmp(first, "notail") == 0) &&
                                      accept(cur, "call"))) {
-    parse_lifetime(cur, ins);
-    parse_trailer(cur, fn);
+    ins->is_tail_call = (strcmp(first, "tail") == 0);
+    parse_void_call(cur, ins);
+    parse_trailer_ex(cur, fn, ins->op == OP_MEMSET && ins->memset_len > 0);
     return;
   }
   if (first[0] != '%' || first[1] == '\0' || strcmp(peek(cur), "=") != 0) {
@@ -1743,6 +2015,10 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
     parse_call(cur, ins);
   } else if (strcmp(opcode, "extractvalue") == 0) {
     parse_extractvalue(cur, ins);
+  } else if (strcmp(opcode, "insertelement") == 0) {
+    parse_insertelement(cur, ins);
+  } else if (strcmp(opcode, "shufflevector") == 0) {
+    parse_shufflevector(cur, ins);
   } else {
     unsupported(cur->line, "unsupported instruction '%s'", opcode);
   }
@@ -1866,7 +2142,236 @@ static const char *entry_label(const fn_t *fn) {
 }
 
 static void lower_ovf(fn_t *fn);
+static void lower_ptestz(fn_t *fn);
+static void lower_vec_ops(fn_t *fn);
+static void lower_const_globals(fn_t *fn);
+static void lower_memset(fn_t *fn);
 static void resolve_slots(fn_t *fn);
+
+static int cg_hex_nibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return 10 + (c - 'a');
+  }
+  if (c >= 'A' && c <= 'F') {
+    return 10 + (c - 'A');
+  }
+  return -1;
+}
+
+static void cg_skip_ws(const char *s, size_t len, size_t *p) {
+  while (*p < len && (s[*p] == ' ' || s[*p] == '\t' || s[*p] == '\r')) {
+    (*p)++;
+  }
+}
+
+/* Best-effort parser for top-level non-interposable constant byte arrays:
+   @name = (private|internal) [unnamed_addr|local_unnamed_addr|dso_local|hidden]... constant [N x i8] <init>[, align ...]
+   Only `private` and `internal` linkage are accepted so link-time interposition (weak/linkonce/external)
+   can never silently alter runtime values. Unrecognized or oversized globals are silently ignored so
+   unrelated module tables do not break parsing; if the target function references one, lowering refuses it. */
+static void try_parse_const_global(const char *s, size_t len, fn_t *fn) {
+  static const char *const mods[] = {"unnamed_addr", "local_unnamed_addr", "dso_local", "hidden"};
+  if (fn->const_global_count >= MAX_CONST_GLOBALS) {
+    return;
+  }
+  size_t p = 0;
+  cg_skip_ws(s, len, &p);
+  if (p >= len || s[p] != '@') {
+    return;
+  }
+  size_t name_start = p++;
+  if (p >= len || s[p] == '"') {
+    return;
+  }
+  while (p < len && is_word_char(s[p])) {
+    p++;
+  }
+  if (p == name_start + 1) {
+    return;
+  }
+  size_t name_len = p - name_start;
+  cg_skip_ws(s, len, &p);
+  if (p >= len || s[p] != '=') {
+    return;
+  }
+  p++;
+  /* Any second definition of an already-recorded global (even a non-constant one) makes it ambiguous. */
+  for (int i = 0; i < fn->const_global_count; i++) {
+    if (strlen(fn->const_globals[i].name) == name_len &&
+        memcmp(fn->const_globals[i].name, s + name_start, name_len) == 0) {
+      fn->const_globals[i].ambiguous = true;
+      return;
+    }
+  }
+  bool has_local_linkage = false;
+  bool found_constant = false;
+  for (;;) {
+    cg_skip_ws(s, len, &p);
+    size_t wstart = p;
+    while (p < len && is_word_char(s[p])) {
+      p++;
+    }
+    size_t wlen = p - wstart;
+    if (wlen == 0) {
+      return;
+    }
+    if (wlen == 8 && memcmp(s + wstart, "constant", 8) == 0) {
+      found_constant = true;
+      break;
+    }
+    if ((wlen == 7 && memcmp(s + wstart, "private", 7) == 0) ||
+        (wlen == 8 && memcmp(s + wstart, "internal", 8) == 0)) {
+      has_local_linkage = true;
+      continue;
+    }
+    bool ok = false;
+    for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+      if (strlen(mods[i]) == wlen && memcmp(s + wstart, mods[i], wlen) == 0) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) {
+      return;
+    }
+  }
+  if (!found_constant || !has_local_linkage) {
+    return;
+  }
+  cg_skip_ws(s, len, &p);
+  if (p >= len || s[p] != '[') {
+    return;
+  }
+  p++;
+  cg_skip_ws(s, len, &p);
+  uint32_t arr_len = 0;
+  size_t dstart = p;
+  while (p < len && s[p] >= '0' && s[p] <= '9') {
+    uint32_t d = (uint32_t)(s[p] - '0');
+    if (arr_len > MAX_CONST_GLOBAL_BYTES) {
+      return;
+    }
+    arr_len = arr_len * 10 + d;
+    p++;
+  }
+  if (p == dstart || arr_len < 1 || arr_len > MAX_CONST_GLOBAL_BYTES) {
+    return;
+  }
+  cg_skip_ws(s, len, &p);
+  if (p >= len || s[p] != 'x') {
+    return;
+  }
+  p++;
+  cg_skip_ws(s, len, &p);
+  if (p + 2 > len || s[p] != 'i' || s[p + 1] != '8') {
+    return;
+  }
+  p += 2;
+  cg_skip_ws(s, len, &p);
+  if (p >= len || s[p] != ']') {
+    return;
+  }
+  p++;
+  cg_skip_ws(s, len, &p);
+  uint8_t tmp[MAX_CONST_GLOBAL_BYTES];
+  if (p + 15 <= len && memcmp(s + p, "zeroinitializer", 15) == 0 &&
+      (p + 15 == len || !is_word_char(s[p + 15]))) {
+    memset(tmp, 0, arr_len);
+    p += 15;
+  } else if (p + 2 <= len && s[p] == 'c' && s[p + 1] == '"') {
+    p += 2;
+    uint32_t count = 0;
+    while (p < len && s[p] != '"') {
+      uint8_t b = 0;
+      if (s[p] == '\\') {
+        if (p + 2 >= len) {
+          return;
+        }
+        int hi = cg_hex_nibble(s[p + 1]);
+        int lo = cg_hex_nibble(s[p + 2]);
+        if (hi < 0 || lo < 0) {
+          return;
+        }
+        b = (uint8_t)((hi << 4) | lo);
+        p += 3;
+      } else {
+        b = (uint8_t)(unsigned char)s[p++];
+      }
+      if (count >= arr_len) {
+        return;
+      }
+      tmp[count++] = b;
+    }
+    if (p >= len || s[p] != '"' || count != arr_len) {
+      return;
+    }
+    p++;
+  } else if (p < len && s[p] == '[') {
+    p++;
+    for (uint32_t i = 0; i < arr_len; i++) {
+      if (i > 0) {
+        cg_skip_ws(s, len, &p);
+        if (p >= len || s[p] != ',') {
+          return;
+        }
+        p++;
+      }
+      cg_skip_ws(s, len, &p);
+      if (p + 2 > len || s[p] != 'i' || s[p + 1] != '8' ||
+          (p + 2 < len && is_word_char(s[p + 2]))) {
+        return;
+      }
+      p += 2;
+      cg_skip_ws(s, len, &p);
+      bool neg = false;
+      if (p < len && s[p] == '-') {
+        neg = true;
+        p++;
+      }
+      size_t vstart = p;
+      uint32_t val = 0;
+      while (p < len && s[p] >= '0' && s[p] <= '9') {
+        val = val * 10 + (uint32_t)(s[p] - '0');
+        if (val > 256) {
+          return;
+        }
+        p++;
+      }
+      if (p == vstart || (neg ? val > 128 : val > 255)) {
+        return;
+      }
+      tmp[i] = neg ? (uint8_t)(0U - val) : (uint8_t)val;
+    }
+    cg_skip_ws(s, len, &p);
+    if (p >= len || s[p] != ']') {
+      return;
+    }
+    p++;
+  } else {
+    return;
+  }
+  cg_skip_ws(s, len, &p);
+  if (p < len && s[p] != ',' && s[p] != ';') {
+    return;
+  }
+  char *gname = arena_strndup(s + name_start, name_len);
+  for (int i = 0; i < fn->const_global_count; i++) {
+    if (strcmp(fn->const_globals[i].name, gname) == 0) {
+      fn->const_globals[i].ambiguous = true;
+      return;
+    }
+  }
+  uint8_t *copy = arena_alloc(arr_len);
+  memcpy(copy, tmp, arr_len);
+  fn->const_globals[fn->const_global_count].name = gname;
+  fn->const_globals[fn->const_global_count].len = arr_len;
+  fn->const_globals[fn->const_global_count].bytes = copy;
+  fn->const_globals[fn->const_global_count].ambiguous = false;
+  fn->const_global_count++;
+}
 
 /* The model takes the allocation size of iN (N = 8 .. 128) to be N / 8 bytes, which is the getelementptr
    step and the size of an alloca, and pointers and their indices in address space 0 to be 64 bits.
@@ -1918,6 +2423,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   bool have_layout = false;
   bool in_body = false;
   bool done = false;
+  bool in_quote = false;
   ins_t *open_switch = NULL;
   attr_table_t attr_table = {0};
   int line = 0;
@@ -1933,12 +2439,31 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
        so a large table elsewhere in the module does not stop the parse. */
     size_t width = end - start;
     if (!in_body) {
+      bool started_in_quote = in_quote;
+      for (size_t qi = 0; qi < width; qi++) {
+        char qc = text[start + qi];
+        if (!in_quote && qc == ';') {
+          break;
+        }
+        if (qc == '"') {
+          in_quote = !in_quote;
+        }
+      }
+      if (started_in_quote) {
+        start = end + 1;
+        continue;
+      }
       size_t lead = 0;
       while (lead < width && (text[start + lead] == ' ' || text[start + lead] == '\t')) {
         lead++;
       }
       if (width - lead >= 10 && strncmp(text + start + lead, "attributes", 10) == 0) {
         attr_table_add(&attr_table, text + start, width, line);
+        start = end + 1;
+        continue;
+      }
+      if (lead == 0 && width >= 2 && text[start] == '@') {
+        try_parse_const_global(text + start, width, fn);
         start = end + 1;
         continue;
       }
@@ -2044,6 +2569,10 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
     unsupported(0, "big-endian datalayout is not supported");
   }
   lower_ovf(fn);
+  lower_ptestz(fn);
+  lower_vec_ops(fn);
+  lower_const_globals(fn);
+  lower_memset(fn);
   resolve_slots(fn);
   validate_fn_attr_groups(&attr_table, fn);
   return fn;
@@ -2079,9 +2608,106 @@ static opnd_t make_reg_opnd(const char *name) {
 
 static void push_lowered(ins_t *dst_arr, int *count, const ins_t *ins) {
   if (*count >= MAX_INSTRUCTIONS) {
-    unsupported(ins->line, "more than %d instructions after lowering with.overflow", MAX_INSTRUCTIONS);
+    unsupported(ins->line, "more than %d instructions after lowering", MAX_INSTRUCTIONS);
   }
   dst_arr[(*count)++] = *ins;
+}
+
+static opnd_t make_vec_const_opnd(uint32_t lanes, uint32_t bits, const u128 *vals) {
+  u128 *lv = arena_alloc(sizeof(u128) * lanes);
+  const char **lits = arena_alloc(sizeof(char *) * lanes);
+  for (uint32_t i = 0; i < lanes; i++) {
+    lv[i] = vals[i] & mask_bits(bits);
+    lits[i] = bv_lit(bits, lv[i]);
+  }
+  opnd_t o = {NULL, NULL, lv, lanes};
+  if (lanes == 1) {
+    o.lit = lits[0];
+    return o;
+  }
+  sb_t sb = {0};
+  sb_add(&sb, "(concat");
+  for (uint32_t i = lanes; i > 0; i--) {
+    sb_add(&sb, " %s", lits[i - 1]);
+  }
+  sb_add(&sb, ")");
+  o.lit = sb_text(&sb);
+  return o;
+}
+
+static opnd_t make_vec_splat_const_opnd(uint32_t lanes, uint32_t bits, u128 val) {
+  u128 *vals = arena_alloc(sizeof(u128) * lanes);
+  for (uint32_t i = 0; i < lanes; i++) {
+    vals[i] = val;
+  }
+  return make_vec_const_opnd(lanes, bits, vals);
+}
+
+/* Emit lowering of scalar `elem` (type iW) splatted to `<M x iW>` into `dst` (M * W <= MAX_SCALAR_BITS). */
+static void emit_splat_lowered(ins_t *out, int *out_count, int line, const char *dst, ty_t res_ty,
+                               opnd_t elem, const char *prefix, int id) {
+  uint32_t M = res_ty.lanes;
+  uint32_t W = res_ty.bits;
+  uint32_t T = M * W;
+  if (T > MAX_SCALAR_BITS) {
+    unsupported(line, "vector splat result %s exceeds %d bits", ty_name(res_ty), MAX_SCALAR_BITS);
+  }
+  ty_t lane_ty = {TY_INT, 1, W, false};
+  if (M == 1) {
+    ins_t bc = {0};
+    bc.line = line;
+    bc.op = OP_BITCAST;
+    bc.dst = dst;
+    bc.src_ty = lane_ty;
+    bc.ty = res_ty;
+    bc.a = elem;
+    push_lowered(out, out_count, &bc);
+    return;
+  }
+  ty_t wide_ty = {TY_INT, 1, T, false};
+  const char *cur_reg = fmt_text("%%!%s_z_%d", prefix, id);
+  ins_t z = {0};
+  z.line = line;
+  z.op = OP_ZEXT;
+  z.dst = cur_reg;
+  z.src_ty = lane_ty;
+  z.ty = wide_ty;
+  z.a = elem;
+  push_lowered(out, out_count, &z);
+  uint32_t len = 1;
+  int step_idx = 0;
+  while (len < M) {
+    uint32_t step = len < (M - len) ? len : (M - len);
+    const char *sh_reg = fmt_text("%%!%s_sh_%d_%d", prefix, id, step_idx);
+    const char *or_reg = fmt_text("%%!%s_or_%d_%d", prefix, id, step_idx);
+    ins_t sh = {0};
+    sh.line = line;
+    sh.op = OP_SHL;
+    sh.dst = sh_reg;
+    sh.ty = wide_ty;
+    sh.a = make_reg_opnd(cur_reg);
+    sh.b = make_const_opnd(T, (u128)step * W);
+    ins_t oi = {0};
+    oi.line = line;
+    oi.op = OP_OR;
+    oi.dst = or_reg;
+    oi.ty = wide_ty;
+    oi.a = make_reg_opnd(cur_reg);
+    oi.b = make_reg_opnd(sh_reg);
+    push_lowered(out, out_count, &sh);
+    push_lowered(out, out_count, &oi);
+    cur_reg = or_reg;
+    len += step;
+    step_idx++;
+  }
+  ins_t bc = {0};
+  bc.line = line;
+  bc.op = OP_BITCAST;
+  bc.dst = dst;
+  bc.src_ty = wide_ty;
+  bc.ty = res_ty;
+  bc.a = make_reg_opnd(cur_reg);
+  push_lowered(out, out_count, &bc);
 }
 
 static void lower_ovf(fn_t *fn) {
@@ -2255,6 +2881,715 @@ static void lower_ovf(fn_t *fn) {
   fn->ins_count = out_count;
 }
 
+static void lower_ptestz(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_PTESTZ) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  ty_t v4i64 = {TY_VEC, 4, 64, false};
+  ty_t i64_ty = {TY_INT, 1, 64, false};
+  ty_t i1_ty = {TY_INT, 1, 1, false};
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op != OP_PTESTZ) {
+        push_lowered(out, &out_count, src);
+        continue;
+      }
+      int id = seq++;
+      const char *and_reg = fmt_text("%%!pt_and_%d", id);
+      const char *red_reg = fmt_text("%%!pt_red_%d", id);
+      const char *eq_reg = fmt_text("%%!pt_eq_%d", id);
+      ins_t ai = {0};
+      ai.line = src->line;
+      ai.op = OP_AND;
+      ai.dst = and_reg;
+      ai.ty = v4i64;
+      ai.a = src->a;
+      ai.b = src->b;
+      ai.arg_noundef[0] = src->arg_noundef[0];
+      ai.arg_noundef[1] = src->arg_noundef[1];
+      ins_t ri = {0};
+      ri.line = src->line;
+      ri.op = OP_REDUCE;
+      ri.dst = red_reg;
+      ri.reduce_op = 2; /* or */
+      ri.src_ty = v4i64;
+      ri.ty = i64_ty;
+      ri.a = make_reg_opnd(and_reg);
+      ins_t ci = {0};
+      ci.line = src->line;
+      ci.op = OP_ICMP;
+      ci.dst = eq_reg;
+      ci.pred = "eq";
+      ci.src_ty = i64_ty;
+      ci.ty = i1_ty;
+      ci.a = make_reg_opnd(red_reg);
+      ci.b = make_const_opnd(64, 0);
+      ins_t zi = {0};
+      zi.line = src->line;
+      zi.op = OP_ZEXT;
+      zi.dst = src->dst;
+      zi.src_ty = i1_ty;
+      zi.ty = src->ty;
+      zi.a = make_reg_opnd(eq_reg);
+      zi.result_range = src->result_range;
+      zi.result_noundef = src->result_noundef;
+      push_lowered(out, &out_count, &ai);
+      push_lowered(out, &out_count, &ri);
+      push_lowered(out, &out_count, &ci);
+      push_lowered(out, &out_count, &zi);
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
+typedef struct {
+  const ins_t *ins;
+  int block;
+  int pos;
+  int total_uses;
+  int splat_uses;
+  int unused_shuf_uses;
+} vec_ins_info_t;
+
+static int find_vec_ins(const vec_ins_info_t *defs, int count, const char *ref) {
+  if (ref == NULL) {
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    if (strcmp(defs[i].ins->dst, ref) == 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static bool vec_def_dominates(const vec_ins_info_t *def, int use_block, int use_pos) {
+  return (def->block == use_block && def->pos < use_pos) || (def->block == 0 && use_block != 0);
+}
+
+static void count_reg_use_in_vec(vec_ins_info_t *defs, int def_count, const char *ref) {
+  int idx = find_vec_ins(defs, def_count, ref);
+  if (idx >= 0) {
+    defs[idx].total_uses++;
+  }
+}
+
+static void lower_vec_ops(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_INSERTELEMENT || fn->ins[i].op == OP_SHUFFLEVECTOR) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  vec_ins_info_t *defs = arena_alloc(sizeof(vec_ins_info_t) * (size_t)fn->ins_count);
+  int def_count = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    for (int k = 0; k < fn->blocks[b].count; k++) {
+      const ins_t *ins = &fn->ins[fn->blocks[b].first + k];
+      if (ins->op == OP_INSERTELEMENT) {
+        defs[def_count].ins = ins;
+        defs[def_count].block = b;
+        defs[def_count].pos = k;
+        def_count++;
+      }
+    }
+  }
+  /* Count all uses of each insertelement result across the function. */
+  for (int b = 0; b < fn->block_count; b++) {
+    for (int k = 0; k < fn->blocks[b].count; k++) {
+      const ins_t *ins = &fn->ins[fn->blocks[b].first + k];
+      if (ins->op == OP_SHUFFLEVECTOR) {
+        uint32_t N = ins->src_ty.lanes;
+        bool pick_b = ins->vec_lane >= N;
+        uint32_t lane = pick_b ? ins->vec_lane - N : ins->vec_lane;
+        const char *chosen_ref = pick_b ? (ins->b_poison ? NULL : ins->b.ref) : (ins->a_poison ? NULL : ins->a.ref);
+        const char *other_ref = pick_b ? (ins->a_poison ? NULL : ins->a.ref) : (ins->b_poison ? NULL : ins->b.ref);
+        int ci = find_vec_ins(defs, def_count, chosen_ref);
+        if (ci >= 0) {
+          defs[ci].total_uses++;
+          if (vec_def_dominates(&defs[ci], b, k) && ty_eq(defs[ci].ins->ty, ins->src_ty) &&
+              defs[ci].ins->vec_lane == lane) {
+            defs[ci].splat_uses++;
+          }
+        }
+        int oi = find_vec_ins(defs, def_count, other_ref);
+        if (oi >= 0) {
+          defs[oi].total_uses++;
+          defs[oi].unused_shuf_uses++;
+        }
+      } else if (ins->op == OP_PHI) {
+        for (int j = 0; j < ins->incoming_count; j++) {
+          count_reg_use_in_vec(defs, def_count, ins->incoming[j].ref);
+        }
+      } else if (ins->op == OP_TBL) {
+        for (int j = 0; j < ins->tbl_count; j++) {
+          count_reg_use_in_vec(defs, def_count, ins->tbl[j].ref);
+        }
+        count_reg_use_in_vec(defs, def_count, ins->a.ref);
+      } else if (ins->op == OP_INSERTELEMENT) {
+        if (!ins->a_poison) {
+          count_reg_use_in_vec(defs, def_count, ins->a.ref);
+        }
+        count_reg_use_in_vec(defs, def_count, ins->b.ref);
+      } else {
+        count_reg_use_in_vec(defs, def_count, ins->a.ref);
+        count_reg_use_in_vec(defs, def_count, ins->b.ref);
+        count_reg_use_in_vec(defs, def_count, ins->c.ref);
+      }
+    }
+  }
+
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op == OP_INSERTELEMENT) {
+        int di = find_vec_ins(defs, def_count, src->dst);
+        bool only_splat = (defs[di].total_uses == defs[di].splat_uses + defs[di].unused_shuf_uses);
+        uint32_t N = src->ty.lanes;
+        uint32_t W = src->ty.bits;
+        if (only_splat && (defs[di].splat_uses > 0 || (src->a_poison && N >= 2 && defs[di].total_uses == 0))) {
+          /* Consumed exclusively by matching splat shufflevector (or dead poison insert). */
+          continue;
+        }
+        if (N == 1) {
+          ins_t bc = {0};
+          bc.line = src->line;
+          bc.op = OP_BITCAST;
+          bc.dst = src->dst;
+          bc.src_ty = src->src_ty;
+          bc.ty = src->ty;
+          bc.a = src->b;
+          push_lowered(out, &out_count, &bc);
+          continue;
+        }
+        if (src->a_poison) {
+          unsupported(src->line, "insertelement into poison/undef is only supported for splat shufflevector or 1-lane vectors");
+        }
+        uint32_t T = N * W;
+        if (T > MAX_SCALAR_BITS) {
+          unsupported(src->line, "insertelement on %s exceeds %d bits", ty_name(src->ty), MAX_SCALAR_BITS);
+        }
+        int id = seq++;
+        ty_t wide_ty = {TY_INT, 1, T, false};
+        const char *vi_reg = fmt_text("%%!vec_vi_%d", id);
+        const char *cl_reg = fmt_text("%%!vec_cl_%d", id);
+        const char *ez_reg = fmt_text("%%!vec_ez_%d", id);
+        const char *mg_reg = fmt_text("%%!vec_mg_%d", id);
+        ins_t b1 = {0};
+        b1.line = src->line; b1.op = OP_BITCAST; b1.dst = vi_reg; b1.src_ty = src->ty; b1.ty = wide_ty; b1.a = src->a;
+        u128 clear_mask = mask_bits(T) & ~(mask_bits(W) << (src->vec_lane * W));
+        ins_t an = {0};
+        an.line = src->line; an.op = OP_AND; an.dst = cl_reg; an.ty = wide_ty;
+        an.a = make_reg_opnd(vi_reg); an.b = make_const_opnd(T, clear_mask);
+        ins_t ez = {0};
+        ez.line = src->line; ez.op = OP_ZEXT; ez.dst = ez_reg; ez.src_ty = src->src_ty; ez.ty = wide_ty; ez.a = src->b;
+        push_lowered(out, &out_count, &b1);
+        push_lowered(out, &out_count, &an);
+        push_lowered(out, &out_count, &ez);
+        const char *ins_reg = ez_reg;
+        if (src->vec_lane > 0) {
+          const char *es_reg = fmt_text("%%!vec_es_%d", id);
+          ins_t sh = {0};
+          sh.line = src->line; sh.op = OP_SHL; sh.dst = es_reg; sh.ty = wide_ty;
+          sh.a = make_reg_opnd(ez_reg); sh.b = make_const_opnd(T, (u128)src->vec_lane * W);
+          push_lowered(out, &out_count, &sh);
+          ins_reg = es_reg;
+        }
+        ins_t oi = {0};
+        oi.line = src->line; oi.op = OP_OR; oi.dst = mg_reg; oi.ty = wide_ty;
+        oi.a = make_reg_opnd(cl_reg); oi.b = make_reg_opnd(ins_reg);
+        ins_t b2 = {0};
+        b2.line = src->line; b2.op = OP_BITCAST; b2.dst = src->dst; b2.src_ty = wide_ty; b2.ty = src->ty;
+        b2.a = make_reg_opnd(mg_reg);
+        push_lowered(out, &out_count, &oi);
+        push_lowered(out, &out_count, &b2);
+      } else if (src->op == OP_SHUFFLEVECTOR) {
+        uint32_t N = src->src_ty.lanes;
+        uint32_t W = src->src_ty.bits;
+        bool pick_b = src->vec_lane >= N;
+        uint32_t lane = pick_b ? src->vec_lane - N : src->vec_lane;
+        bool chosen_poison = pick_b ? src->b_poison : src->a_poison;
+        opnd_t chosen = pick_b ? src->b : src->a;
+        if (chosen_poison) {
+          unsupported(src->line, "shufflevector selects from a poison/undef operand");
+        }
+        int id = seq++;
+        int ci = find_vec_ins(defs, def_count, chosen.ref);
+        if (ci >= 0 && vec_def_dominates(&defs[ci], b, k) && ty_eq(defs[ci].ins->ty, src->src_ty) &&
+            defs[ci].ins->vec_lane == lane) {
+          emit_splat_lowered(out, &out_count, src->line, src->dst, src->ty, defs[ci].ins->b, "vec", id);
+          continue;
+        }
+        uint32_t ST = N * W;
+        if (ST > MAX_SCALAR_BITS) {
+          unsupported(src->line, "shufflevector source %s exceeds %d bits", ty_name(src->src_ty), MAX_SCALAR_BITS);
+        }
+        ty_t lane_ty = {TY_INT, 1, W, false};
+        const char *elt_reg = fmt_text("%%!vec_ex_%d", id);
+        if (N == 1) {
+          ins_t bc = {0};
+          bc.line = src->line; bc.op = OP_BITCAST; bc.dst = elt_reg; bc.src_ty = src->src_ty; bc.ty = lane_ty;
+          bc.a = chosen;
+          push_lowered(out, &out_count, &bc);
+        } else {
+          ty_t src_wide = {TY_INT, 1, ST, false};
+          const char *sv_reg = fmt_text("%%!vec_sv_%d", id);
+          ins_t b1 = {0};
+          b1.line = src->line; b1.op = OP_BITCAST; b1.dst = sv_reg; b1.src_ty = src->src_ty; b1.ty = src_wide;
+          b1.a = chosen;
+          push_lowered(out, &out_count, &b1);
+          const char *cur_sv = sv_reg;
+          if (lane > 0) {
+            const char *sr_reg = fmt_text("%%!vec_sr_%d", id);
+            ins_t lr = {0};
+            lr.line = src->line; lr.op = OP_LSHR; lr.dst = sr_reg; lr.ty = src_wide;
+            lr.a = make_reg_opnd(sv_reg); lr.b = make_const_opnd(ST, (u128)lane * W);
+            push_lowered(out, &out_count, &lr);
+            cur_sv = sr_reg;
+          }
+          ins_t tr = {0};
+          tr.line = src->line; tr.op = OP_TRUNC; tr.dst = elt_reg; tr.src_ty = src_wide; tr.ty = lane_ty;
+          tr.a = make_reg_opnd(cur_sv);
+          push_lowered(out, &out_count, &tr);
+        }
+        emit_splat_lowered(out, &out_count, src->line, src->dst, src->ty, make_reg_opnd(elt_reg), "vec", id);
+      } else {
+        push_lowered(out, &out_count, src);
+      }
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
+typedef struct {
+  const ins_t *gep;
+  const const_global_t *cg;
+  int block;
+  int pos;
+  int total_uses;
+  int load_uses;
+} cg_gep_info_t;
+
+static const const_global_t *find_const_global(const fn_t *fn, const char *name) {
+  for (int i = 0; i < fn->const_global_count; i++) {
+    if (strcmp(fn->const_globals[i].name, name) == 0) {
+      return fn->const_globals[i].ambiguous ? NULL : &fn->const_globals[i];
+    }
+  }
+  return NULL;
+}
+
+static int find_cg_gep(const cg_gep_info_t *geps, int count, const char *ref) {
+  if (ref == NULL) {
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    if (strcmp(geps[i].gep->dst, ref) == 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static void count_cg_gep_use(cg_gep_info_t *geps, int count, const char *ref) {
+  int idx = find_cg_gep(geps, count, ref);
+  if (idx >= 0) {
+    geps[idx].total_uses++;
+  }
+}
+
+static void emit_const_global_lookup(ins_t *out, int *out_count, int line, const char *dst,
+                                     const const_global_t *cg, bool is_var, ty_t idx_ty, opnd_t idx_opnd,
+                                     uint64_t const_off, int id) {
+  ty_t i8_ty = {TY_INT, 1, 8, false};
+  ty_t i64_ty = {TY_INT, 1, 64, false};
+  ty_t v8i8 = {TY_VEC, 8, 8, false};
+  if (!is_var) {
+    if (const_off >= cg->len) {
+      /* Out-of-bounds constant load: force UB via range [0, N) + noundef. */
+      const char *chk = fmt_text("%%!lut_oob_%d", id);
+      ins_t ob = {0};
+      ob.line = line; ob.op = OP_BITCAST; ob.dst = chk; ob.src_ty = i64_ty; ob.ty = i64_ty;
+      ob.a = make_const_opnd(64, (u128)const_off);
+      ob.result_range = (range_t){true, 64, 0, (u128)cg->len};
+      ob.result_noundef = true;
+      push_lowered(out, out_count, &ob);
+      ins_t rv = {0};
+      rv.line = line; rv.op = OP_BITCAST; rv.dst = dst; rv.src_ty = i8_ty; rv.ty = i8_ty;
+      rv.a = make_const_opnd(8, 0);
+      push_lowered(out, out_count, &rv);
+      return;
+    }
+    ins_t rv = {0};
+    rv.line = line; rv.op = OP_BITCAST; rv.dst = dst; rv.src_ty = i8_ty; rv.ty = i8_ty;
+    rv.a = make_const_opnd(8, cg->bytes[const_off]);
+    push_lowered(out, out_count, &rv);
+    return;
+  }
+  if (idx_ty.bits > 64) {
+    unsupported(line, "constant global array index wider than 64 bits is not supported");
+  }
+  /* Bounds check: LLVM sign-extends GEP index to 64 bits; must lie in [0, cg->len). */
+  const char *idx64 = fmt_text("%%!lut_i64_%d", id);
+  ins_t ic = {0};
+  ic.line = line;
+  ic.op = idx_ty.bits < 64 ? OP_SEXT : OP_BITCAST;
+  ic.dst = idx64;
+  ic.src_ty = idx_ty;
+  ic.ty = i64_ty;
+  ic.a = idx_opnd;
+  ic.result_range = (range_t){true, 64, 0, (u128)cg->len};
+  ic.result_noundef = true;
+  push_lowered(out, out_count, &ic);
+
+  /* Place low byte of idx64 into lane 0 of <8 x i8> for OP_TBL (tbl1..tbl4). */
+  const char *i8_reg = fmt_text("%%!lut_i8_%d", id);
+  const char *z64_reg = fmt_text("%%!lut_z64_%d", id);
+  const char *vidx_reg = fmt_text("%%!lut_vi_%d", id);
+  ins_t t1 = {0};
+  t1.line = line; t1.op = OP_TRUNC; t1.dst = i8_reg; t1.src_ty = i64_ty; t1.ty = i8_ty; t1.a = make_reg_opnd(idx64);
+  ins_t z1 = {0};
+  z1.line = line; z1.op = OP_ZEXT; z1.dst = z64_reg; z1.src_ty = i8_ty; z1.ty = i64_ty; z1.a = make_reg_opnd(i8_reg);
+  ins_t b1 = {0};
+  b1.line = line; b1.op = OP_BITCAST; b1.dst = vidx_reg; b1.src_ty = i64_ty; b1.ty = v8i8; b1.a = make_reg_opnd(z64_reg);
+  push_lowered(out, out_count, &t1);
+  push_lowered(out, out_count, &z1);
+  push_lowered(out, out_count, &b1);
+
+  uint32_t chunks = (cg->len + 63) / 64;
+  const char *acc_reg = NULL;
+  for (uint32_t c = 0; c < chunks; c++) {
+    uint32_t base = c * 64;
+    uint32_t rem = cg->len - base;
+    uint32_t chunk_bytes = rem < 64 ? rem : 64;
+    int ntables = (int)((chunk_bytes + 15) / 16);
+    const char *cur_vidx = vidx_reg;
+    if (c > 0) {
+      const char *sub_reg = fmt_text("%%!lut_sub_%d_%u", id, c);
+      ins_t sb = {0};
+      sb.line = line; sb.op = OP_SUB; sb.dst = sub_reg; sb.ty = v8i8;
+      sb.a = make_reg_opnd(vidx_reg);
+      sb.b = make_vec_splat_const_opnd(8, 8, (u128)base);
+      push_lowered(out, out_count, &sb);
+      cur_vidx = sub_reg;
+    }
+    const char *q_reg = fmt_text("%%!lut_q_%d_%u", id, c);
+    ins_t tb = {0};
+    tb.line = line;
+    tb.op = OP_TBL;
+    tb.dst = q_reg;
+    tb.ty = v8i8;
+    tb.tbl_count = ntables;
+    for (int t = 0; t < ntables; t++) {
+      u128 vals[16];
+      for (uint32_t j = 0; j < 16; j++) {
+        uint32_t pos = base + (uint32_t)t * 16 + j;
+        vals[j] = pos < cg->len ? (u128)cg->bytes[pos] : 0;
+      }
+      tb.tbl[t] = make_vec_const_opnd(16, 8, vals);
+    }
+    tb.a = make_reg_opnd(cur_vidx);
+    push_lowered(out, out_count, &tb);
+    if (acc_reg == NULL) {
+      acc_reg = q_reg;
+    } else {
+      const char *or_reg = fmt_text("%%!lut_or_%d_%u", id, c);
+      ins_t oi = {0};
+      oi.line = line; oi.op = OP_OR; oi.dst = or_reg; oi.ty = v8i8;
+      oi.a = make_reg_opnd(acc_reg); oi.b = make_reg_opnd(q_reg);
+      push_lowered(out, out_count, &oi);
+      acc_reg = or_reg;
+    }
+  }
+  const char *o64_reg = fmt_text("%%!lut_o64_%d", id);
+  ins_t b2 = {0};
+  b2.line = line; b2.op = OP_BITCAST; b2.dst = o64_reg; b2.src_ty = v8i8; b2.ty = i64_ty; b2.a = make_reg_opnd(acc_reg);
+  ins_t t2 = {0};
+  t2.line = line; t2.op = OP_TRUNC; t2.dst = dst; t2.src_ty = i64_ty; t2.ty = i8_ty; t2.a = make_reg_opnd(o64_reg);
+  push_lowered(out, out_count, &b2);
+  push_lowered(out, out_count, &t2);
+}
+
+static void lower_const_globals(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].global_name != NULL) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  cg_gep_info_t *geps = arena_alloc(sizeof(cg_gep_info_t) * (size_t)fn->ins_count);
+  int gep_count = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    for (int k = 0; k < fn->blocks[b].count; k++) {
+      const ins_t *ins = &fn->ins[fn->blocks[b].first + k];
+      if (ins->op == OP_GEP && ins->global_name != NULL) {
+        const const_global_t *cg = find_const_global(fn, ins->global_name);
+        if (cg == NULL) {
+          unsupported(ins->line, "global '%s' is not a supported constant [N x i8] array (1..%d bytes)",
+                      ins->global_name, MAX_CONST_GLOBAL_BYTES);
+        }
+        if (ins->global_gep_len != 0 && ins->global_gep_len != cg->len) {
+          unsupported(ins->line, "getelementptr array length %u does not match global '%s' length %u",
+                      ins->global_gep_len, ins->global_name, cg->len);
+        }
+        geps[gep_count].gep = ins;
+        geps[gep_count].cg = cg;
+        geps[gep_count].block = b;
+        geps[gep_count].pos = k;
+        gep_count++;
+      }
+    }
+  }
+  /* Count uses of each constant-global GEP register; only load i8 align 1 is allowed. */
+  for (int b = 0; b < fn->block_count; b++) {
+    for (int k = 0; k < fn->blocks[b].count; k++) {
+      const ins_t *ins = &fn->ins[fn->blocks[b].first + k];
+      if (ins->op == OP_LOAD && ins->global_name == NULL) {
+        int gi = find_cg_gep(geps, gep_count, ins->a.ref);
+        if (gi >= 0) {
+          geps[gi].total_uses++;
+          bool dom = (geps[gi].block == b && geps[gi].pos < k) || (geps[gi].block == 0 && b != 0);
+          if (dom && ins->ty.kind == TY_INT && ins->ty.bits == 8 && ins->load_lg == 0) {
+            geps[gi].load_uses++;
+          }
+        }
+      } else if (ins->op == OP_PHI) {
+        for (int j = 0; j < ins->incoming_count; j++) {
+          count_cg_gep_use(geps, gep_count, ins->incoming[j].ref);
+        }
+      } else if (ins->op == OP_TBL) {
+        for (int j = 0; j < ins->tbl_count; j++) {
+          count_cg_gep_use(geps, gep_count, ins->tbl[j].ref);
+        }
+        count_cg_gep_use(geps, gep_count, ins->a.ref);
+      } else {
+        count_cg_gep_use(geps, gep_count, ins->a.ref);
+        count_cg_gep_use(geps, gep_count, ins->b.ref);
+        count_cg_gep_use(geps, gep_count, ins->c.ref);
+      }
+    }
+  }
+  for (int i = 0; i < gep_count; i++) {
+    if (geps[i].total_uses != geps[i].load_uses) {
+      unsupported(geps[i].gep->line,
+                  "pointer to constant global '%s' may only be used by 'load i8, align 1'",
+                  geps[i].cg->name);
+    }
+  }
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op == OP_GEP && src->global_name != NULL) {
+        continue;
+      }
+      if (src->op == OP_LOAD && src->global_name != NULL) {
+        const const_global_t *cg = find_const_global(fn, src->global_name);
+        if (cg == NULL) {
+          unsupported(src->line, "global '%s' is not a supported constant [N x i8] array (1..%d bytes)",
+                      src->global_name, MAX_CONST_GLOBAL_BYTES);
+        }
+        if (src->ty.kind != TY_INT || src->ty.bits != 8 || src->load_lg != 0) {
+          unsupported(src->line, "load from constant global '%s' must be 'load i8, align 1'", cg->name);
+        }
+        opnd_t dummy = {0};
+        emit_const_global_lookup(out, &out_count, src->line, src->dst, cg, false, (ty_t){TY_INT, 1, 64, false}, dummy,
+                                 0, seq++);
+        continue;
+      }
+      if (src->op == OP_LOAD) {
+        int gi = find_cg_gep(geps, gep_count, src->a.ref);
+        if (gi >= 0) {
+          const ins_t *g = geps[gi].gep;
+          emit_const_global_lookup(out, &out_count, src->line, src->dst, geps[gi].cg, g->gep_var, g->src_ty, g->b,
+                                   g->gep_offset, seq++);
+          continue;
+        }
+      }
+      push_lowered(out, &out_count, src);
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
+static uint32_t offset_align_lg(uint32_t base_lg, uint32_t off) {
+  if (off == 0) {
+    return base_lg;
+  }
+  uint32_t ctz = 0;
+  while (((off >> ctz) & 1U) == 0 && ctz < base_lg) {
+    ctz++;
+  }
+  return ctz < base_lg ? ctz : base_lg;
+}
+
+static void lower_memset(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_MEMSET) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  int msw_seq = 0;
+  ty_t ptr_ty = {TY_PTR, 1, 0, false};
+  ty_t i8_ty = {TY_INT, 1, 8, false};
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op != OP_MEMSET) {
+        push_lowered(out, &out_count, src);
+        continue;
+      }
+      int id = seq++;
+      if (src->arg_noundef[1]) {
+        const char *nd_reg = fmt_text("%%!ms_nd_%d", id);
+        ins_t nd = {0};
+        nd.line = src->line;
+        nd.op = OP_BITCAST;
+        nd.dst = nd_reg;
+        nd.src_ty = i8_ty;
+        nd.ty = i8_ty;
+        nd.a = src->b;
+        nd.result_noundef = true;
+        push_lowered(out, &out_count, &nd);
+      }
+      uint32_t total = src->memset_len;
+      if (total == 0) {
+        if (src->arg_noundef[0] || src->load_lg > 0) {
+          unsupported(src->line, "zero-length memset with pointer noundef or alignment > 1 is not supported");
+        }
+        continue;
+      }
+      bool val_is_const = (src->b.ref == NULL);
+      u128 cbyte = val_is_const ? (src->b.lane_value[0] & 0xFFU) : 0;
+      const char *splat16_reg = NULL;
+      if (!val_is_const && total >= 16) {
+        splat16_reg = fmt_text("%%!ms_v16_%d", id);
+        ty_t v16i8 = {TY_VEC, 16, 8, false};
+        emit_splat_lowered(out, &out_count, src->line, splat16_reg, v16i8, src->b, "ms", id);
+      }
+      uint32_t off = 0;
+      int chunk_idx = 0;
+      while (off < total) {
+        uint32_t rem = total - off;
+        uint32_t sz = rem >= 16 ? 16 : rem >= 8 ? 8 : rem >= 4 ? 4 : rem >= 2 ? 2 : 1;
+        ty_t store_ty = (sz == 16) ? (ty_t){TY_VEC, 16, 8, false} : (ty_t){TY_INT, 1, sz * 8, false};
+        opnd_t val_opnd;
+        if (val_is_const) {
+          if (sz == 16) {
+            val_opnd = make_vec_splat_const_opnd(16, 8, cbyte);
+          } else {
+            u128 rep = 0;
+            for (uint32_t j = 0; j < sz; j++) {
+              rep |= cbyte << (j * 8);
+            }
+            val_opnd = make_const_opnd(sz * 8, rep);
+          }
+        } else if (sz == 16) {
+          val_opnd = make_reg_opnd(splat16_reg);
+        } else if (sz == 1) {
+          val_opnd = src->b;
+        } else {
+          const char *sv_reg = fmt_text("%%!ms_s%u_%d_%d", sz, id, chunk_idx);
+          const char *sc_reg = fmt_text("%%!ms_i%u_%d_%d", sz, id, chunk_idx);
+          ty_t v_sz = {TY_VEC, sz, 8, false};
+          emit_splat_lowered(out, &out_count, src->line, sv_reg, v_sz, src->b, "msw", msw_seq++);
+          ins_t bc = {0};
+          bc.line = src->line;
+          bc.op = OP_BITCAST;
+          bc.dst = sc_reg;
+          bc.src_ty = v_sz;
+          bc.ty = store_ty;
+          bc.a = make_reg_opnd(sv_reg);
+          push_lowered(out, &out_count, &bc);
+          val_opnd = make_reg_opnd(sc_reg);
+        }
+        opnd_t dst_ptr = src->a;
+        if (off > 0) {
+          const char *gep_reg = fmt_text("%%!ms_p_%d_%d", id, chunk_idx);
+          ins_t gp = {0};
+          gp.line = src->line;
+          gp.op = OP_GEP;
+          gp.dst = gep_reg;
+          gp.inbounds = true;
+          gp.ty = ptr_ty;
+          gp.a = src->a;
+          gp.gep_offset = off;
+          push_lowered(out, &out_count, &gp);
+          dst_ptr = make_reg_opnd(gep_reg);
+        }
+        ins_t st = {0};
+        st.line = src->line;
+        st.op = OP_STORE;
+        st.ty = store_ty;
+        st.a = val_opnd;
+        st.b = dst_ptr;
+        st.load_lg = offset_align_lg(src->load_lg, off);
+        st.is_tail_call = src->is_tail_call;
+        push_lowered(out, &out_count, &st);
+        off += sz;
+        chunk_idx++;
+      }
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
 static int slot_of(const fn_t *fn, const char *name) {
   if (name == NULL) {
     return 0;
@@ -2325,6 +3660,9 @@ static void resolve_slots(fn_t *fn) {
     ins_t *ins = &fn->ins[i];
     if (ins->op == OP_STORE && ins->slot1 == 0) {
       unsupported(ins->line, "a store into the input buffer is not supported (only into a local object)");
+    }
+    if (ins->op == OP_STORE && ins->slot1 > 0 && ins->is_tail_call) {
+      unsupported(ins->line, "tail call memset into a local alloca is undefined behaviour (not supported)");
     }
     if (ins->op == OP_LIFE) {
       const ins_t *obj = ins->slot1 > 0 ? &fn->ins[ins->slot1 - 1] : NULL;
@@ -3247,7 +4585,11 @@ static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reac
       break;
     case OP_OVF:
     case OP_EXTRACT:
-      unsupported(ins->line, "internal: unlowered with.overflow instruction");
+    case OP_INSERTELEMENT:
+    case OP_SHUFFLEVECTOR:
+    case OP_PTESTZ:
+    case OP_MEMSET:
+      unsupported(ins->line, "internal: unlowered instruction");
       break;
     case OP_BR:
     case OP_CONDBR:

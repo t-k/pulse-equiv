@@ -3,6 +3,14 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **Vector `insertelement` and `shufflevector` splat lowering**: supports NEON `vdupq_n_u8(runtime_scalar)` splat idioms (`insertelement <N x iW> poison|undef, iW %val, iK c` + uniform `shufflevector` with `zeroinitializer`, `splat (i32 c)`, or `<i32 c, ...>` masks), general constant-lane `insertelement` on non-poison bases (`<= 128` bits) or 1-lane vectors, and uniform-mask `shufflevector` splats from regular vectors on both SMT and F\* checked paths.
+- **AVX2 `@llvm.x86.avx.ptestz.256` and allowlisted ISA flags**: lowers `@llvm.x86.avx.ptestz.256(<4 x i64>, <4 x i64>) -> i32` to `and` + `llvm.vector.reduce.or.v4i64` + `icmp eq 0` + `zext` on both SMT and F\* checked paths; adds allowlisted `--isa <name>` to `scripts/emit-ir.sh` / `scripts/emit-fn-ir.sh` and `"isa": [...]` to `tools/pequiv-suite.py` builds (`avx2`, `avx`, `sse4.2`, `sse4.1`, `ssse3`, `bmi`, `bmi2`, `popcnt`, `crc32`, `pclmul`, `aes`, `sha2`).
+- **Constant global `[N x i8]` LUT GEP lookup**: parses top-level non-interposable (`private`/`internal`) `constant [N x i8]` arrays (`1..256` bytes, `c"..."` / `[i8 ...]` / `zeroinitializer`) and lowers `getelementptr [N x i8], ptr @lut, 0, idx` + `load i8, align 1` (and direct `load i8, ptr @lut, align 1`) with strict `[0, N)` bounds UB checks and `tbl1..tbl4` lookups on both SMT and F\* checked paths.
+- **Constant-length `@llvm.memset.p0.{i64,i32}` lowering**: expands non-volatile constant-length `memset` calls (`0..1024` bytes, constant or runtime byte value) into aligned `getelementptr` + `store` chunks targeting writable output buffers or local `alloca` objects on the F\* checked path, refusing write-forbidding call-site attributes, `tail call` into local `alloca`, and uncheckable zero-length `noundef`/aligned calls.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed

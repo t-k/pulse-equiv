@@ -22,8 +22,8 @@ Unlike hand-written SMT-LIB models that can drift from shipped C code, PulseEqui
 Download the tarball for your platform from [GitHub Releases](https://github.com/t-k/pulse-equiv/releases) (`linux-x86_64` or `macos-arm64`), verify `SHA256SUMS`, and extract:
 
 ```sh
-tar -xzf pulse-equiv-v0.3.1-macos-arm64.tar.gz
-./pulse-equiv-v0.3.1-macos-arm64/bin/pequiv --version
+tar -xzf pulse-equiv-v0.4.0-macos-arm64.tar.gz
+./pulse-equiv-v0.4.0-macos-arm64/bin/pequiv --version
 ```
 
 ### Build from Source
@@ -84,7 +84,7 @@ Certificates are completely untrusted: `tools/span-synth.py` only writes `--out`
 
 ### 4. Declarative CI Suite with Caching & PR Markdown Summary
 
-Run multiple C builds, source mutations, and `smt`/`checked`/`span` obligations from a JSON manifest:
+Run multiple C builds (including allowlisted `"isa"` targets such as `["avx2"]`), source mutations, and `smt`/`checked`/`span` obligations from a JSON manifest:
 
 ```sh
 python3 tools/pequiv-suite.py verification/pequiv.json \
@@ -123,9 +123,9 @@ python3 tools/pequiv-explain.py --a a.ll f --b b.ll f --profile-only
 PulseEquiv refuses unmodelled constructs rather than silently dropping semantics:
 
 - **Types**: `i1`..`i128`, IEEE 754 `double` (little-endian, unpadded), fixed integer vectors up to 64 lanes, `ptr`.
-- **Scalar & Vector Ops**: `add sub mul and or xor shl lshr ashr`, `udiv sdiv urem srem` (with zero-divisor and `INT_MIN / -1` UB), `icmp`, `fcmp` (all 16 IEEE 754 predicates; fast-math flags refused), `zext sext trunc bitcast`, `select`, `phi`, `freeze`, `br`, `switch`, `ret`.
-- **Memory & Objects**: `load`, `getelementptr` (constant and variable indices with `inbounds`/`nusw`/`nuw`), entry-block `alloca` up to 1024 bytes, `store`, `llvm.lifetime.{start,end}` (checked path), and writable output buffers (`--out-param`/`--out-bytes`/`--out-init`).
-- **Intrinsics**: `llvm.cttz`, `llvm.{umax,umin,smax,smin}`, `llvm.{uadd,usub,sadd,ssub}.sat`, `llvm.vector.reduce.*`, `llvm.{bswap,ctpop,abs,fshl,fshr,ucmp,scmp}`, `llvm.{u,s}{add,sub,mul}.with.overflow` + `extractvalue`, ARMv8/x86 CRC32/CRC32C, and NEON `tbl1`..`tbl4`.
+- **Scalar & Vector Ops**: `add sub mul and or xor shl lshr ashr`, `udiv sdiv urem srem` (with zero-divisor and `INT_MIN / -1` UB), `icmp`, `fcmp` (all 16 IEEE 754 predicates; fast-math flags refused), `zext sext trunc bitcast`, `insertelement` (constant lane / splat idioms up to 128 bits), `shufflevector` (uniform splat masks up to 128 bits), `select`, `phi`, `freeze`, `br`, `switch`, `ret`.
+- **Memory & Objects**: `load`, `getelementptr` (constant and variable indices with `inbounds`/`nusw`/`nuw`, plus `private`/`internal` `constant [N x i8]` lookup tables up to 256 bytes), entry-block `alloca` up to 1024 bytes, `store`, `llvm.memset.p0.{i64,i32}` (non-volatile constant length), `llvm.lifetime.{start,end}` (checked path), and writable output buffers (`--out-param`/`--out-bytes`/`--out-init`).
+- **Intrinsics**: `llvm.cttz`, `llvm.{umax,umin,smax,smin}`, `llvm.{uadd,usub,sadd,ssub}.sat`, `llvm.vector.reduce.*`, `llvm.{bswap,ctpop,abs,fshl,fshr,ucmp,scmp}`, `llvm.{u,s}{add,sub,mul}.with.overflow` + `extractvalue`, ARMv8/x86 CRC32/CRC32C, NEON `tbl1`..`tbl4`, and AVX2 `llvm.x86.avx.ptestz.256`.
 - **UB, Poison & Attributes**: tracks `nuw`, `nsw`, `exact`, `disjoint`, `nneg`, `samesign`, `range(...)`, `noundef` (`PEquiv.IR.INoundef`), refuses unmodelled `!tbaa` metadata (compile C with `-fno-strict-aliasing`; `scripts/emit-*.sh` do this automatically), and validates function/parameter/call-site attributes (`src/attributes.h`) including `memory(...)`, `readonly`, `writeonly`, and `initializes(...)`.
 
 ## Architecture & Trusted Computing Base (TCB)

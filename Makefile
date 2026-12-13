@@ -25,6 +25,10 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/suite.py
 	PEQUIV=build/pequiv python3 test/compare.py
 	PEQUIV=build/pequiv python3 test/fuel-refusal.py
+	PEQUIV=build/pequiv python3 test/vec-insert.py
+	PEQUIV=build/pequiv python3 test/avx2-ptestz.py
+	PEQUIV=build/pequiv python3 test/const-lut.py
+	PEQUIV=build/pequiv python3 test/memset.py
 	python3 test/span-scaffold.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
@@ -33,6 +37,10 @@ test: build/pequiv
 test-asan: build/pequiv-asan
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 test/run-tests.sh
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/attributes.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/vec-insert.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/avx2-ptestz.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/const-lut.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/memset.py
 
 # Emit fresh consumer IR under build/e2e without running Z3 checks.
 e2e-ir: build/pequiv

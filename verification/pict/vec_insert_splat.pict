@@ -1,0 +1,14 @@
+# Pairwise test matrix for insertelement and shufflevector splat lowering.
+KIND:        splat_poison, splat_undef, splat_reg, insert_const_base, insert_reg_base, insert_single_lane
+SHAPE:       v16i8, v8i16, v4i32, v2i64, v3i8, v1i8
+LANE:        first, mid, last
+MASK_SYNTAX: zeroinit, splat_lit, vec_lit, rhs_vec, na
+MODE:        smt, checked
+REL:         equal, mutated
+
+IF [KIND] = "insert_single_lane" THEN [SHAPE] = "v1i8" AND [LANE] = "first" AND [MASK_SYNTAX] = "na";
+IF [KIND] IN {"insert_const_base", "insert_reg_base"} THEN [SHAPE] <> "v1i8" AND [MASK_SYNTAX] = "na";
+IF [KIND] IN {"splat_poison", "splat_undef", "splat_reg"} THEN [MASK_SYNTAX] <> "na";
+IF [MASK_SYNTAX] = "zeroinit" THEN [LANE] = "first";
+IF [SHAPE] = "v1i8" THEN [LANE] = "first";
+IF [SHAPE] = "v2i64" THEN [LANE] <> "mid";

@@ -1,0 +1,9 @@
+# Pairwise test matrix for constant global array [N x i8] GEP lookup.
+INIT_KIND:  cstring, array_lit, zeroinit
+SIZE:       n4, n64, n100, n256
+INDEX_KIND: var_i8_zext64, var_i64_masked, const_idx, oob_var
+MODE:       smt, checked
+REL:        equal, mutated
+
+IF [INDEX_KIND] = "oob_var" THEN [REL] = "equal";
+IF [INDEX_KIND] = "var_i8_zext64" THEN [SIZE] = "n256";

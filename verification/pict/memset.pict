@@ -1,0 +1,9 @@
+# Pairwise test matrix for @llvm.memset.p0.{i64,i32} lowering (checked path).
+LEN:         len0, len1, len7, len16, len64
+VAL_KIND:    const_zero, const_nz, runtime_scalar
+ALIGN:       align1, align16
+TARGET_KIND: outbuf_poison, outbuf_zero, alloca_local
+REL:         equal, mutated
+
+IF [LEN] = "len0" THEN [REL] = "equal" AND [ALIGN] = "align1";
+IF [TARGET_KIND] = "outbuf_poison" THEN [LEN] = "len64";

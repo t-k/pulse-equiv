@@ -1,0 +1,6 @@
+INIT_KIND	SIZE	INDEX_KIND	MODE	REL
+cstring	n256	var_i8_zext64	checked	equal
+cstring	n256	var_i8_zext64	checked	mutated
+array_lit	n64	var_i64_masked	smt	equal
+cstring	n100	oob_var	checked	equal
+zeroinit	n4	const_idx	checked	equal
