@@ -20,7 +20,7 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
-          - os: macos-14
+          - os: macos-latest
             target: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

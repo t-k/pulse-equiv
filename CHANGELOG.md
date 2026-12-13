@@ -3,6 +3,14 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.1] - 2026-12-13
+
+### Changed
+- Rewrote `README.md` with self-contained quick-start examples, installation instructions, verdict tables, and TCB documentation for external users.
+
+### Fixed
+- Updated the macOS release runner in `.github/workflows/release.yml` from retired `macos-14` to `macos-latest` (Apple Silicon arm64).
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
