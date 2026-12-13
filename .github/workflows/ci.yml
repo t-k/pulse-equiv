@@ -27,14 +27,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm z3
 
+      - name: Fetch targeted-fuzzing (tf-cc)
+        run: |
+          git clone --depth 1 https://github.com/t-k/targeted-fuzzing.git "$RUNNER_TEMP/targeted-fuzzing"
+
       - name: Build and run core + ASan + oracle + fuzz smoke tests
         env:
           CC: /usr/bin/clang
-          FUZZ_CC: /usr/bin/clang
           FUZZ_SECONDS: "10"
         run: |
           make build/pequiv
           make test
           make test-asan
           make test-oracle
-          make test-fuzz-smoke
+          make FUZZ_CC="$RUNNER_TEMP/targeted-fuzzing/bin/tf-cc" test-fuzz-smoke

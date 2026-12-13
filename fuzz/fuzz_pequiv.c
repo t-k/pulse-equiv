@@ -1,7 +1,7 @@
-/* libFuzzer harness for PulseEquiv's C translator (parser, validator, attributes,
- * slot resolution, token emitter, F* emitter, and SMT emitter).
+/* Fuzz harness (libFuzzer / targeted-fuzzing drop-in compatible) for PulseEquiv's
+ * C translator (parser, validator, attributes, slot resolution, token, Fstar, and SMT emitters).
  *
- * Build via `make build/pequiv-fuzz` and run smoke via `make test-fuzz-smoke`.
+ * Build via `make build/pequiv-fuzz` (uses `tf-cc` when available) and run via `make test-fuzz-smoke`.
  */
 #define PEQUIV_FUZZ 1
 #include "../src/pequiv.c"

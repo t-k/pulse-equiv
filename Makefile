@@ -38,8 +38,8 @@ e2e-ir: build/pequiv
 	rm -rf build/e2e
 	E2E_EMIT_ONLY=1 PEQUIV=build/pequiv test/e2e-consumers.sh
 
-# libFuzzer + ASan + UBSan build (uses Homebrew LLVM clang on macOS when present).
-FUZZ_CC ?= $(shell for c in /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm/bin/clang; do [ -x "$$c" ] && echo "$$c" && exit 0; done; command -v clang)
+# Fuzz + ASan + UBSan build (prefers targeted-fuzzing `tf-cc`, falls back to libFuzzer clang).
+FUZZ_CC ?= $(shell if command -v tf-cc >/dev/null 2>&1; then command -v tf-cc; elif [ -x ../targeted-fuzzing/bin/tf-cc ]; then echo ../targeted-fuzzing/bin/tf-cc; else for c in /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm/bin/clang; do [ -x "$$c" ] && echo "$$c" && exit 0; done; command -v clang; fi)
 FUZZ_SDK ?= $(shell xcrun --show-sdk-path 2>/dev/null)
 FUZZ_SYSROOT := $(if $(FUZZ_SDK),-isysroot $(FUZZ_SDK),)
 FUZZ_CFLAGS = $(FUZZ_SYSROOT) -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-function -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
@@ -48,29 +48,13 @@ build/pequiv-fuzz: fuzz/fuzz_pequiv.c src/pequiv.c src/attributes.h
 	@mkdir -p build
 	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $<
 
-# Short libFuzzer smoke test seeded with all fixture .ll files.
+# Short fuzzing smoke test seeded with all fixture .ll files.
 FUZZ_SECONDS ?= 10
 test-fuzz-smoke: build/pequiv-fuzz
 	@corpus=$$(mktemp -d "$${TMPDIR:-/tmp}/pequiv-fuzz-corpus.XXXXXX"); \
 	  cp test/fixtures/*.ll "$$corpus/" || { rm -rf "$$corpus"; exit 1; }; \
 	  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 	    build/pequiv-fuzz "$$corpus" -max_total_time=$(FUZZ_SECONDS) -max_len=8192; \
-	  rc=$$?; rm -rf "$$corpus"; exit $$rc
-
-# Experimental targeted-fuzzing (../targeted-fuzzing) smoke test using Apple clang + libtf_fuzzer.a.
-TFUZZ_DIR ?= ../targeted-fuzzing
-TFUZZ_PLAT := $(shell uname -sm | tr ' ' -)
-TFUZZ_LIB ?= $(TFUZZ_DIR)/build/$(TFUZZ_PLAT)/libtf_fuzzer.a
-build/pequiv-tfuzz: fuzz/fuzz_pequiv.c src/pequiv.c src/attributes.h $(TFUZZ_LIB)
-	@mkdir -p build
-	$(CC) $(SAN_CFLAGS) -Wno-unused-function -fsanitize=fuzzer-no-link fuzz/fuzz_pequiv.c $(TFUZZ_LIB) -pthread -o $@
-
-.PHONY: test-tfuzz-smoke
-test-tfuzz-smoke: build/pequiv-tfuzz
-	@corpus=$$(mktemp -d "$${TMPDIR:-/tmp}/pequiv-tfuzz-corpus.XXXXXX"); \
-	  cp test/fixtures/*.ll "$$corpus/" || { rm -rf "$$corpus"; exit 1; }; \
-	  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-	    build/pequiv-tfuzz "$$corpus" -max_total_time=$(FUZZ_SECONDS) -max_len=8192; \
 	  rc=$$?; rm -rf "$$corpus"; exit $$rc
 
 # Independent-oracle cross-check (llvm-as + native clang execution) across test/cases.tsv.

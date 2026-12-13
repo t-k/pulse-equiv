@@ -144,7 +144,7 @@ make test-ovf         # llvm.{u,s}{add,sub,mul}.with.overflow + extractvalue (SM
 make test-span-synth  # Automatic 1-cut and 16-byte NEON SIMD 2-cut Span certificate synthesis
 make test-tcb         # TCB soundness hygiene + F* NBE fstar/tokens round-trip audit
 make test-oracle      # Independent llvm-as + native clang cross-check across test/cases.tsv
-make test-fuzz-smoke  # libFuzzer + ASan/UBSan smoke test (FUZZ_SECONDS=10)
+make test-fuzz-smoke  # targeted-fuzzing (`tf-cc`, fallback libFuzzer) + ASan/UBSan smoke test (FUZZ_SECONDS=10)
 ```
 
 ## License
