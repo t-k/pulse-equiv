@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for tools/pequiv-suite.py, covering verification/pict/suite.tsv and error paths."""
+"""Tests for tools/pequiv-suite.py, covering verification/pict/suite.tsv and review regressions."""
 import csv
 import json
 import os
@@ -25,28 +25,34 @@ def main() -> int:
     has_checked = os.path.isfile(PAIR_CHECKER)
 
     with tempfile.TemporaryDirectory(prefix="pequiv-suite-test-") as tmp:
-        hdr = os.path.join(tmp, "kern.h")
-        with open(hdr, "w") as f:
+        os.makedirs(os.path.join(tmp, "sub"), exist_ok=True)
+        with open(os.path.join(tmp, "dep.h"), "w") as f:
+            f.write("#define DEP_XOR 0U\n")
+        with open(os.path.join(tmp, "sub", "helper.h"), "w") as f:
+            f.write("static inline uint8_t helper_xor(uint8_t x) { return (uint8_t)(x ^ 0U); }\n")
+        with open(os.path.join(tmp, "kern.h"), "w") as f:
             f.write(
-                "#include <stdint.h>\n"
-                "#include <stddef.h>\n"
+                '#include <stdint.h>\n'
+                '#include <stddef.h>\n'
+                '#include "dep.h"\n'
+                '#include "sub/helper.h"\n'
                 "static inline size_t test_scan(const uint8_t *p) {\n"
                 "#ifdef USE_ALT\n"
-                "  return (size_t)(p[0] ^ 0U);\n"
+                "  return (size_t)(helper_xor(p[0]) ^ DEP_XOR);\n"
                 "#else\n"
                 "  return (size_t)p[0];\n"
                 "#endif\n"
                 "}\n"
             )
-        src = os.path.join(tmp, "fn.c")
-        with open(src, "w") as f:
+        with open(os.path.join(tmp, "fn.c"), "w") as f:
             f.write(
-                "#include <stdint.h>\n"
+                '#include <stdint.h>\n'
+                '#include "dep.h"\n'
                 "uint8_t impl_fn(const uint8_t *p) { return p[0]; }\n"
-                "uint8_t spec_fn(const uint8_t *p) { return (uint8_t)(p[0] ^ 0U); }\n"
+                "uint8_t spec_fn(const uint8_t *p) { return (uint8_t)(p[0] ^ DEP_XOR); }\n"
             )
 
-        # 1. PICT matrix (9 rows)
+        # 1. PICT matrix (9 rows) with strict assertions on verdict, exit_code, error, summary
         with open(PICT_TSV) as f:
             rows = list(csv.DictReader(f, delimiter="\t"))
 
@@ -70,7 +76,7 @@ def main() -> int:
                 }
                 fn_a = fn_b = "pequiv_entry"
                 if mut_kind == "valid":
-                    build_b["mutate"] = {"find": "p[0] ^ 0U", "replace": "p[0] ^ 1U"}
+                    build_b["mutate"] = {"find": "helper_xor(p[0]) ^ DEP_XOR", "replace": "helper_xor(p[0]) ^ 1U"}
                 elif mut_kind == "noop":
                     build_b["mutate"] = {"find": "NON_EXISTENT_TOKEN", "replace": "X"}
             else:
@@ -78,7 +84,7 @@ def main() -> int:
                 build_b = {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}
                 fn_a, fn_b = "impl_fn", "spec_fn"
                 if mut_kind == "valid":
-                    build_b["mutate"] = {"find": "p[0] ^ 0U", "replace": "p[0] ^ 1U"}
+                    build_b["mutate"] = {"find": "p[0] ^ DEP_XOR", "replace": "p[0] ^ 1U"}
                 elif mut_kind == "noop":
                     build_b["mutate"] = {"find": "NON_EXISTENT_TOKEN", "replace": "X"}
 
@@ -112,39 +118,117 @@ def main() -> int:
             r = run_suite([mpath, "--report", rpath, "--quiet"])
             want_rc = 0 if outcome == "match" else 1
             rep = json.loads(open(rpath).read())
-            if r.returncode == want_rc and rep["ok"] == (want_rc == 0):
+            ok = r.returncode == want_rc and rep["ok"] == (want_rc == 0)
+            if mut_kind == "noop":
+                ok = ok and rep["error"] is not None and rep["summary"]["not_run"] == 1
+            else:
+                ok = (
+                    ok
+                    and rep["error"] is None
+                    and rep["summary"]["executed"] == 1
+                    and rep["checks"][0]["verdict"] == actual_v
+                    and rep["checks"][0]["exit_code"] == (0 if actual_v == equal_v else 1)
+                )
+            if ok:
                 passed += 1
             else:
                 print(
                     f"FAIL pict[{idx}] ({mode},{bkind},{mut_kind},{outcome}): "
-                    f"want rc={want_rc}, got rc={r.returncode} ok={rep['ok']} err={r.stderr.strip()}"
+                    f"want rc={want_rc}, got rc={r.returncode} rep={rep}"
                 )
                 fails += 1
 
-        # 2. Empty checks must fail (exit 1)
-        m_empty = os.path.join(tmp, "empty.json")
-        with open(m_empty, "w") as f:
-            json.dump({"schema_version": 1, "builds": {}, "checks": []}, f)
-        r = run_suite([m_empty])
-        if r.returncode == 1:
-            passed += 1
-        else:
-            print(f"FAIL empty checks: expected rc=1, got {r.returncode}")
-            fails += 1
+        # 2. Sibling & subdir quoted-include mutations actually change compiled IR and verdict
+        for mut_file, find, rep_txt, tag in [
+            ("dep.h", "DEP_XOR 0U", "DEP_XOR 1U", "sibling-dep"),
+            ("sub/helper.h", "x ^ 0U", "x ^ 1U", "subdir-helper"),
+        ]:
+            m_inc = os.path.join(tmp, f"m_{tag}.json")
+            with open(m_inc, "w") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "suite": tag,
+                        "base_dir": ".",
+                        "builds": {
+                            "orig": {"kind": "header", "header": "kern.h", "fn": "test_scan", "target": "arm64-apple-macos14"},
+                            "mut": {
+                                "kind": "header",
+                                "header": "kern.h",
+                                "fn": "test_scan",
+                                "target": "arm64-apple-macos14",
+                                "defines": ["USE_ALT"],
+                                "mutate": {"file": mut_file, "find": find, "replace": rep_txt},
+                            },
+                        },
+                        "checks": [
+                            {
+                                "name": tag,
+                                "mode": "smt",
+                                "a": {"build": "orig"},
+                                "b": {"build": "mut"},
+                                "bytes": 1,
+                                "expect": "NotEqual",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            r = run_suite([m_inc, "--quiet"])
+            if r.returncode == 0:
+                passed += 1
+            else:
+                print(f"FAIL {tag}: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+                fails += 1
 
-        # 3. Unknown build reference must fail (exit 1)
-        m_unk = os.path.join(tmp, "unk.json")
-        with open(m_unk, "w") as f:
+        # 3. Empty expect / empty expect_prefix must fail
+        m_empty_exp = os.path.join(tmp, "m_empty_exp.json")
+        r_empty_exp = os.path.join(tmp, "r_empty_exp.json")
+        with open(m_empty_exp, "w") as f:
             json.dump(
                 {
                     "schema_version": 1,
-                    "builds": {},
+                    "base_dir": ".",
+                    "builds": {"a": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}},
                     "checks": [
                         {
-                            "name": "badref",
+                            "name": "empty-expect",
                             "mode": "smt",
-                            "a": {"build": "missing"},
-                            "b": {"build": "missing"},
+                            "a": {"build": "a", "fn": "impl_fn"},
+                            "b": {"build": "a", "fn": "spec_fn"},
+                            "bytes": 1,
+                            "expect": "",
+                            "expect_prefix": True,
+                        }
+                    ],
+                },
+                f,
+            )
+        r = run_suite([m_empty_exp, "--report", r_empty_exp, "--quiet"])
+        rep = json.loads(open(r_empty_exp).read())
+        if r.returncode == 1 and rep["ok"] is False and rep["summary"]["failed"] == 1:
+            passed += 1
+        else:
+            print(f"FAIL empty expect: rc={r.returncode} rep={rep}")
+            fails += 1
+
+        # 4. Path-traversal build name cannot write outside scratch dir; extra_flags is rejected
+        escaped_path = os.path.join(tmp, "escaped.ll")
+        m_trav = os.path.join(tmp, "m_trav.json")
+        with open(m_trav, "w") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "base_dir": ".",
+                    "builds": {
+                        "../escaped": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"},
+                    },
+                    "checks": [
+                        {
+                            "name": "trav",
+                            "mode": "smt",
+                            "a": {"build": "../escaped", "fn": "impl_fn"},
+                            "b": {"build": "../escaped", "fn": "spec_fn"},
                             "bytes": 1,
                             "expect": "OracleEqual",
                         }
@@ -152,12 +236,69 @@ def main() -> int:
                 },
                 f,
             )
-        r = run_suite([m_unk])
-        if r.returncode == 1:
+        r = run_suite([m_trav, "--quiet"])
+        if r.returncode == 0 and not os.path.exists(escaped_path):
             passed += 1
         else:
-            print(f"FAIL unknown build: expected rc=1, got {r.returncode}")
+            print(f"FAIL traversal safety: rc={r.returncode} escaped_exists={os.path.exists(escaped_path)}")
             fails += 1
+
+        m_ef = os.path.join(tmp, "m_ef.json")
+        with open(m_ef, "w") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "base_dir": ".",
+                    "builds": {
+                        "a": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14", "extra_flags": ["-o", escaped_path]},
+                    },
+                    "checks": [
+                        {
+                            "name": "ef",
+                            "mode": "smt",
+                            "a": {"build": "a", "fn": "impl_fn"},
+                            "b": {"build": "a", "fn": "spec_fn"},
+                            "bytes": 1,
+                            "expect": "OracleEqual",
+                        }
+                    ],
+                },
+                f,
+            )
+        r = run_suite([m_ef, "--quiet"])
+        if r.returncode == 1 and not os.path.exists(escaped_path):
+            passed += 1
+        else:
+            print(f"FAIL extra_flags reject: rc={r.returncode}")
+            fails += 1
+
+        # 5. Stale ok=true report is overwritten atomically on empty checks / unknown build
+        stale_report = os.path.join(tmp, "stale.json")
+        for bad_manifest, label in [
+            ({"schema_version": 1, "builds": {}, "checks": []}, "empty-checks"),
+            (
+                {
+                    "schema_version": 1,
+                    "builds": {},
+                    "checks": [
+                        {"name": "badref", "mode": "smt", "a": {"build": "missing"}, "b": {"build": "missing"}, "bytes": 1, "expect": "OracleEqual"}
+                    ],
+                },
+                "unknown-build",
+            ),
+        ]:
+            with open(stale_report, "w") as f:
+                json.dump({"ok": True}, f)
+            mp = os.path.join(tmp, f"{label}.json")
+            with open(mp, "w") as f:
+                json.dump(bad_manifest, f)
+            r = run_suite([mp, "--report", stale_report, "--quiet"])
+            rep = json.loads(open(stale_report).read())
+            if r.returncode == 1 and rep["ok"] is False and rep["error"] is not None:
+                passed += 1
+            else:
+                print(f"FAIL {label} stale overwrite: rc={r.returncode} rep={rep}")
+                fails += 1
 
     print(f"suite: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
