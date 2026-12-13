@@ -52,9 +52,11 @@ The contract is: the single pointer parameter addresses `--bytes N` readable, in
 ## Tests
 
 ```sh
-make test            # 139 hand-written cases + 48 pairs generated from a PICT table
+make test            # hand-written cases, PICT pairs, attributes, and companion tool suites
 make test-asan       # the same under ASan + UBSan
 make test-consumers  # real kernels from ../pulsetok, ../fireemu-fstar and ../pulsec, plus header mutations
+make test-fuzz-smoke # 10s libFuzzer + ASan + UBSan smoke over src/pequiv.c seeded with test/fixtures/*.ll
+make test-oracle     # independent llvm-as + native clang cross-check across test/cases.tsv
 ```
 
 ## F* core

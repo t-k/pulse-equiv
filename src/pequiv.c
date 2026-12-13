@@ -22,6 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef PEQUIV_FUZZ
+#include <setjmp.h>
+static jmp_buf g_fuzz_jmp;
+#endif
 
 /* Constants of up to 128 bits (clang's __int128 extension). */
 typedef unsigned __int128 u128;
@@ -62,7 +66,11 @@ static void arena_release(void) {
 
 static void fail_exit(void) {
   arena_release();
+#ifdef PEQUIV_FUZZ
+  longjmp(g_fuzz_jmp, 1);
+#else
   exit(2);
+#endif
 }
 
 static void *arena_alloc(size_t size) {
@@ -94,12 +102,17 @@ static char *arena_strndup(const char *text, size_t len) {
 static const char *g_file = "";
 
 static void unsupported(int line, const char *fmt, ...) {
+#ifdef PEQUIV_FUZZ
+  (void)line;
+  (void)fmt;
+#else
   va_list args;
   fprintf(stderr, "unsupported: %s:%d: ", g_file, line);
   va_start(args, fmt);
   vfprintf(stderr, fmt, args);
   va_end(args);
   fputc('\n', stderr);
+#endif
   fail_exit();
 }
 
@@ -348,18 +361,7 @@ static bool is_word_char(char ch) {
          ch == '_' || ch == '$' || ch == '-';
 }
 
-static char *read_file(const char *path, size_t *out_len) {
-  FILE *fp = fopen(path, "rb");
-  if (fp == NULL) {
-    unsupported(0, "cannot open file");
-  }
-  char *text = arena_alloc(MAX_FILE_BYTES + 1);
-  size_t len = fread(text, 1, MAX_FILE_BYTES + 1, fp);
-  bool read_error = ferror(fp) != 0;
-  fclose(fp);
-  if (read_error) {
-    unsupported(0, "cannot read file");
-  }
+static void check_input_bytes(const char *text, size_t len) {
   if (len > MAX_FILE_BYTES) {
     unsupported(0, "file is larger than %d bytes", MAX_FILE_BYTES);
   }
@@ -372,6 +374,21 @@ static char *read_file(const char *path, size_t *out_len) {
       unsupported(line, "control character 0x%02x in input", ch);
     }
   }
+}
+
+static char *read_file(const char *path, size_t *out_len) {
+  FILE *fp = fopen(path, "rb");
+  if (fp == NULL) {
+    unsupported(0, "cannot open file");
+  }
+  char *text = arena_alloc(MAX_FILE_BYTES + 1);
+  size_t len = fread(text, 1, MAX_FILE_BYTES + 1, fp);
+  bool read_error = ferror(fp) != 0;
+  fclose(fp);
+  if (read_error) {
+    unsupported(0, "cannot read file");
+  }
+  check_input_bytes(text, len);
   *out_len = len;
   return text;
 }
@@ -1644,10 +1661,9 @@ static void check_layout(const char *quoted, int line) {
   }
 }
 
-static fn_t *parse_module(const char *path, const char *fn_name) {
+static fn_t *parse_module_text(const char *path, const char *text, size_t len, const char *fn_name) {
   g_file = path;
-  size_t len = 0;
-  char *text = read_file(path, &len);
+  check_input_bytes(text, len);
   fn_t *fn = arena_alloc(sizeof(fn_t));
   fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
   fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
@@ -1784,6 +1800,13 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
   resolve_slots(fn);
   validate_fn_attr_groups(&attr_table, fn);
   return fn;
+}
+
+static fn_t *parse_module(const char *path, const char *fn_name) {
+  g_file = path;
+  size_t len = 0;
+  char *text = read_file(path, &len);
+  return parse_module_text(path, text, len, fn_name);
 }
 
 /* ---------- local objects ----------
@@ -3524,6 +3547,7 @@ static uint32_t parse_cli_number(const char *text, uint32_t lo, uint32_t hi, con
   return (uint32_t)strtoul(text, NULL, 10);
 }
 
+#ifndef PEQUIV_FUZZ
 int main(int argc, char **argv) {
   const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
   uint32_t bytes = 0;
@@ -3594,3 +3618,4 @@ int main(int argc, char **argv) {
   }
   return write_out(&out);
 }
+#endif /* PEQUIV_FUZZ */

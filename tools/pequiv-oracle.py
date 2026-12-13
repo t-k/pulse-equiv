@@ -131,20 +131,29 @@ def run_native_compare(file_a: str, fn_a: str, file_b: str, fn_b: str, nbytes: i
     mask = (1 << bits_a) - 1
 
     with tempfile.TemporaryDirectory(prefix="pequiv-oracle-") as tmp:
-        # Mark all functions internal except the target function renamed to oracle_fn_{a,b}
-        # so two copies of the same module never collide at link time.
+        # Keep only the target function definition (renamed to oracle_fn_{a,b}) plus
+        # module-level target/declare/attributes lines, dropping unrelated definitions
+        # that could collide or fail codegen under -O0.
         def prepare_module(src_path: str, orig_fn: str, new_fn: str, dst_path: str):
             with open(src_path) as f:
                 lines = f.readlines()
             out_lines = []
+            skip_body = False
             for line in lines:
-                if line.lstrip().startswith("define "):
+                stripped = line.lstrip()
+                if skip_body:
+                    if stripped.startswith("}"):
+                        skip_body = False
+                    continue
+                if stripped.startswith("define "):
                     if f"@{orig_fn}(" in line:
                         line = re.sub(r"\bdefine\s+(?:internal|private)\b", "define", line)
                         line = re.sub(r"@" + re.escape(orig_fn) + r"\(", f"@{new_fn}(", line, count=1)
+                        out_lines.append(line)
                     else:
-                        if not re.search(r"\bdefine\s+(?:internal|private)\b", line):
-                            line = re.sub(r"\bdefine\b", "define internal", line, count=1)
+                        if "}" not in line:
+                            skip_body = True
+                    continue
                 out_lines.append(line)
             with open(dst_path, "w") as f:
                 f.writelines(out_lines)

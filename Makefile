@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir clean
+.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle clean
 
 all: build/pequiv
 
@@ -37,6 +37,29 @@ test-asan: build/pequiv-asan
 e2e-ir: build/pequiv
 	rm -rf build/e2e
 	E2E_EMIT_ONLY=1 PEQUIV=build/pequiv test/e2e-consumers.sh
+
+# libFuzzer + ASan + UBSan build (uses Homebrew LLVM clang on macOS when present).
+FUZZ_CC ?= $(shell for c in /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm/bin/clang clang; do [ -x "$$c" ] && echo "$$c" && break; done)
+FUZZ_SDK ?= $(shell xcrun --show-sdk-path 2>/dev/null)
+FUZZ_SYSROOT := $(if $(FUZZ_SDK),-isysroot $(FUZZ_SDK),)
+FUZZ_CFLAGS = $(FUZZ_SYSROOT) -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -Wno-unused-function -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
+
+build/pequiv-fuzz: fuzz/fuzz_pequiv.c src/pequiv.c src/attributes.h
+	@mkdir -p build
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $<
+
+# Short libFuzzer smoke test seeded with all fixture .ll files.
+FUZZ_SECONDS ?= 10
+test-fuzz-smoke: build/pequiv-fuzz
+	@corpus=$$(mktemp -d "$${TMPDIR:-/tmp}/pequiv-fuzz-corpus.XXXXXX"); \
+	  cp test/fixtures/*.ll "$$corpus/"; \
+	  ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+	    build/pequiv-fuzz "$$corpus" -max_total_time=$(FUZZ_SECONDS) -max_len=8192; \
+	  rc=$$?; rm -rf "$$corpus"; exit $$rc
+
+# Independent-oracle cross-check (llvm-as + native clang execution) across test/cases.tsv.
+test-oracle: build/pequiv
+	PEQUIV=build/pequiv python3 test/oracle-corpus.py
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).
 test-consumers: build/pequiv
