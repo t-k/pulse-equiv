@@ -3,27 +3,33 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers clean
+.PHONY: all test test-asan test-consumers e2e-ir clean
 
 all: build/pequiv
 
-build/pequiv: src/pequiv.c
+build/pequiv: src/pequiv.c src/attributes.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $<
 
-build/pequiv-asan: src/pequiv.c
+build/pequiv-asan: src/pequiv.c src/attributes.h
 	@mkdir -p build
 	$(CC) $(SAN_CFLAGS) -o $@ $<
 
 # Hand-written cases plus the PICT-generated operator pairs.
 test: build/pequiv
 	PEQUIV=build/pequiv test/run-tests.sh
+	PEQUIV=build/pequiv python3 test/attributes.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
 
 # The same suite against the ASan+UBSan build.
 test-asan: build/pequiv-asan
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 test/run-tests.sh
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/attributes.py
+
+# Emit fresh consumer IR under build/e2e without running Z3 checks.
+e2e-ir: build/pequiv
+	E2E_EMIT_ONLY=1 PEQUIV=build/pequiv test/e2e-consumers.sh
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).
 test-consumers: build/pequiv
@@ -99,9 +105,9 @@ build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 test-decode: build/pequiv verify-fstar
 	DECODE_MIN_FUNCTIONS=600 python3 test/decode-check.py
 
-# The verified path on the consumer kernels (needs build/e2e and verify-fstar).
+# The verified path on the consumer kernels (regenerates build/e2e first).
 .PHONY: test-e2e-checked
-test-e2e-checked: build/pequiv build/pair-checker
+test-e2e-checked: build/pequiv build/pair-checker e2e-ir
 	test/e2e-checked.sh
 
 # Span mode (every buffer length) on pulsetok's span_is_pure_ascii, with

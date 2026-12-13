@@ -81,6 +81,9 @@ type instr =
      lanes of a outside r are poison. The translator writes it right after the call, with the
      call's register as both dst and a. *)
   | IRange : dst:nat -> t:ty -> a:operand -> r:range -> instr
+  (* The noundef attribute on a call argument or result: undefined behaviour if any lane of a
+     is poison; otherwise leaves the environment unchanged. *)
+  | INoundef : t:ty -> a:operand -> instr
   (* NEON TBL (llvm.aarch64.neon.tbl1 .. tbl4): the tables are <16 x i8> vectors, read as one
      table of 16 bytes each; each lane of idx, of type t (<8 x i8> or <16 x i8>), selects a byte
      of it, or 0 past its end. *)

@@ -267,6 +267,31 @@ let scmp_ptr_ok (asg:assignment) (m:S.memory) (sz:list lit) (c:circuit) (p:pred)
   ext_sc asg c1 c6 1 r
 #pop-options
 
+let rec snoundef_lanes (c:circuit) (xs:list sscalar) : circuit & lit =
+  match xs with
+  | [] -> (c, LConst true)
+  | x :: tl ->
+    let (c1, g1) = snoundef_lanes c tl in
+    mk_and c1 (lnot x.poison) g1
+
+let rec snoundef_lanes_ok (asg:assignment) (c:circuit) (xs:list sscalar)
+  : Lemma (requires scs_ok c xs)
+          (ensures (let (c', g) = snoundef_lanes c xs in
+                    ext c c' /\ wf c' g /\
+                    lval asg c' g == List.Tot.for_all Some? (scs_val asg c xs)))
+          (decreases xs) =
+  match xs with
+  | [] -> ()
+  | x :: tl ->
+    snoundef_lanes_ok asg c tl;
+    let (c1, g1) = snoundef_lanes c tl in
+    ext_wf c c1 x.poison;
+    ext_lval asg c c1 x.poison;
+    lnot_ok asg c1 x.poison;
+    mk_and_ok asg c1 (lnot x.poison) g1;
+    let (c2, _) = mk_and c1 (lnot x.poison) g1 in
+    ext_trans c c1 c2
+
 let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sres =
   match i with
   | IBin dst op fl t a b ->
@@ -346,6 +371,14 @@ let sexec_instr (sz:list lit) (c:circuit) (e:senv) (k:nat) (i:instr) : option sr
        else
          let (c', rs) = smap1 (srange r) c (slanes va) in
          bind_result c' e k dst (srebuild t rs)
+     | None -> None)
+  | INoundef t a ->
+    (match seval_operand e t a with
+     | Some va ->
+       if t = TPtr then None
+       else
+         let (c', g) = snoundef_lanes c (slanes va) in
+         Some (SOk c' e k g)
      | None -> None)
   | ITbl dst t ts idx ->
     if not (S.tbl_shape_ok t (length ts)) then None
@@ -529,6 +562,27 @@ let sexec_range_some (sz:list lit) (c:circuit) (e:senv) (k:nat) (dst:nat) (t:ty)
   smap1_ok asg w w (srange r) (S.range_scalar w r) c (slanes va);
   let (c', rs) = smap1 (srange r) c (slanes va) in
   srebuild_ok asg c' t w rs
+
+let sexec_noundef_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
+                     (t:ty) (a:operand)
+  : Lemma (requires senv_ok c e)
+          (ensures sres_spec asg m orc c e k (INoundef t a)
+                             (sexec_instr sz c e k (INoundef t a))) =
+  seval_operand_ok asg c e t a;
+  match seval_operand e t a with
+  | Some va ->
+    if t = TPtr then ()
+    else begin
+      slanes_ok asg c t va;
+      snoundef_lanes_ok asg c (slanes va);
+      let (c', _) = snoundef_lanes c (slanes va) in
+      ext_senv asg c c' e
+    end
+  | None -> ()
+
+let sexec_noundef_some (sz:list lit) (c:circuit) (e:senv) (k:nat) (t:ty) (a:operand)
+  : Lemma (requires senv_ok c e /\ Some? (seval_operand e t a) /\ t <> TPtr)
+          (ensures Some? (sexec_instr sz c e k (INoundef t a))) = ()
 
 let sexec_tbl_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c:circuit) (e:senv) (k:nat)
                  (dst:nat) (t:ty) (ts:list operand) (idx:operand)
@@ -744,6 +798,7 @@ let sexec_instr_ok (asg:assignment) (m:S.memory) (orc:S.oracle) (sz:list lit) (c
   | IGepV dst inbounds nuw p it idx -> sexec_gepv_ok asg m orc sz c e k dst inbounds nuw p it idx
   | ICttz dst t a zip ar rr -> sexec_cttz_ok asg m orc sz c e k dst t a zip ar rr
   | IRange dst t a r -> sexec_range_ok asg m orc sz c e k dst t a r
+  | INoundef t a -> sexec_noundef_ok asg m orc sz c e k t a
   | ITbl dst t ts idx -> sexec_tbl_ok asg m orc sz c e k dst t ts idx
   | IReduce dst op t a -> sexec_reduce_ok asg m orc sz c e k dst op t a
   | IUn dst op t a -> sexec_un_ok asg m orc sz c e k dst op t a

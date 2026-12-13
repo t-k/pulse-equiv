@@ -77,6 +77,8 @@ let exec_instr_mono (m:memory) (orc:oracle) (e' e:env) (k:nat) (i:instr)
   | IRange dst t a _ ->
     eval_mono e' e t a;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())
+  | INoundef t a ->
+    eval_mono e' e t a
   | IFreeze dst t a ->
     eval_mono e' e t a;
     (match exec_instr m orc e' k i with | Ok ((_, r) :: _, _) -> sub_cons e' e dst r | _ -> ())

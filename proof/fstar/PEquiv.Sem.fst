@@ -598,6 +598,10 @@ let exec_instr (m:memory) (orc:oracle) (e:env) (k:nat) (i:instr) : res (env & na
     let? (w, xs) = lanes_res t va in
     let? v = rebuild t (map (lift1 (range_scalar w r)) xs) in
     Ok ((dst, v) :: e, k)
+  | INoundef t a ->
+    let? va = eval_operand e t a in
+    let? (_, xs) = lanes_res t va in
+    if List.Tot.for_all Some? xs then Ok (e, k) else Bad EUB
   | ITbl dst t ts idx ->
     if not (tbl_shape_ok t (length ts)) then Bad EStuck
     else

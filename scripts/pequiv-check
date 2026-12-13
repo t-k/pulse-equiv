@@ -41,7 +41,13 @@ fi
 
 set +e
 "$z3_bin" -T:"$timeout" "$scratch/all.smt2" > "$scratch/all.out" 2>&1
+z3_rc=$?
 set -e
+if [ "$z3_rc" -ne 0 ]; then
+  cat "$scratch/all.out"
+  echo "verdict: Unknown (solver exited with $z3_rc)"
+  exit 3
+fi
 # A solver error means part of the script was not understood; the remaining answers would
 # then be about a different formula, so they must not be trusted.
 if grep -q '(error' "$scratch/all.out"; then
@@ -49,7 +55,7 @@ if grep -q '(error' "$scratch/all.out"; then
   echo "verdict: Unknown (solver reported an error)"
   exit 3
 fi
-answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/all.out" | tr '\n' ' ' | sed 's/ $//')
+answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/all.out" | tr '\n' ' ' | sed 's/ $//' || true)
 
 failing=0
 case "$answers" in
@@ -67,10 +73,11 @@ esac
 "$pequiv" emit ${args[@]+"${args[@]}"} --only "$failing" > "$scratch/one.smt2"
 set +e
 "$z3_bin" -T:"$timeout" "$scratch/one.smt2" > "$scratch/one.out" 2>&1
+z3_rc=$?
 set -e
-if grep -q '(error' "$scratch/one.out" || ! grep -q '^sat$' "$scratch/one.out"; then
+if [ "$z3_rc" -ne 0 ] || grep -q '(error' "$scratch/one.out" || ! grep -q '^sat$' "$scratch/one.out"; then
   cat "$scratch/one.out"
-  echo "verdict: Unknown (witness query did not reproduce)"
+  echo "verdict: Unknown (witness query failed with status $z3_rc)"
   exit 3
 fi
 bytes=$(grep -E '\(m[0-9]+ #x[0-9a-f]{2}\)' "$scratch/one.out" | sed -E 's/.*\(m([0-9]+) #x([0-9a-f]{2})\).*/\1 \2/' | sort -n | awk '{printf " %s", $2}')

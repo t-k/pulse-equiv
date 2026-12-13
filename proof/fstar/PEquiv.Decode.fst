@@ -211,6 +211,9 @@ let instr_ (fuel:nat) (ts:list nat) : option (instr & list nat) =
     let? t = ty_ r in let? v = operand_ fuel (snd t) in let? p = operand_ fuel (snd v) in
     let? lg = nat_ (snd p) in
     Some (IStore dst (fst t) (fst v) (fst p) (fst lg), snd lg)
+  | 23 ->
+    let? t = ty_ r in let? a = operand_ fuel (snd t) in
+    Some (INoundef (fst t) (fst a), snd a)
   | _ -> None
 
 let incoming_ (fuel:nat) (ts:list nat) : option ((nat & operand) & list nat) =

@@ -37,7 +37,8 @@ enum {
   MAX_SCALAR_BITS = 128,
   MAX_LANES = 64,
   MAX_CONTRACT_BYTES = 4096,
-  MAX_SLOT_BYTES = 1024
+  MAX_SLOT_BYTES = 1024,
+  MAX_ATTR_REFS = 64
 };
 
 /* ---------- arena: every allocation is released at exit, on success and on error ---------- */
@@ -273,6 +274,9 @@ typedef struct {
   bool div_rem;
   range_t result_range;
   range_t arg_range;
+  bool result_noundef;
+  bool arg_noundef[3];
+  bool tbl_noundef[4];
   uint64_t gep_offset;
   bool gep_var;       /* variable index (operand b, type src_ty) */
   uint32_t gep_shift; /* log2 of the element size of a variable index */
@@ -322,6 +326,10 @@ typedef struct {
   int ins_count;
   block_t *blocks;
   int block_count;
+  bool forbids_argmem_read;
+  uint32_t attr_groups[MAX_ATTR_REFS];
+  int attr_group_lines[MAX_ATTR_REFS];
+  int attr_group_count;
 } fn_t;
 
 /* ---------- reading and tokenizing ---------- */
@@ -466,6 +474,8 @@ static uint32_t parse_small(cur_t *cur, const char *what) {
   }
   return (uint32_t)strtoul(text, NULL, 10);
 }
+
+#include "attributes.h"
 
 static u128 mask_bits(uint32_t bits) {
   return bits >= 128 ? ~(u128)0 : (((u128)1 << bits) - 1);
@@ -654,11 +664,12 @@ static const char *parse_label_ref(cur_t *cur) {
 }
 
 /* After an instruction only harmless metadata may follow. */
-static void parse_trailer(cur_t *cur) {
+static void parse_trailer(cur_t *cur, fn_t *fn) {
   static const char *const harmless[] = {"!tbaa", "!llvm.loop", "!prof", "!dbg"};
   while (cur->pos < cur->count) {
     if (accept(cur, "#")) {
-      (void)parse_small(cur, "an attribute group number");
+      uint32_t id = parse_small(cur, "an attribute group number");
+      record_attr_group_ref(fn, id, cur->line);
       continue;
     }
     expect(cur, ",");
@@ -957,6 +968,39 @@ static bool range_after_call(const ins_t *ins) {
   return ins->result_range.present && ins->op != OP_CTTZ;
 }
 
+/* Collect call arguments marked `noundef` with their types, in evaluation order. */
+static int call_noundef_args(const ins_t *ins, opnd_t out_op[7], ty_t out_ty[7]) {
+  int n = 0;
+  ty_t ty_a = (ins->op == OP_REDUCE || ins->op == OP_CMP3) ? ins->src_ty : ins->ty;
+  ty_t ty_b = (ins->op == OP_CMP3 || ins->op == OP_CRC) ? ins->src_ty : ins->ty;
+  if (ins->op == OP_TBL) {
+    ty_t vec16 = {TY_VEC, 16, 8};
+    for (int k = 0; k < ins->tbl_count; k++) {
+      if (ins->tbl_noundef[k]) {
+        out_op[n] = ins->tbl[k];
+        out_ty[n] = vec16;
+        n++;
+      }
+    }
+  }
+  if (ins->arg_noundef[0]) {
+    out_op[n] = ins->a;
+    out_ty[n] = ty_a;
+    n++;
+  }
+  if (ins->arg_noundef[1]) {
+    out_op[n] = ins->b;
+    out_ty[n] = ty_b;
+    n++;
+  }
+  if (ins->arg_noundef[2]) {
+    out_op[n] = ins->c;
+    out_ty[n] = ins->ty;
+    n++;
+  }
+  return n;
+}
+
 /* `name` is the callee after "@llvm.vector.reduce.". The result is the lane type. */
 static void parse_reduce(cur_t *cur, ins_t *ins, const char *name) {
   if (ins->result_range.present) {
@@ -977,6 +1021,7 @@ static void parse_reduce(cur_t *cur, ins_t *ins, const char *name) {
     unsupported(cur->line, "call to '@llvm.vector.reduce.%s' is not supported", name);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[0] = true;
   }
   ins->src_ty = src;
   ins->a = parse_operand(cur, src);
@@ -1018,6 +1063,7 @@ static bool parse_intrinsic_binop(cur_t *cur, ins_t *ins, const char *callee) {
         unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
       }
       while (accept(cur, "noundef")) {
+        ins->arg_noundef[k] = true;
       }
       args[k] = parse_operand(cur, ins->ty);
     }
@@ -1057,6 +1103,7 @@ static bool parse_intrinsic_unop(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[0] = true;
   }
   ins->a = parse_operand(cur, ins->ty);
   ins->zero_is_poison = false;
@@ -1091,6 +1138,7 @@ static bool parse_intrinsic_fsh(cur_t *cur, ins_t *ins, const char *callee) {
       unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
     }
     while (accept(cur, "noundef")) {
+      ins->arg_noundef[k] = true;
     }
     args[k] = parse_operand(cur, ins->ty);
   }
@@ -1122,6 +1170,7 @@ static bool parse_intrinsic_cmp3(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "call to '%s' does not match its argument and result types", callee);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[0] = true;
   }
   ins->a = parse_operand(cur, src);
   expect(cur, ",");
@@ -1129,6 +1178,7 @@ static bool parse_intrinsic_cmp3(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "the arguments of '%s' differ in type", callee);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[1] = true;
   }
   ins->b = parse_operand(cur, src);
   expect(cur, ")");
@@ -1173,6 +1223,7 @@ static bool parse_intrinsic_crc(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "the accumulator of '%s' does not match its result type", callee);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[0] = true;
   }
   ins->a = parse_operand(cur, ins->ty);
   expect(cur, ",");
@@ -1180,6 +1231,7 @@ static bool parse_intrinsic_crc(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "the data argument of '%s' has the wrong type", callee);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[1] = true;
   }
   ins->b = parse_operand(cur, data);
   expect(cur, ")");
@@ -1214,6 +1266,7 @@ static bool parse_intrinsic_tbl(cur_t *cur, ins_t *ins, const char *callee) {
       unsupported(cur->line, "a table of '%s' is not <16 x i8>", callee);
     }
     while (accept(cur, "noundef")) {
+      ins->tbl_noundef[k] = true;
     }
     ins->tbl[k] = parse_operand(cur, vec16);
     expect(cur, ",");
@@ -1222,6 +1275,7 @@ static bool parse_intrinsic_tbl(cur_t *cur, ins_t *ins, const char *callee) {
     unsupported(cur->line, "the index of '%s' does not match its result type", callee);
   }
   while (accept(cur, "noundef")) {
+    ins->arg_noundef[0] = true;
   }
   ins->a = parse_operand(cur, ins->ty);
   expect(cur, ")");
@@ -1237,7 +1291,9 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
       ins->result_range = parse_range(cur);
-    } else if (!accept(cur, "noundef")) {
+    } else if (accept(cur, "noundef")) {
+      ins->result_noundef = true;
+    } else {
       break;
     }
   }
@@ -1263,7 +1319,9 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
       ins->arg_range = parse_range(cur);
-    } else if (!accept(cur, "noundef")) {
+    } else if (accept(cur, "noundef")) {
+      ins->arg_noundef[0] = true;
+    } else {
       break;
     }
   }
@@ -1396,24 +1454,25 @@ static void parse_lifetime(cur_t *cur, ins_t *ins) {
   ins->op = OP_LIFE;
 }
 
-static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
+static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
+  ty_t ret_ty = fn->ret_ty;
   ins->line = cur->line;
   const char *first = next_tok(cur);
   if (strcmp(first, "ret") == 0 || strcmp(first, "br") == 0 || strcmp(first, "switch") == 0) {
     parse_terminator(cur, ins, first, ret_ty);
-    parse_trailer(cur);
+    parse_trailer(cur, fn);
     return;
   }
   if (strcmp(first, "store") == 0) {
     ins->op = OP_STORE;
     parse_store(cur, ins);
-    parse_trailer(cur);
+    parse_trailer(cur, fn);
     return;
   }
   if (strcmp(first, "call") == 0 || ((strcmp(first, "tail") == 0 || strcmp(first, "notail") == 0) &&
                                      accept(cur, "call"))) {
     parse_lifetime(cur, ins);
-    parse_trailer(cur);
+    parse_trailer(cur, fn);
     return;
   }
   if (first[0] != '%' || first[1] == '\0' || strcmp(peek(cur), "=") != 0) {
@@ -1466,7 +1525,7 @@ static void parse_instruction(cur_t *cur, ins_t *ins, ty_t ret_ty) {
   } else {
     unsupported(cur->line, "unsupported instruction '%s'", opcode);
   }
-  parse_trailer(cur);
+  parse_trailer(cur, fn);
 }
 
 /* define [linkage and return attributes] <type> @name(<params>) ... { */
@@ -1536,9 +1595,7 @@ static void parse_define(cur_t *cur, fn_t *fn) {
     }
     arg->name = next_tok(cur);
   }
-  if (strcmp(cur->tok[cur->count - 1], "{") != 0) {
-    unsupported(cur->line, "function header must end with '{'");
-  }
+  parse_fn_trailing_attrs(cur, fn);
 }
 
 /* The entry block of clang output has no label line; its implicit name is the next free number. */
@@ -1596,23 +1653,30 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
   bool in_body = false;
   bool done = false;
   ins_t *open_switch = NULL;
+  attr_table_t attr_table = {0};
   int line = 0;
   size_t start = 0;
-  while (start < len && !done) {
+  while (start < len) {
     size_t end = start;
     while (end < len && text[end] != '\n') {
       end++;
     }
     line++;
-    /* Outside the function body only `target datalayout` and `define` lines
-       matter; other top-level lines (global constants, attributes, metadata)
-       are skipped unread, so a large table elsewhere in the module does not
-       stop the parse. */
+    /* Outside the function body only `target datalayout`, `define` and `attributes #N`
+       lines matter; other top-level lines (global constants, metadata) are skipped unread,
+       so a large table elsewhere in the module does not stop the parse. */
     size_t width = end - start;
-    if (!in_body && !(width >= 6 && strncmp(text + start, "target", 6) == 0) &&
-        !(width >= 6 && strncmp(text + start, "define", 6) == 0)) {
-      start = end + 1;
-      continue;
+    if (!in_body) {
+      if (width >= 10 && strncmp(text + start, "attributes", 10) == 0) {
+        attr_table_add(&attr_table, text + start, width, line);
+        start = end + 1;
+        continue;
+      }
+      if (done || (!(width >= 6 && strncmp(text + start, "target", 6) == 0) &&
+                   !(width >= 6 && strncmp(text + start, "define", 6) == 0))) {
+        start = end + 1;
+        continue;
+      }
     }
     cur_t cur = tokenize(text + start, end - start, line);
     start = end + 1;
@@ -1653,7 +1717,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
     if (open_switch != NULL) {
       /* Case lines of a switch: `iN <const>, label %target`, closed by `]`. */
       if (accept(&cur, "]")) {
-        parse_trailer(&cur);
+        parse_trailer(&cur, fn);
         open_switch = NULL;
         continue;
       }
@@ -1675,6 +1739,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
     }
     if (strcmp(cur.tok[0], "}") == 0) {
       done = true;
+      in_body = false;
       continue;
     }
     if (cur.count == 2 && strcmp(cur.tok[1], ":") == 0) {
@@ -1690,7 +1755,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
     if (fn->ins_count == MAX_INSTRUCTIONS) {
       unsupported(line, "more than %d instructions", MAX_INSTRUCTIONS);
     }
-    parse_instruction(&cur, &fn->ins[fn->ins_count++], fn->ret_ty);
+    parse_instruction(&cur, &fn->ins[fn->ins_count++], fn);
     if (fn->ins[fn->ins_count - 1].op == OP_SWITCH) {
       open_switch = &fn->ins[fn->ins_count - 1];
     }
@@ -1709,6 +1774,7 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
     unsupported(0, "big-endian datalayout is not supported");
   }
   resolve_slots(fn);
+  validate_fn_attr_groups(&attr_table, fn);
   return fn;
 }
 
@@ -2490,6 +2556,9 @@ static void emit_switch(emit_t *em, const ins_t *ins, const char *label, const c
 }
 
 static void emit_freeze(emit_t *em, const ins_t *ins) {
+  if (ins->ty.kind == TY_VEC) {
+    unsupported(ins->line, "freeze of a vector is not supported on the SMT path");
+  }
   /* freeze turns poison into an arbitrary fixed value: a fresh unconstrained constant. */
   const char *x = val(em, ins->a, ins->ty, ins->line);
   sb_add(em->out, "(declare-const |%s.%s.frozen| (_ BitVec %u))\n", em->side, ins->dst, ty_total_bits(ins->ty));
@@ -2545,20 +2614,32 @@ static void emit_block(emit_t *em, int block, const int *order, int position) {
   em->emitted[block] = true;
   for (int k = 0; k < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
+    opnd_t nd_ops[7];
+    ty_t nd_tys[7];
+    int nd_n = call_noundef_args(ins, nd_ops, nd_tys);
+    for (int j = 0; j < nd_n; j++) {
+      (void)val(em, nd_ops[j], nd_tys[j], ins->line);
+      sb_add(&em->undefined, " (and %s %s)", reach, poi(em, nd_ops[j]));
+    }
     if (!range_after_call(ins)) {
       emit_instr(em, ins, block, reach);
-      continue;
+    } else {
+      /* The call under a second name, then the result: poison outside the range. '#' cannot occur
+         in an LLVM local name the parser accepts. */
+      ins_t inner = *ins;
+      inner.dst = fmt_text("%s#call", ins->dst);
+      inner.result_range.present = false;
+      emit_instr(em, &inner, block, reach);
+      opnd_t ref = {0};
+      ref.ref = inner.dst;
+      const char *value = val(em, ref, ins->ty, ins->line);
+      emit_def(em, ins, value, fmt_text("(or %s %s)", poi(em, ref), range_violation(ins->result_range, value)));
     }
-    /* The call under a second name, then the result: poison outside the range. '#' cannot occur
-       in an LLVM local name the parser accepts. */
-    ins_t inner = *ins;
-    inner.dst = fmt_text("%s#call", ins->dst);
-    inner.result_range.present = false;
-    emit_instr(em, &inner, block, reach);
-    opnd_t ref = {0};
-    ref.ref = inner.dst;
-    const char *value = val(em, ref, ins->ty, ins->line);
-    emit_def(em, ins, value, fmt_text("(or %s %s)", poi(em, ref), range_violation(ins->result_range, value)));
+    if (ins->result_noundef) {
+      opnd_t rref = {0};
+      rref.ref = ins->dst;
+      sb_add(&em->undefined, " (and %s %s)", reach, poi(em, rref));
+    }
   }
 }
 
@@ -2957,14 +3038,25 @@ static void dump_block(const dump_t *d, int block) {
       unsupported(ins->line, "phi after a non-phi instruction");
     }
     ins_t steps[3];
+    opnd_t nd_ops[7];
+    ty_t nd_tys[7];
+    int nd_n = call_noundef_args(ins, nd_ops, nd_tys);
+    for (int j = 0; j < nd_n; j++) {
+      sb_add(d->out, "%s\n      INoundef %s %s", k == phi_count && j == 0 ? "" : ";", dump_ty(nd_tys[j]),
+             dump_opnd(d, nd_ops[j], nd_tys[j], ins->line));
+    }
     int count = gep_steps(ins, steps);
     for (int j = 0; j < count; j++) {
-      sb_add(d->out, "%s\n      ", k == phi_count && j == 0 ? "" : ";");
+      sb_add(d->out, "%s\n      ", k == phi_count && nd_n == 0 && j == 0 ? "" : ";");
       dump_body_instr(d, &steps[j]);
     }
     if (range_after_call(ins)) {
       int dst = dump_reg(d, ins->dst, ins->line);
       sb_add(d->out, ";\n      IRange %d %s (OReg %d) %s", dst, dump_ty(ins->ty), dst, dump_range(ins->result_range));
+    }
+    if (ins->result_noundef) {
+      int dst = dump_reg(d, ins->dst, ins->line);
+      sb_add(d->out, ";\n      INoundef %s (OReg %d)", dump_ty(ins->ty), dst);
     }
   }
   sb_add(d->out, "];\n    term = ");
@@ -3282,14 +3374,26 @@ static void tok_block(const dump_t *d, int block) {
   }
   int body = 0;
   for (int k = phi_count; k + 1 < b->count; k++) {
+    const ins_t *ins = &fn->ins[b->first + k];
     ins_t steps[3];
-    body += gep_steps(&fn->ins[b->first + k], steps) + (range_after_call(&fn->ins[b->first + k]) ? 1 : 0);
+    opnd_t nd_ops[7];
+    ty_t nd_tys[7];
+    body += call_noundef_args(ins, nd_ops, nd_tys) + gep_steps(ins, steps) + (range_after_call(ins) ? 1 : 0) +
+            (ins->result_noundef ? 1 : 0);
   }
   sb_add(d->out, " %d", body);
   for (int k = phi_count; k + 1 < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
     if (ins->op == OP_PHI) {
       unsupported(ins->line, "phi after a non-phi instruction");
+    }
+    opnd_t nd_ops[7];
+    ty_t nd_tys[7];
+    int nd_n = call_noundef_args(ins, nd_ops, nd_tys);
+    for (int j = 0; j < nd_n; j++) {
+      sb_add(d->out, " 23 0");
+      tok_ty(d->out, nd_tys[j]);
+      tok_opnd(d, nd_ops[j], nd_tys[j], ins->line);
     }
     ins_t steps[3];
     int count = gep_steps(ins, steps);
@@ -3302,6 +3406,12 @@ static void tok_block(const dump_t *d, int block) {
       tok_ty(d->out, ins->ty);
       sb_add(d->out, " 0 %d", dst);
       tok_range(d->out, ins->result_range);
+    }
+    if (ins->result_noundef) {
+      int dst = dump_reg(d, ins->dst, ins->line);
+      sb_add(d->out, " 23 0");
+      tok_ty(d->out, ins->ty);
+      sb_add(d->out, " 0 %d", dst);
     }
   }
   tok_terminator(d, &fn->ins[b->first + b->count - 1]);

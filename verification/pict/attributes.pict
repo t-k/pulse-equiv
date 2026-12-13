@@ -1,0 +1,13 @@
+# Attribute acceptance and refusal matrix (test/attributes.py).
+# KIND: attribute or contract tested.
+# LOC:  where it appears (fn_inline, fn_group, call_site).
+# LOAD: whether the function body loads from the input pointer.
+# PATH: translation path (smt or checked).
+KIND: harmless_inline, harmless_group, noreturn, memory_none, memory_write, quoted_known, quoted_unknown, unknown_attr, undef_group, noundef_call_arg, noundef_call_ret, call_group_noreturn
+LOC:  fn_inline, fn_group, call_site
+LOAD: no_load, has_load
+PATH: smt, checked
+
+IF [LOC] = "fn_inline" THEN [KIND] IN {"harmless_inline", "noreturn", "memory_none", "memory_write", "unknown_attr"};
+IF [LOC] = "fn_group" THEN [KIND] IN {"harmless_group", "noreturn", "memory_none", "memory_write", "quoted_known", "quoted_unknown", "unknown_attr", "undef_group"};
+IF [LOC] = "call_site" THEN [KIND] IN {"harmless_group", "noundef_call_arg", "noundef_call_ret", "call_group_noreturn"};

@@ -16,6 +16,9 @@ skipped=0
 
 # expect NAME VERDICT FILE_A FILE_B
 expect() { # name verdict A B [function [bytes]]
+  if [ "${E2E_EMIT_ONLY:-0}" = 1 ]; then
+    return 0
+  fi
   local output verdict
   set +e
   output=$(scripts/pequiv-check --a "$3" "${5:-pequiv_entry}" --b "$4" "${5:-pequiv_entry}" --bytes "${6:-16}" 2>&1)
