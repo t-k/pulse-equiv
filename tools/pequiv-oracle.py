@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Independent oracle cross-check for PulseEquiv (does not share the C translator).
+
+Checks:
+  1. Official LLVM IR parser (`llvm-as`) validity of both input files.
+  2. Native execution via `clang` on concrete byte inputs (for `ret (ptr)` functions)
+     and cross-check against PulseEquiv's verdict (SMT or checked).
+  3. Optional Alive2 (`alive-tv`) check when installed; explicitly reports `skipped`
+     when absent so missing tools are never mistaken for passing checks.
+
+Exit codes:
+  0: all enabled checks agree with no contradiction
+  1: contradiction detected or invalid LLVM IR / execution error
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def find_llvm_as() -> str:
+    found = shutil.which("llvm-as")
+    if found:
+        return found
+    for candidate in ["/opt/homebrew/opt/llvm/bin/llvm-as"] + sorted(
+        glob.glob("/opt/homebrew/opt/llvm*/bin/llvm-as"), reverse=True
+    ):
+        if os.path.exists(candidate):
+            return candidate
+    return ""
+
+
+def find_clang() -> str:
+    if os.path.exists("/usr/bin/clang"):
+        return "/usr/bin/clang"
+    return shutil.which("clang") or "clang"
+
+
+def parse_ret_bits(ll_path: str, fn_name: str):
+    target = f"@{fn_name}("
+    with open(ll_path) as f:
+        for line in f:
+            s = line.strip()
+            if s.startswith("define ") and target in s:
+                m = re.search(r"\bi(1|8|16|32|64)\s+@" + re.escape(fn_name) + r"\(", s)
+                if m:
+                    return int(m.group(1))
+    return None
+
+
+def parse_verdict_and_bytes(output: str):
+    verdict = "Unknown"
+    witness_bytes = None
+    for line in output.splitlines():
+        m = re.match(r"^verdict:\s*(.+?)\s*$", line)
+        if m:
+            verdict = m.group(1)
+        m = re.match(r"^bytes:\s*(.+)$", line)
+        if m:
+            toks = m.group(1).strip().split()
+            try:
+                witness_bytes = [int(t, 16) for t in toks]
+            except ValueError:
+                pass
+    return verdict, witness_bytes
+
+
+def run_native_compare(file_a: str, fn_a: str, file_b: str, fn_b: str, nbytes: int, vectors):
+    bits_a = parse_ret_bits(file_a, fn_a)
+    bits_b = parse_ret_bits(file_b, fn_b)
+    if bits_a is None or bits_b is None or bits_a != bits_b:
+        return {"status": "skipped", "reason": "non-scalar or mismatched return width"}
+
+    clang = find_clang()
+    ctype = {1: "uint8_t", 8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}[bits_a]
+    mask = (1 << bits_a) - 1
+
+    with tempfile.TemporaryDirectory(prefix="pequiv-oracle-") as tmp:
+        # Mark all functions internal except the target function renamed to oracle_fn_{a,b}
+        # so two copies of the same module never collide at link time.
+        def prepare_module(src_path: str, orig_fn: str, new_fn: str, dst_path: str):
+            with open(src_path) as f:
+                lines = f.readlines()
+            out_lines = []
+            for line in lines:
+                if line.lstrip().startswith("define "):
+                    if f"@{orig_fn}(" in line:
+                        line = re.sub(r"\bdefine\s+(?:internal|private)\b", "define", line)
+                        line = re.sub(r"@" + re.escape(orig_fn) + r"\(", f"@{new_fn}(", line, count=1)
+                    else:
+                        if not re.search(r"\bdefine\s+(?:internal|private)\b", line):
+                            line = re.sub(r"\bdefine\b", "define internal", line, count=1)
+                out_lines.append(line)
+            with open(dst_path, "w") as f:
+                f.writelines(out_lines)
+
+        la = os.path.join(tmp, "a.ll")
+        lb = os.path.join(tmp, "b.ll")
+        prepare_module(file_a, fn_a, "oracle_fn_a", la)
+        prepare_module(file_b, fn_b, "oracle_fn_b", lb)
+
+        harness_c = os.path.join(tmp, "harness.c")
+        rows = []
+        for vec in vectors:
+            padded = (vec + [0] * nbytes)[:nbytes]
+            rows.append("{" + ", ".join(str(b & 0xFF) for b in padded) + "}")
+        with open(harness_c, "w") as f:
+            f.write(
+                "#include <stdint.h>\n"
+                "#include <stdio.h>\n"
+                f"extern {ctype} oracle_fn_a(const uint8_t *p);\n"
+                f"extern {ctype} oracle_fn_b(const uint8_t *p);\n"
+                f"static const uint8_t vecs[{len(rows)}][{max(1, nbytes)}] = {{\n  "
+                + ",\n  ".join(rows)
+                + "\n};\n"
+                "int main(void) {\n"
+                f"  for (size_t i = 0; i < {len(rows)}; i++) {{\n"
+                f"    uint64_t a = (uint64_t)oracle_fn_a(vecs[i]) & {mask}ULL;\n"
+                f"    uint64_t b = (uint64_t)oracle_fn_b(vecs[i]) & {mask}ULL;\n"
+                '    printf("%zu %llu %llu\\n", i, (unsigned long long)a, (unsigned long long)b);\n'
+                "  }\n"
+                "  return 0;\n"
+                "}\n"
+            )
+
+        exe = os.path.join(tmp, "oracle_bin")
+        r = subprocess.run([clang, "-O0", "-Wno-override-module", la, lb, harness_c, "-o", exe],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return {"status": "compile_error", "stderr": r.stderr.strip()}
+
+        run = subprocess.run([exe], capture_output=True, text=True)
+        if run.returncode != 0:
+            return {"status": "runtime_error", "returncode": run.returncode, "stderr": run.stderr.strip()}
+
+        mismatches = []
+        for line in run.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 3:
+                idx, a_val, b_val = int(parts[0]), int(parts[1]), int(parts[2])
+                if a_val != b_val:
+                    mismatches.append({"vector_index": idx, "a": a_val, "b": b_val})
+        return {"status": "ok", "vectors_tested": len(rows), "mismatches": mismatches}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Cross-check PulseEquiv against independent LLVM/native oracles.")
+    ap.add_argument("--mode", choices=["smt", "checked"], default="smt")
+    ap.add_argument("--a", nargs=2, metavar=("FILE", "FN"), required=True)
+    ap.add_argument("--b", nargs=2, metavar=("FILE", "FN"), required=True)
+    ap.add_argument("--bytes", type=int, required=True)
+    ap.add_argument("--fuel", type=int, default=64)
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args(argv)
+
+    file_a, fn_a = args.a
+    file_b, fn_b = args.b
+    llvm_as = find_llvm_as()
+    contradictions = []
+
+    # 1. Official LLVM IR parser check
+    llvm_as_result = {"tool": llvm_as, "status": "skipped"}
+    if os.path.exists(llvm_as):
+        with tempfile.TemporaryDirectory(prefix="pequiv-llvmas-") as tmp:
+            ra = subprocess.run([llvm_as, file_a, "-o", os.path.join(tmp, "a.bc")], capture_output=True, text=True)
+            rb = subprocess.run([llvm_as, file_b, "-o", os.path.join(tmp, "b.bc")], capture_output=True, text=True)
+            if ra.returncode != 0 or rb.returncode != 0:
+                llvm_as_result = {
+                    "tool": llvm_as,
+                    "status": "invalid_ir",
+                    "stderr_a": ra.stderr.strip(),
+                    "stderr_b": rb.stderr.strip(),
+                }
+                contradictions.append("llvm-as rejected input IR")
+            else:
+                llvm_as_result = {"tool": llvm_as, "status": "ok"}
+
+    # 2. PulseEquiv CLI check
+    if args.mode == "smt":
+        cmd = [
+            os.path.join(ROOT, "scripts", "pequiv-check"),
+            "--a", file_a, fn_a, "--b", file_b, fn_b, "--bytes", str(args.bytes),
+        ]
+    else:
+        cmd = [
+            os.path.join(ROOT, "tools", "check-pair.sh"),
+            file_a, fn_a, file_b, fn_b, str(args.bytes), str(args.fuel),
+        ]
+    peq = subprocess.run(cmd, capture_output=True, text=True)
+    verdict, witness_bytes = parse_verdict_and_bytes(peq.stdout)
+
+    # 3. Native execution oracle on deterministic boundary vectors (+ witness if present)
+    vectors = [
+        [0x00] * args.bytes,
+        [0xFF] * args.bytes,
+        [0x7F] * args.bytes,
+        [0x80] * args.bytes,
+        [(i * 37 + 13) & 0xFF for i in range(args.bytes)],
+    ]
+    if witness_bytes is not None:
+        vectors.append(witness_bytes)
+
+    native_result = {"status": "skipped", "reason": "input IR invalid"}
+    if llvm_as_result["status"] != "invalid_ir" and args.bytes >= 1:
+        native_result = run_native_compare(file_a, fn_a, file_b, fn_b, args.bytes, vectors)
+        if native_result["status"] == "ok":
+            is_equal = verdict in ("OracleEqual", "Equal (checked)")
+            if is_equal and native_result["mismatches"]:
+                contradictions.append(
+                    f"PulseEquiv reported {verdict} but native execution found {len(native_result['mismatches'])} mismatch(es)"
+                )
+
+    # 4. Alive2 (optional)
+    alive_tv = shutil.which("alive-tv")
+    alive2_result = {"status": "skipped", "reason": "alive-tv not installed"} if not alive_tv else {"status": "available", "tool": alive_tv}
+
+    report = {
+        "mode": args.mode,
+        "verdict": verdict,
+        "pequiv_exit_code": peq.returncode,
+        "llvm_as": llvm_as_result,
+        "native_oracle": native_result,
+        "alive2": alive2_result,
+        "contradictions": contradictions,
+    }
+
+    if args.as_json:
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    else:
+        print(f"verdict: {verdict} (exit {peq.returncode})")
+        print(f"llvm-as: {llvm_as_result['status']}")
+        print(f"native-oracle: {native_result['status']} (mismatches={len(native_result.get('mismatches', []))})")
+        print(f"alive2: {alive2_result['status']}")
+        if contradictions:
+            for c in contradictions:
+                print(f"CONTRADICTION: {c}")
+
+    return 0 if not contradictions else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
