@@ -34,5 +34,9 @@ else
   echo "SKIP tools/check-pair.sh (build/pair-checker not built)"
 fi
 probe scripts/pequiv-check --a "$B" ret_five --b "$B" ret_five --bytes 16
-probe tools/check-span.sh "$C" arm_cb_byte "$C" x86_byte "$ROOT/test/fixtures/crc.ll"
+if [ -x "$ROOT/build/span-checker" ]; then
+  probe tools/check-span.sh "$C" arm_cb_byte "$C" x86_byte "$ROOT/test/fixtures/crc.ll"
+else
+  echo "SKIP tools/check-span.sh (build/span-checker not built)"
+fi
 [ "$fail" = 0 ]
