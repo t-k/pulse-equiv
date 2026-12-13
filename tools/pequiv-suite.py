@@ -223,6 +223,14 @@ def exit_code_matches_verdict(mode: str, verdict: str, rc: int) -> bool:
         if verdict == "Unknown" or verdict.startswith("Unknown ("):
             return rc == 3
         return False
+    if mode == "span":
+        if verdict == "Equal (checked, every length)":
+            return rc == 0
+        if verdict == "Unknown" or verdict.startswith("Unknown ("):
+            return rc == 2
+        if verdict == "Refused" or verdict.startswith("Refused ("):
+            return rc == 3
+        return False
     # checked mode (tools/check-pair.sh)
     if verdict == "Equal (checked)":
         return rc == 0
@@ -235,12 +243,63 @@ def exit_code_matches_verdict(mode: str, verdict: str, rc: int) -> bool:
     return False
 
 
-def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str]) -> dict:
+def is_cacheable_verdict(verdict: str) -> bool:
+    if not verdict or verdict.startswith("<") or verdict == "Unknown" or verdict.startswith("Unknown ("):
+        return False
+    return True
+
+
+def cache_key_for_check(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_cache_entry(cache_dir: str, key: str):
+    if not cache_dir:
+        return None
+    p = os.path.join(cache_dir, f"{key}.json")
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("cache_schema") == 1 and "verdict" in data and "exit_code" in data:
+            return data
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def save_cache_entry(cache_dir: str, key: str, data: dict) -> None:
+    if not cache_dir:
+        return
+    os.makedirs(cache_dir, exist_ok=True)
+    dst = os.path.join(cache_dir, f"{key}.json")
+    fd, tmp = tempfile.mkstemp(prefix=".cache.", dir=cache_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, dst)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def run_one_check(
+    check: dict,
+    built_ll: dict[str, str],
+    base_env: dict[str, str],
+    repo_root: str = ".",
+    cache_dir: str = None,
+    tool_hashes: dict = None,
+) -> dict:
     t0 = time.monotonic()
     name = str(check.get("name", "<unnamed>"))
     mode = check.get("mode", "checked")
     try:
-        if mode not in ("smt", "checked"):
+        if mode not in ("smt", "checked", "span"):
             raise RuntimeError(f"invalid mode {mode!r}")
         expected = check.get("expect")
         if not isinstance(expected, str) or not expected.strip():
@@ -253,13 +312,80 @@ def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str
         file_b = built_ll[side_b["build"]]
         fn_a = side_a.get("fn", "pequiv_entry")
         fn_b = side_b.get("fn", "pequiv_entry")
-        nbytes = int(check["bytes"])
+        nbytes = int(check.get("bytes", 0)) if mode == "span" else int(check["bytes"])
         fuel = int(check.get("fuel", 64))
         timeout = int(check.get("timeout", 60 if mode == "smt" else 300))
+
+        out_param = check.get("out_param")
+        out_bytes = check.get("out_bytes")
+        out_init = check.get("out_init")
+        out_flags = []
+        if out_param is not None or out_bytes is not None or out_init is not None:
+            if mode != "checked":
+                raise RuntimeError("out_param/out_bytes/out_init are only supported in 'checked' mode")
+            if out_param is None or out_bytes is None:
+                raise RuntimeError("out_param and out_bytes must be given together")
+            out_flags = ["--out-param", str(int(out_param)), "--out-bytes", str(int(out_bytes))]
+            if out_init is not None:
+                out_flags += ["--out-init", str(out_init)]
+
+        cert_path = None
+        cert_sha = None
+        if mode == "span":
+            if "cert" not in check or not isinstance(check["cert"], str):
+                raise RuntimeError("span mode requires a 'cert' path")
+            cert_path = expand_path(check["cert"], repo_root)
+            cert_sha = sha256_file(cert_path)
+            if cert_sha is None:
+                raise RuntimeError(f"span certificate not found: {cert_path}")
 
         sha_a = sha256_file(file_a)
         sha_b = sha256_file(file_b)
         run_env = dict(base_env)
+
+        contract = {
+            "bytes": nbytes,
+            "alignment": 16,
+            "timeout_s": timeout,
+            **({"fuel": fuel} if mode == "checked" else {}),
+            **({"out_param": int(out_param), "out_bytes": int(out_bytes), "out_init": out_init or "poison"} if out_flags else {}),
+            **({"cert": cert_path, "cert_sha256": cert_sha} if mode == "span" else {}),
+        }
+
+        ckey = None
+        if cache_dir:
+            ckey = cache_key_for_check({
+                "mode": mode,
+                "sha_a": sha_a,
+                "fn_a": fn_a,
+                "sha_b": sha_b,
+                "fn_b": fn_b,
+                "bytes": nbytes,
+                "fuel": fuel if mode == "checked" else None,
+                "out_flags": out_flags,
+                "cert_sha": cert_sha,
+                "tools": tool_hashes or {},
+            })
+            cached = load_cache_entry(cache_dir, ckey)
+            if cached is not None:
+                verdict_str = cached["verdict"]
+                rc = int(cached["exit_code"])
+                rc_ok = exit_code_matches_verdict(mode, verdict_str, rc)
+                text_ok = verdict_str.startswith(expected) if expect_prefix else (verdict_str == expected)
+                return {
+                    "name": name,
+                    "mode": mode,
+                    "passed": rc_ok and text_ok,
+                    "cached": True,
+                    "verdict": verdict_str,
+                    "expected": expected,
+                    "exit_code": rc,
+                    "elapsed_s": 0.0,
+                    "contract": contract,
+                    "side_a": {"build": side_a["build"], "function": fn_a, "sha256": sha_a},
+                    "side_b": {"build": side_b["build"], "function": fn_b, "sha256": sha_b},
+                    "raw_output": cached.get("raw_output", ""),
+                }
 
         if mode == "smt":
             cmd = [
@@ -269,6 +395,14 @@ def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str
                 "--bytes", str(nbytes),
                 "--timeout", str(timeout),
             ]
+        elif mode == "span":
+            run_env["PEQUIV_TIME_LIMIT"] = str(timeout)
+            cmd = [
+                os.path.join(PEQUIV_ROOT, "tools", "check-span.sh"),
+                file_a, fn_a,
+                file_b, fn_b,
+                cert_path,
+            ]
         else:
             run_env["PEQUIV_TIME_LIMIT"] = str(timeout)
             cmd = [
@@ -277,11 +411,12 @@ def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str
                 file_b, fn_b,
                 str(nbytes),
                 str(fuel),
-            ]
+            ] + out_flags
 
         proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
         elapsed = round(time.monotonic() - t0, 3)
         verdict, vcount = parse_verdict_strict(proc.stdout)
+        raw_out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
         if verdict is None:
             matched = False
             verdict_str = f"<missing or duplicate verdict lines: {vcount}>"
@@ -290,24 +425,27 @@ def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str
             rc_ok = exit_code_matches_verdict(mode, verdict, proc.returncode)
             text_ok = verdict.startswith(expected) if expect_prefix else (verdict == expected)
             matched = rc_ok and text_ok
+            if cache_dir and ckey and rc_ok and is_cacheable_verdict(verdict_str):
+                save_cache_entry(cache_dir, ckey, {
+                    "cache_schema": 1,
+                    "verdict": verdict_str,
+                    "exit_code": proc.returncode,
+                    "raw_output": raw_out,
+                })
 
         return {
             "name": name,
             "mode": mode,
             "passed": matched,
+            "cached": False,
             "verdict": verdict_str,
             "expected": expected,
             "exit_code": proc.returncode,
             "elapsed_s": elapsed,
-            "contract": {
-                "bytes": nbytes,
-                "alignment": 16,
-                "timeout_s": timeout,
-                **({"fuel": fuel} if mode == "checked" else {}),
-            },
+            "contract": contract,
             "side_a": {"build": side_a["build"], "function": fn_a, "sha256": sha_a},
             "side_b": {"build": side_b["build"], "function": fn_b, "sha256": sha_b},
-            "raw_output": (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip(),
+            "raw_output": raw_out,
         }
     except Exception as exc:
         elapsed = round(time.monotonic() - t0, 3)
@@ -315,6 +453,7 @@ def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str
             "name": name,
             "mode": mode,
             "passed": False,
+            "cached": False,
             "verdict": "<runner error>",
             "expected": check.get("expect"),
             "exit_code": -1,
@@ -322,6 +461,48 @@ def run_one_check(check: dict, built_ll: dict[str, str], base_env: dict[str, str
             "error": str(exc),
             "raw_output": str(exc),
         }
+
+
+def write_text_atomic(path: str, text: str) -> None:
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".pequiv-md.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def format_markdown_summary(suite_name: str, ok: bool, results: list, total_elapsed: float, error_msg) -> str:
+    passed = sum(1 for r in results if r["passed"])
+    cached = sum(1 for r in results if r.get("cached"))
+    status = "PASS" if ok else "FAIL"
+    lines = [
+        f"## PulseEquiv Suite: `{suite_name}` — **{status}**",
+        "",
+        f"- Passed: **{passed}/{len(results)}** (cached: {cached}, elapsed: {total_elapsed:.2f}s)",
+    ]
+    if error_msg:
+        lines += ["", f"> Error: `{error_msg}`"]
+    lines += [
+        "",
+        "| Check | Mode | Verdict | Expected | Status | Time |",
+        "| --- | --- | --- | --- | --- | ---: |",
+    ]
+    for r in results:
+        st = "PASS" if r["passed"] else "FAIL"
+        if r.get("cached"):
+            st += " (cached)"
+        lines.append(
+            f"| `{r['name']}` | `{r['mode']}` | `{r['verdict']}` | `{r['expected']}` | {st} | {r['elapsed_s']:.2f}s |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def write_report_atomic(path: str, report: dict) -> None:
@@ -344,10 +525,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Run a declarative PulseEquiv verification suite manifest.")
     ap.add_argument("manifest", help="Path to JSON suite manifest")
     ap.add_argument("--repo-root", help="Repository root for resolving relative paths")
-    ap.add_argument("--mode", choices=["all", "smt", "checked"], default="all", help="Filter checks by mode")
+    ap.add_argument("--mode", choices=["all", "smt", "checked", "span"], default="all", help="Filter checks by mode")
     ap.add_argument("--filter", help="Run only checks whose name contains this substring")
     ap.add_argument("--jobs", type=int, default=4, help="Parallel check jobs")
+    ap.add_argument("--cache-dir", help="Cache deterministic verdicts keyed by IR & checker SHA-256")
     ap.add_argument("--report", help="Write JSON verification suite report atomically to this path")
+    ap.add_argument("--markdown", help="Write Markdown PR summary table atomically to this path")
     ap.add_argument("--quiet", action="store_true", help="Print only failures and summary")
     args = ap.parse_args(argv)
 
@@ -412,9 +595,18 @@ def main(argv=None) -> int:
             for bidx, bname in enumerate(needed_builds):
                 built_ll[bname] = emit_build(bidx, bname, builds_spec[bname], repo_root, work_dir)
 
+            tool_hashes = {
+                "pequiv_sha256": sha256_file(resolved_pequiv),
+                "pair_checker_sha256": sha256_file(pair_checker),
+                "check_pair_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-pair.sh")),
+                "check_span_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-span.sh")),
+            }
             max_workers = max(1, min(args.jobs, len(selected)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-                fut_to_idx = {ex.submit(run_one_check, c, built_ll, env): i for i, c in enumerate(selected)}
+                fut_to_idx = {
+                    ex.submit(run_one_check, c, built_ll, env, repo_root, args.cache_dir, tool_hashes): i
+                    for i, c in enumerate(selected)
+                }
                 ordered = [None] * len(selected)
                 for fut in concurrent.futures.as_completed(fut_to_idx):
                     idx = fut_to_idx[fut]
@@ -435,7 +627,8 @@ def main(argv=None) -> int:
         for r in results:
             if r["passed"]:
                 if not args.quiet:
-                    print(f"ok   [{r['mode']}] {r['name']}: {r['verdict']} ({r['elapsed_s']:.2f}s)")
+                    tag = " [cached]" if r.get("cached") else ""
+                    print(f"ok   [{r['mode']}] {r['name']}: {r['verdict']} ({r['elapsed_s']:.2f}s){tag}")
             else:
                 print(f"FAIL [{r['mode']}] {r['name']}: expected '{r['expected']}', got '{r['verdict']}' (rc={r['exit_code']})")
                 for line in r["raw_output"].splitlines()[:12]:
@@ -469,6 +662,9 @@ def main(argv=None) -> int:
             "checks": results,
         }
         write_report_atomic(args.report, report)
+
+    if args.markdown:
+        write_text_atomic(args.markdown, format_markdown_summary(suite_name, ok, results, total_elapsed, error_msg))
 
     return 0 if ok else 1
 

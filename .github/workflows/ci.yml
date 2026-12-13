@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  c-and-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain (clang, llvm, z3)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm z3
+
+      - name: Build and run core + ASan + oracle + fuzz smoke tests
+        env:
+          CC: /usr/bin/clang
+          FUZZ_CC: /usr/bin/clang
+          FUZZ_SECONDS: "10"
+        run: |
+          make build/pequiv
+          make test
+          make test-asan
+          make test-oracle
+          make test-fuzz-smoke

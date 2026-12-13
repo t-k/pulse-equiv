@@ -205,6 +205,9 @@ def main(argv=None) -> int:
     ap.add_argument("-I", "--include-dir", action="append", default=[], help="Include directory for C inputs (repeatable)")
     ap.add_argument("--bytes", type=int, required=True, help="Readable byte contract length")
     ap.add_argument("--fuel", type=int, default=64, help="Checked-mode fuel")
+    ap.add_argument("--out-param", type=int, help="0-based output buffer pointer parameter index (checked mode)")
+    ap.add_argument("--out-bytes", type=int, help="Writable output buffer size in bytes (checked mode)")
+    ap.add_argument("--out-init", choices=["poison", "zero", "symbolic"], help="Initial state of output buffer (checked mode)")
     ap.add_argument("--timeout", type=int, help="Timeout in seconds (default: 60 smt, 300 checked)")
     ap.add_argument("--oracle", action="store_true", help="Also cross-check with tools/pequiv-oracle.py")
     ap.add_argument("--report", help="Atomically write JSON verification record to this path")
@@ -302,6 +305,16 @@ def main(argv=None) -> int:
                 side_a_meta = {"source": src_a, "function": fn_a, "ir_sha256": sha256_file(ir_a)}
                 side_b_meta = {"source": src_b, "function": fn_b, "ir_sha256": sha256_file(ir_b)}
 
+            out_flags: list[str] = []
+            if args.out_param is not None or args.out_bytes is not None or args.out_init is not None:
+                if mode != "checked":
+                    raise RuntimeError("--out-param/--out-bytes/--out-init are only supported in 'checked' mode")
+                if args.out_param is None or args.out_bytes is None:
+                    raise RuntimeError("--out-param and --out-bytes must be given together")
+                out_flags = ["--out-param", str(args.out_param), "--out-bytes", str(args.out_bytes)]
+                if args.out_init is not None:
+                    out_flags += ["--out-init", args.out_init]
+
             run_env = dict(env)
             if mode == "smt":
                 cmd = [
@@ -319,7 +332,7 @@ def main(argv=None) -> int:
                     ir_b, fn_b,
                     str(nbytes),
                     str(fuel),
-                ]
+                ] + out_flags
 
             proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
             raw_output = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()

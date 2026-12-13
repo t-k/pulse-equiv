@@ -300,6 +300,97 @@ def main() -> int:
                 print(f"FAIL {label} stale overwrite: rc={r.returncode} rep={rep}")
                 fails += 1
 
+        # 6. Cache hit + Markdown summary output
+        cache_dir = os.path.join(tmp, "cache")
+        md_path = os.path.join(tmp, "summary.md")
+        rep_c1 = os.path.join(tmp, "cache_r1.json")
+        rep_c2 = os.path.join(tmp, "cache_r2.json")
+        m_cache = os.path.join(tmp, "cache_suite.json")
+        with open(m_cache, "w") as f:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "suite": "cache-demo",
+                    "base_dir": ".",
+                    "builds": {"a": {"kind": "source", "source": "fn.c", "target": "arm64-apple-macos14"}},
+                    "checks": [
+                        {
+                            "name": "fn-smt",
+                            "mode": "smt",
+                            "a": {"build": "a", "fn": "impl_fn"},
+                            "b": {"build": "a", "fn": "spec_fn"},
+                            "bytes": 1,
+                            "expect": "OracleEqual",
+                        }
+                    ],
+                },
+                f,
+            )
+        r1 = run_suite([m_cache, "--cache-dir", cache_dir, "--report", rep_c1, "--markdown", md_path, "--quiet"])
+        r2 = run_suite([m_cache, "--cache-dir", cache_dir, "--report", rep_c2, "--markdown", md_path, "--quiet"])
+        j1 = json.loads(open(rep_c1).read())
+        j2 = json.loads(open(rep_c2).read())
+        md_txt = open(md_path).read()
+        if (
+            r1.returncode == 0
+            and r2.returncode == 0
+            and j1["checks"][0].get("cached") is False
+            and j2["checks"][0].get("cached") is True
+            and "## PulseEquiv Suite: `cache-demo`" in md_txt
+            and "PASS (cached)" in md_txt
+        ):
+            passed += 1
+        else:
+            print(f"FAIL cache/markdown: rc1={r1.returncode} rc2={r2.returncode} j1={j1} j2={j2}")
+            fails += 1
+
+        # 7. Output buffer check via suite manifest (when pair-checker is built)
+        if os.path.isfile(os.path.join(ROOT, "build", "pair-checker")):
+            ob_c = os.path.join(tmp, "ob.c")
+            with open(ob_c, "w") as f:
+                f.write(
+                    "#include <stdint.h>\n"
+                    "void ob_a(uint32_t x, uint8_t *out) {\n"
+                    "  out[0] = (uint8_t)x; out[1] = (uint8_t)(x >> 8);\n"
+                    "  out[2] = (uint8_t)(x >> 16); out[3] = (uint8_t)(x >> 24);\n"
+                    "}\n"
+                    "void ob_b(uint32_t x, uint8_t *out) {\n"
+                    "  uint32_t lo = x & 0xffffu, hi = x >> 16;\n"
+                    "  out[0] = (uint8_t)lo; out[1] = (uint8_t)(lo >> 8);\n"
+                    "  out[2] = (uint8_t)hi; out[3] = (uint8_t)(hi >> 8);\n"
+                    "}\n"
+                )
+            m_ob = os.path.join(tmp, "ob_suite.json")
+            with open(m_ob, "w") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "suite": "outbuf-demo",
+                        "base_dir": ".",
+                        "builds": {"ob": {"kind": "source", "source": "ob.c", "target": "arm64-apple-macos14"}},
+                        "checks": [
+                            {
+                                "name": "ob-checked",
+                                "mode": "checked",
+                                "a": {"build": "ob", "fn": "ob_a"},
+                                "b": {"build": "ob", "fn": "ob_b"},
+                                "bytes": 0,
+                                "fuel": 4,
+                                "out_param": 1,
+                                "out_bytes": 4,
+                                "expect": "Equal (checked)",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            rob = run_suite([m_ob, "--quiet"])
+            if rob.returncode == 0:
+                passed += 1
+            else:
+                print(f"FAIL suite outbuf: rc={rob.returncode} out={rob.stdout!r} err={rob.stderr!r}")
+                fails += 1
+
     print(f"suite: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
 
