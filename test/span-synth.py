@@ -61,6 +61,67 @@ def main() -> int:
                 print(f"FAIL mutant synth: rc={r.returncode} out={r.stdout!r} exists={os.path.exists(bad_cert)}")
                 fails += 1
 
+            # 4. 2-cut 16-byte SIMD + 1-byte tail loop auto-synthesis & verification
+            simd_c = os.path.join(tmp, "ascii16.c")
+            with open(simd_c, "w") as f:
+                f.write(
+                    "#include <stdbool.h>\n"
+                    "#include <stdint.h>\n"
+                    "#include <stddef.h>\n"
+                    "#include <arm_neon.h>\n"
+                    "int ascii16_neon(const uint8_t *p, size_t n) {\n"
+                    "  size_t i = 0;\n"
+                    "  size_t lim = n & ~(size_t)15;\n"
+                    "  for (; i < lim; i += 16) {\n"
+                    "    uint8x16_t v = vld1q_u8(p + i);\n"
+                    "    if (vmaxvq_u8(v) >= 0x80) return 0;\n"
+                    "  }\n"
+                    "  for (; i < n; i++) {\n"
+                    "    if (p[i] >= 0x80) return 0;\n"
+                    "  }\n"
+                    "  return 1;\n"
+                    "}\n"
+                    "int ascii16_scalar(const uint8_t *p, size_t n) {\n"
+                    "  size_t i = 0;\n"
+                    "  size_t lim = n & ~(size_t)15;\n"
+                    "  for (; i < lim; i += 16) {\n"
+                    "    uint8_t acc = 0;\n"
+                    "    for (size_t k = 0; k < 16; k++) acc |= p[i + k];\n"
+                    "    if (acc >= 0x80) return 0;\n"
+                    "  }\n"
+                    "  for (; i < n; i++) {\n"
+                    "    if (p[i] >= 0x80) return 0;\n"
+                    "  }\n"
+                    "  return 1;\n"
+                    "}\n"
+                )
+            neon_ll = os.path.join(tmp, "neon16.ll")
+            scal_ll = os.path.join(tmp, "scal16.ll")
+            r_n = subprocess.run([EMIT_SPAN, "--source", simd_c, "--fn", "ascii16_neon", "--target", "arm64-apple-macos14", "-o", neon_ll],
+                                 capture_output=True, text=True)
+            r_s = subprocess.run([EMIT_SPAN, "--source", simd_c, "--fn", "ascii16_scalar", "--target", "arm64-apple-macos14", "-o", scal_ll],
+                                 capture_output=True, text=True)
+            if r_n.returncode != 0 or r_s.returncode != 0:
+                print(f"FAIL emit ascii16: neon={r_n.stderr} scal={r_s.stderr}")
+                fails += 1
+            else:
+                cert16 = os.path.join(tmp, "verified16.cert.fst")
+                r = subprocess.run(
+                    [sys.executable, SYNTH, "--a", neon_ll, "pequiv_entry", "--b", scal_ll, "pequiv_entry", "--out", cert16],
+                    capture_output=True, text=True,
+                )
+                if (
+                    r.returncode == 0
+                    and "verdict: Equal (checked, every length)" in r.stdout
+                    and os.path.isfile(cert16)
+                    and "width = 16;" in open(cert16).read()
+                    and "let cut_1 : cut =" in open(cert16).read()
+                ):
+                    passed += 1
+                else:
+                    print(f"FAIL 16-byte SIMD synth: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+                    fails += 1
+
     print(f"span-synth: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
 

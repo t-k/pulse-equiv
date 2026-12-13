@@ -54,10 +54,15 @@ def parse_fstar_blocks(text: str):
         blk_txt = body[start:i]
         idx = len(blocks)
 
-        # Phis
+        # Phis (including incoming register references for exit-block liveness)
         phis = []
-        for pm in re.finditer(r"\{\s*phi_dst\s*=\s*(\d+);\s*phi_ty\s*=\s*(\(TInt \d+\)|TPtr|\(TVec \d+ \d+\));", blk_txt):
-            phis.append({"dst": int(pm.group(1)), "ty": pm.group(2).strip("()")})
+        for pm in re.finditer(
+            r"\{\s*phi_dst\s*=\s*(\d+);\s*phi_ty\s*=\s*(\(TInt \d+\)|TPtr|\(TVec \d+ \d+\));\s*phi_in\s*=\s*\[(.*?)\]\s*\}",
+            blk_txt,
+            re.S,
+        ):
+            in_regs = [int(x) for x in re.findall(r"OReg\s+(\d+)", pm.group(3))]
+            phis.append({"dst": int(pm.group(1)), "ty": pm.group(2).strip("()"), "in_regs": in_regs})
 
         # Body instructions (lines inside body = [ ... ];), splitting only at top-level ';'
         bm = re.search(r"body\s*=\s*\[(.*?)\];\s*term\s*=", blk_txt, re.S)
@@ -141,14 +146,30 @@ def find_natural_loops(blocks):
             if nd != dom[u]:
                 dom[u] = nd
                 changed = True
-    headers = sorted({v for u in reachable for v in succs.get(u, []) if v in dom[u]})
-    return headers
+    backedges = [(u, v) for u in reachable for v in succs.get(u, []) if v in dom[u]]
+    headers = sorted({v for _, v in backedges})
+    result = []
+    for h in headers:
+        body = {h}
+        work = [u for u, v in backedges if v == h]
+        while work:
+            x = work.pop()
+            if x not in body:
+                body.add(x)
+                for p in preds.get(x, []):
+                    if p not in body:
+                        work.append(p)
+        result.append((h, sorted(body)))
+    return result
 
 
 def analyze_side(blocks):
     """Identify each loop header, its live registers (excluding params 0 and 1), and their roles."""
     # Map every defined register -> (block_idx, kind, ty, extra)
     defs = {0: (0, "param_ptr", "TPtr", None), 1: (0, "param_n", "TInt 64", None)}
+    # Pure expressions of N (param 1), mapped to list of (op_name, arg1, arg2) referencing defs
+    pure_n = {1}
+    pure_expr = {}
     for b in blocks:
         for p in b["phis"]:
             defs[p["dst"]] = (b["index"], "phi", p["ty"], None)
@@ -157,52 +178,106 @@ def analyze_side(blocks):
             if m_gepv:
                 defs[int(m_gepv.group(1))] = (b["index"], "end_ptr", "TPtr", None)
                 continue
-            m_and = re.match(r"IBin\s+(\d+)\s+And\s+\([^)]+\)\s+\(TInt 64\)\s+\(OReg 1\)\s+\(OInt (\d+)\)", ins)
-            if m_and:
-                defs[int(m_and.group(1))] = (b["index"], "masked_n", "TInt 64", int(m_and.group(2)))
-                continue
+            m_bin = re.match(
+                r"IBin\s+(\d+)\s+(\w+)\s+\([^)]+\)\s+\(TInt 64\)\s+\((OReg \d+|OInt \d+)\)\s+\((OReg \d+|OInt \d+)\)",
+                ins,
+            )
+            if m_bin:
+                dst = int(m_bin.group(1))
+                op, a1, a2 = m_bin.group(2), m_bin.group(3), m_bin.group(4)
+                ok1 = a1.startswith("OInt ") or int(a1.split()[1]) in pure_n
+                ok2 = a2.startswith("OInt ") or int(a2.split()[1]) in pure_n
+                if ok1 and ok2:
+                    pure_n.add(dst)
+                    pure_expr[dst] = (op, a1, a2)
+                    if op == "And" and a1 == "OReg 1" and a2.startswith("OInt "):
+                        defs[dst] = (b["index"], "masked_n", "TInt 64", int(a2.split()[1]))
+                    else:
+                        defs[dst] = (b["index"], "pure_n", "TInt 64", (op, a1, a2))
+                    continue
             m_any = re.match(r"I\w+\s+(\d+)\b", ins)
             if m_any:
                 dst = int(m_any.group(1))
                 ty = "TPtr" if ins.startswith(("IGep ", "IGepV ")) else "TInt 64"
                 defs[dst] = (b["index"], "other", ty, ins)
 
-    headers = find_natural_loops(blocks)
+    succs = {b["index"]: b["succs"] for b in blocks}
+    loop_specs = find_natural_loops(blocks)
     loops = []
-    for h in headers:
+    for h, body_idxs in loop_specs:
         b = blocks[h]
-        # Collect registers used in header (and blocks reachable from header without returning to 0)
-        used = set()
-        for ins in b["instrs"]:
-            for rm in re.finditer(r"OReg\s+(\d+)", ins):
-                used.add(int(rm.group(1)))
-        for rm in re.finditer(r"OReg\s+(\d+)", b["term"]):
-            used.add(int(rm.group(1)))
+        phi_dsts = {p["dst"] for p in b["phis"]}
+        # Blocks reachable from loop header (includes loop body + post-loop exits)
+        reach_from_h = set()
+        stk = [h]
+        while stk:
+            u = stk.pop()
+            if u not in reach_from_h:
+                reach_from_h.add(u)
+                for v in succs.get(u, []):
+                    if v not in reach_from_h:
+                        stk.append(v)
 
-        # Estimate window width from loads in header
+        # Collect registers used anywhere reachable from h, and width from loop body
+        used = set()
         width = 1
-        for ins in b["instrs"]:
-            ml = re.match(r"ILoad\s+\d+\s+\(TVec\s+(\d+)\s+(\d+)\)", ins)
-            if ml:
-                width = max(width, (int(ml.group(1)) * int(ml.group(2))) // 8)
-            ms = re.match(r"ILoad\s+\d+\s+\(TInt\s+(\d+)\)", ins)
-            if ms:
-                width = max(width, max(1, int(ms.group(1)) // 8))
+        for bi in reach_from_h:
+            bb = blocks[bi]
+            for p in bb["phis"]:
+                pass
+            # Also scan phi incoming operands in exit blocks!
+            for ins in bb["instrs"]:
+                for rm in re.finditer(r"OReg\s+(\d+)", ins):
+                    used.add(int(rm.group(1)))
+            for rm in re.finditer(r"OReg\s+(\d+)", bb["term"]):
+                used.add(int(rm.group(1)))
+        # Scan phi incoming edges from blocks in reach_from_h (parsed from raw block text? check term/phis)
+        for bi in body_idxs:
+            bb = blocks[bi]
+            for ins in bb["instrs"]:
+                ml = re.match(r"ILoad\s+\d+\s+\(TVec\s+(\d+)\s+(\d+)\)", ins)
+                if ml:
+                    width = max(width, (int(ml.group(1)) * int(ml.group(2))) // 8)
+                ms = re.match(r"ILoad\s+\d+\s+\(TInt\s+(\d+)\)", ins)
+                if ms:
+                    width = max(width, max(1, int(ms.group(1)) // 8))
+                m_step = re.match(r"IBin\s+\d+\s+Add\s+\([^)]+\)\s+\(TInt 64\)\s+\(OReg (\d+)\)\s+\(OInt (\d+)\)", ins)
+                if m_step and int(m_step.group(1)) in phi_dsts:
+                    step = int(m_step.group(2))
+                    if step in (2, 4, 8, 16, 32):
+                        width = max(width, step)
+                m_gstep = re.match(r"IGep\s+\d+\s+\S+\s+\(OReg (\d+)\)\s+(\d+)", ins)
+                if m_gstep and int(m_gstep.group(1)) in phi_dsts:
+                    step = int(m_gstep.group(2))
+                    if step in (2, 4, 8, 16, 32):
+                        width = max(width, step)
+
+        # Also collect phi incoming regs in any block reachable from h (excluding header h itself)
+        for bi in reach_from_h:
+            if bi == h:
+                continue
+            for p in blocks[bi]["phis"]:
+                for r in p.get("in_regs", []):
+                    used.add(r)
 
         live = []
-        phi_dsts = {p["dst"] for p in b["phis"]}
-        # Include any non-param register defined in an earlier block and used in this header
+        # Include any non-param register defined in an earlier block and used in this loop/exits
         for r in sorted(used):
             if r in (0, 1) or r in phi_dsts:
                 continue
-            if r in defs and defs[r][0] < h and defs[r][1] in ("end_ptr", "masked_n"):
+            if r in defs and defs[r][0] < h and defs[r][1] in ("end_ptr", "masked_n", "pure_n"):
                 live.append({"reg": r, "ty": defs[r][2], "role": defs[r][1], "extra": defs[r][3]})
+                if defs[r][1] == "masked_n":
+                    mask = defs[r][3]
+                    stride = ((~mask) + 1) & ((1 << 64) - 1)
+                    if stride in (2, 4, 8, 16, 32):
+                        width = max(width, stride)
         # Include header phis (induction index or pointer)
         for p in b["phis"]:
             role = "idx_phi" if p["ty"] == "TInt 64" else ("ptr_phi" if p["ty"] == "TPtr" else "other_phi")
             live.append({"reg": p["dst"], "ty": p["ty"], "role": role, "extra": None})
         live.sort(key=lambda x: x["reg"])
-        loops.append({"blk": h, "live": live, "width": width})
+        loops.append({"blk": h, "live": live, "width": width, "pure_expr": pure_expr})
     return loops
 
 
@@ -247,19 +322,39 @@ def synth_cut(cut_name: str, loop_a: dict, loop_b: dict, width_override=None) ->
     off_a = offset_of(prog_a[0], prog_a[1])
     off_b = offset_of(prog_b[0], prog_b[1])
 
-    # End pointers equal N
-    for rid, it in list(inv_reg_a.values()) + list(inv_reg_b.values()):
-        if it["role"] == "end_ptr":
-            ep_off = offset_of(rid, it)
-            c = alloc_reg()
-            inv_ins.append(f"ICmp {c} Eq fl0 (TInt 64) (OReg {ep_off}) (OReg 0)")
-            conds.append(c)
-        elif it["role"] == "masked_n":
-            m = alloc_reg()
-            inv_ins.append(f"IBin {m} And fl0 (TInt 64) (OReg 0) (OInt {it['extra']})")
-            c = alloc_reg()
-            inv_ins.append(f"ICmp {c} Eq fl0 (TInt 64) (OReg {rid}) (OReg {m})")
-            conds.append(c)
+    # Emit pure-of-N expressions and end pointers
+    def emit_pure_n(orig_reg: int, pure_map: dict, memo: dict) -> int:
+        if orig_reg == 1:
+            return 0  # N is OReg 0 in invariant
+        if orig_reg in memo:
+            return memo[orig_reg]
+        op, a1, a2 = pure_map[orig_reg]
+        def resolve_arg(arg_s: str) -> str:
+            if arg_s.startswith("OInt "):
+                return f"({arg_s})"
+            r_id = int(arg_s.split()[1])
+            return f"(OReg {emit_pure_n(r_id, pure_map, memo)})"
+        r1 = resolve_arg(a1)
+        r2 = resolve_arg(a2)
+        dst = alloc_reg()
+        inv_ins.append(f"IBin {dst} {op} fl0 (TInt 64) {r1} {r2}")
+        memo[orig_reg] = dst
+        return dst
+
+    for side_items, pure_map in [(list(inv_reg_a.values()), loop_a.get("pure_expr", {})),
+                                 (list(inv_reg_b.values()), loop_b.get("pure_expr", {}))]:
+        memo = {}
+        for rid, it in side_items:
+            if it["role"] == "end_ptr":
+                ep_off = offset_of(rid, it)
+                c = alloc_reg()
+                inv_ins.append(f"ICmp {c} Eq fl0 (TInt 64) (OReg {ep_off}) (OReg 0)")
+                conds.append(c)
+            elif it["role"] in ("masked_n", "pure_n"):
+                m = emit_pure_n(it["reg"], pure_map, memo)
+                c = alloc_reg()
+                inv_ins.append(f"ICmp {c} Eq fl0 (TInt 64) (OReg {rid}) (OReg {m})")
+                conds.append(c)
 
     # Progress offsets equal on both sides
     c_eq = alloc_reg()
@@ -283,6 +378,12 @@ def synth_cut(cut_name: str, loop_a: dict, loop_b: dict, width_override=None) ->
         c_rem = alloc_reg()
         inv_ins.append(f"ICmp {c_rem} Ugt fl0 (TInt 64) (OReg {rank}) (OInt {width - 1})")
         conds.append(c_rem)
+        if (width & (width - 1)) == 0:
+            rem_mod = alloc_reg()
+            inv_ins.append(f"IBin {rem_mod} And fl0 (TInt 64) (OReg {off_a}) (OInt {width - 1})")
+            c_al = alloc_reg()
+            inv_ins.append(f"ICmp {c_al} Eq fl0 (TInt 64) (OReg {rem_mod}) (OInt 0)")
+            conds.append(c_al)
 
     # Conjoin all conditions
     cur_c = conds[0]
