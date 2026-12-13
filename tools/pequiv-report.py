@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -91,8 +92,10 @@ def main(argv=None) -> int:
         translator_bin = default_pequiv
         checker_bin = pair_checker
 
-    sha_translator = sha256_file(translator_bin) if os.path.isfile(translator_bin) else None
-    sha_checker = sha256_file(checker_bin) if os.path.isfile(checker_bin) else None
+    resolved_translator = translator_bin if os.path.isfile(translator_bin) else shutil.which(translator_bin)
+    resolved_checker = checker_bin if os.path.isfile(checker_bin) else shutil.which(checker_bin)
+    sha_translator = sha256_file(resolved_translator) if resolved_translator and os.path.isfile(resolved_translator) else None
+    sha_checker = sha256_file(resolved_checker) if resolved_checker and os.path.isfile(resolved_checker) else None
     rev, dirty = git_revision(ROOT)
 
     proc = subprocess.run(cmd, capture_output=True, text=True)

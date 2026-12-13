@@ -50,12 +50,14 @@ def main() -> int:
                 "  br label %earlier\n"
                 "}\n"
                 "define i64 @switch_loop(ptr %p, i64 %n) {\n"
+                "entry:\n"
                 "  br label %hdr\n"
                 "hdr:\n"
-                "  %i = phi i64 [ 0, %0 ], [ %i1, %hdr ]\n"
+                "  %i = phi i64 [ 0, %entry ], [ %i1, %hdr ]\n"
                 "  %i1 = add i64 %i, 1\n"
-                "  switch i64 %i1, label %done [\n"
-                "    i64 1, label %hdr\n"
+                "  %c = icmp ult i64 %i1, %n\n"
+                "  switch i1 %c, label %done [\n"
+                "    i1 true, label %hdr\n"
                 "  ]\n"
                 "done:\n"
                 "  ret i64 %i1\n"
@@ -125,14 +127,19 @@ def main() -> int:
             print(f"FAIL acyclic reordered: rc={r.returncode} d={d}")
             fails += 1
 
-        # 5. Switch-case back-edge loop is detected
+        # 5. Explicit entry: + i1 true switch-case back-edge loop is detected at blk 1
         r = subprocess.run(
             [sys.executable, SCAFFOLD, "--a", ll, "switch_loop", "--b", ll, "loop_ptr", "--inspect"],
             capture_output=True,
             text=True,
         )
         d = json.loads(r.stdout)
-        if r.returncode == 0 and len(d["side_a"]["loop_headers"]) == 1:
+        if (
+            r.returncode == 0
+            and len(d["side_a"]["loop_headers"]) == 1
+            and d["side_a"]["loop_headers"][0]["label"] == "hdr"
+            and d["side_a"]["loop_headers"][0]["index"] == 1
+        ):
             passed += 1
         else:
             print(f"FAIL switch loop: rc={r.returncode} d={d}")

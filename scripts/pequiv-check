@@ -83,13 +83,53 @@ if [ "$z3_rc" -ne 0 ] || grep -q '(error' "$scratch/one.out" || [ "$wit_answers"
   echo "verdict: Unknown (witness query failed with status $z3_rc)"
   exit 3
 fi
-byte_lines=$(grep -E '\(m[0-9]+ #x[0-9a-f]{2}\)' "$scratch/one.out" | sed -E 's/.*\(m([0-9]+) #x([0-9a-f]{2})\).*/\1 \2/' || true)
-byte_count=$(printf '%s\n' "$byte_lines" | awk 'NF == 2 { c++ } END { print c + 0 }')
-if [ -n "$contract_bytes" ] && [ "$byte_count" -ne "$contract_bytes" ]; then
+# Verify that every symbol requested by (get-value (...)) in one.smt2 appears
+# exactly once in the solver output, with no duplicates or missing bytes/bindings.
+wit_check=$(awk -v expected_bytes="${contract_bytes:-0}" '
+  FNR == NR {
+    if ($0 ~ /\(get-value \(/) {
+      line = $0
+      sub(/^.*\(get-value \(/, "", line)
+      sub(/\)\).*$/, "", line)
+      n = split(line, toks, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (toks[i] != "") req[toks[i]] = 1
+      }
+    }
+    next
+  }
+  {
+    s = $0
+    while (match(s, /\((m[0-9]+|\|(arg\.[0-9]+|A\.ret|B\.ret)\|) (#x[0-9a-f]+|#b[01]+)\)/)) {
+      pair = substr(s, RSTART + 1, RLENGTH - 2)
+      sp = index(pair, " ")
+      sym = substr(pair, 1, sp - 1)
+      val = substr(pair, sp + 1)
+      seen[sym]++
+      vals[sym] = val
+      s = substr(s, RSTART + RLENGTH)
+    }
+  }
+  END {
+    bad = 0
+    for (sym in req) {
+      if (seen[sym] != 1) bad = 1
+    }
+    for (sym in seen) {
+      if (!(sym in req) || seen[sym] != 1) bad = 1
+    }
+    for (i = 0; i < expected_bytes; i++) {
+      if (seen["m" i] != 1) bad = 1
+    }
+    print bad ? "BAD" : "OK"
+  }
+' "$scratch/one.smt2" "$scratch/one.out")
+if [ "$wit_check" != "OK" ]; then
   cat "$scratch/one.out"
-  echo "verdict: Unknown (incomplete witness: expected $contract_bytes bytes, got $byte_count)"
+  echo "verdict: Unknown (incomplete or malformed witness)"
   exit 3
 fi
+byte_lines=$(grep -E '\(m[0-9]+ #x[0-9a-f]{2}\)' "$scratch/one.out" | sed -E 's/.*\(m([0-9]+) #x([0-9a-f]{2})\).*/\1 \2/' || true)
 bytes=$(printf '%s\n' "$byte_lines" | awk 'NF == 2' | sort -n | awk '{printf " %s", $2}')
 echo "bytes:$bytes"
 bindings=$(grep -E '\|(arg\.[0-9]+|A\.ret|B\.ret)\|' "$scratch/one.out" | sed -E 's/^[ (]*\|([^|]+)\| ([^)]+)\).*/\1 = \2/' || true)

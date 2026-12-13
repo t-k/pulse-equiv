@@ -44,20 +44,37 @@ def find_clang() -> str:
 
 
 def parse_signature(ll_path: str, fn_name: str):
-    """Return (ret_bits, is_single_ptr_param) or (None, False)."""
+    """Return (ret_bits, c_abi_single_ptr) or (None, False)."""
     target = f"@{fn_name}("
+    non_c_abi = re.compile(r"\b(?:fastcc|coldcc|ghccc|cc\s+\d+|swiftcc|preserve_mostcc|preserve_allcc|byval|sret|inreg|swiftself|swifterror)\b")
     with open(ll_path) as f:
         for line in f:
             s = line.strip()
             if s.startswith("define ") and target in s:
-                m_ret = re.search(r"\bi(1|8|16|32|64)\s+@" + re.escape(fn_name) + r"\(([^)]*)\)", s)
+                m_ret = re.search(r"\bi(1|8|16|32|64)\s+@" + re.escape(fn_name) + r"\(", s)
                 if not m_ret:
                     return None, False
                 ret_bits = int(m_ret.group(1))
-                params_str = m_ret.group(2).strip()
-                if not params_str:
+                prefix = s[: m_ret.start()]
+                if non_c_abi.search(prefix):
                     return ret_bits, False
-                # Split top-level commas (ignore commas inside range(...) or captures(...))
+                # Match balanced parentheses for the full parameter list
+                start_paren = m_ret.end() - 1
+                depth = 0
+                end_paren = -1
+                for i in range(start_paren, len(s)):
+                    if s[i] == "(":
+                        depth += 1
+                    elif s[i] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end_paren = i
+                            break
+                if end_paren == -1:
+                    return ret_bits, False
+                params_str = s[start_paren + 1 : end_paren].strip()
+                if not params_str or non_c_abi.search(params_str):
+                    return ret_bits, False
                 parts = []
                 depth = 0
                 cur = []
@@ -260,15 +277,20 @@ def main(argv=None) -> int:
         alive2_result = {"status": "skipped", "reason": "alive-tv not installed"}
     elif llvm_as_result["status"] == "invalid_ir":
         alive2_result = {"status": "skipped", "reason": "input IR invalid"}
+    elif fn_a != fn_b:
+        alive2_result = {"status": "skipped", "reason": "function names differ"}
     else:
         ar = subprocess.run([alive_tv, "--func=" + fn_a, file_a, file_b], capture_output=True, text=True)
+        failed = ar.returncode != 0 or "Transformation doesn't verify" in ar.stdout
         alive2_result = {
-            "status": "ok" if ar.returncode == 0 else "nonzero",
+            "status": "failed" if failed else "ok",
             "tool": alive_tv,
             "returncode": ar.returncode,
             "stdout": ar.stdout.strip()[:2000],
             "stderr": ar.stderr.strip()[:2000],
         }
+        if failed:
+            contradictions.append(f"alive-tv reported failure or counterexample (rc={ar.returncode})")
 
     report = {
         "mode": args.mode,

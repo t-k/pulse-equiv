@@ -31,7 +31,7 @@ def parse_function_blocks(path: str, fn_name: str):
                     m = re.search(r"@[^(]+\(([^)]*)\)", s)
                     params = [p.strip() for p in m.group(1).split(",") if p.strip()] if m else []
                     unnamed = sum(1 for p in params if re.search(r"%\d+$", p))
-                    cur = {"label": str(unnamed), "phis": [], "succs": [], "index": 0}
+                    cur = {"label": str(unnamed), "phis": [], "succs": [], "index": 0, "has_instr": False}
                     blocks.append(cur)
                 continue
 
@@ -40,16 +40,20 @@ def parse_function_blocks(path: str, fn_name: str):
 
             m_lbl = re.match(r"^([A-Za-z0-9_.$]+):(?:\s*;.*)?$", s)
             if m_lbl:
-                cur = {"label": m_lbl.group(1), "phis": [], "succs": [], "index": len(blocks)}
-                blocks.append(cur)
+                if len(blocks) == 1 and not cur["has_instr"]:
+                    cur["label"] = m_lbl.group(1)
+                else:
+                    cur = {"label": m_lbl.group(1), "phis": [], "succs": [], "index": len(blocks), "has_instr": False}
+                    blocks.append(cur)
                 continue
 
+            cur["has_instr"] = True
             if " = phi " in s:
                 m_phi = re.match(r"^%([A-Za-z0-9_.$]+)\s*=\s*phi\s+([A-Za-z0-9_<>\s]+?)\s+\[", s)
                 if m_phi:
                     cur["phis"].append({"reg": m_phi.group(1), "ty": m_phi.group(2).strip()})
 
-            if s.startswith("br ") or s.startswith("switch ") or re.match(r"^i\d+\s+-?\d+\s*,\s*label\s+%", s):
+            if s.startswith("br ") or s.startswith("switch ") or re.match(r"^i\d+\s+(?:-?\d+|true|false)\s*,\s*label\s+%", s):
                 for lbl in re.findall(r"label\s+%([A-Za-z0-9_.$]+)", s):
                     if lbl not in cur["succs"]:
                         cur["succs"].append(lbl)

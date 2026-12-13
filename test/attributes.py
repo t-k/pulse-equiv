@@ -420,6 +420,29 @@ def main() -> int:
             print(f"FAIL many errors SIGPIPE: expected rc=3 Unknown, got rc={r.returncode} out={r.stdout!r}")
             fails += 1
 
+        # 6e. Duplicate m0 / missing m1 on --bytes 2 -> Unknown (exit 3)
+        fake_z3_dup = os.path.join(tmp, "fake_z3_dup.sh")
+        m3 = os.path.join(tmp, "z3_called_3")
+        with open(fake_z3_dup, "w") as f:
+            f.write(
+                "#!/bin/sh\n"
+                f'if [ ! -f "{m3}" ]; then\n'
+                f'  touch "{m3}"\n'
+                "  printf 'unsat\\nunsat\\nsat\\n'\n"
+                "  exit 0\n"
+                "fi\n"
+                "printf 'sat\\n((m0 #x00) (m0 #x01) (|A.ret| #x00) (|B.ret| #x01))\\n'\n"
+                "exit 0\n"
+            )
+        os.chmod(fake_z3_dup, os.stat(fake_z3_dup).st_mode | stat.S_IXUSR)
+        r = run_cmd([PEQUIV_CHECK, "--a", basic, "ret_b0", "--b", basic, "ret_b0", "--bytes", "2"],
+                    env=dict(env, Z3_EXE=fake_z3_dup))
+        if r.returncode == 3 and "verdict: Unknown" in r.stdout:
+            passed += 1
+        else:
+            print(f"FAIL dup witness byte: expected rc=3 Unknown, got rc={r.returncode} out={r.stdout!r}")
+            fails += 1
+
     print(f"attributes: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
 

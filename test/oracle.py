@@ -29,6 +29,8 @@ def main() -> int:
                 "define i8 @id2(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, 0\n  ret i8 %y\n}\n"
                 "define i8 @flip(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, 1\n  ret i8 %y\n}\n"
                 "define i8 @two_args(ptr %p, i8 %k) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, %k\n  ret i8 %y\n}\n"
+                "define i8 @cap_two_args(ptr captures(none) %p, i8 %k) {\n  %x = load i8, ptr %p, align 1\n  %y = xor i8 %x, %k\n  ret i8 %y\n}\n"
+                "define fastcc i8 @fast_fn(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  ret i8 %x\n}\n"
                 "define i8 @aligned16(ptr %p) {\n"
                 "  %v = load <16 x i8>, ptr %p, align 16\n"
                 "  %r = call i8 @llvm.vector.reduce.xor.v16i8(<16 x i8> %v)\n"
@@ -66,14 +68,15 @@ def main() -> int:
             print(f"FAIL unequal oracle: rc={r.returncode} d={d}")
             fails += 1
 
-        # 3. Multi-arg function: native oracle must skip (not call with wrong ABI)
-        r = run_oracle(["--a", good, "two_args", "--b", good, "two_args", "--bytes", "1", "--json"])
-        d = json.loads(r.stdout)
-        if r.returncode == 0 and d["native_oracle"]["status"] == "skipped":
-            passed += 1
-        else:
-            print(f"FAIL multi-arg skip: rc={r.returncode} d={d}")
-            fails += 1
+        # 3. Multi-arg (with/without parens in attrs) and fastcc: native oracle must skip
+        for fn_skip in ("two_args", "cap_two_args", "fast_fn"):
+            r = run_oracle(["--a", good, fn_skip, "--b", good, fn_skip, "--bytes", "1", "--json"])
+            d = json.loads(r.stdout)
+            if r.returncode == 0 and d["native_oracle"]["status"] == "skipped":
+                passed += 1
+            else:
+                print(f"FAIL {fn_skip} skip: rc={r.returncode} d={d}")
+                fails += 1
 
         # 4. 16-byte aligned load succeeds natively
         r = run_oracle(["--a", good, "aligned16", "--b", good, "aligned16", "--bytes", "16", "--json"])
