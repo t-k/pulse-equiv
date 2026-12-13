@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PEQUIV = os.path.join(ROOT, "build", "pequiv")
+PEQUIV = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
 CHECK_SMT = os.path.join(ROOT, "scripts", "pequiv-check")
 CHECK_PAIR = os.path.join(ROOT, "tools", "check-pair.sh")
 

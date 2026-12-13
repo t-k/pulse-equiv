@@ -85,11 +85,11 @@ static mem_mode_t parse_mem_mode(cur_t *cur) {
   return MEM_NONE;
 }
 
-/* Parse `memory(...)` and check whether argument-memory reads are permitted.
- * The accepted IR subset never writes to argument memory or globals (stores target
- * local allocas only), so any contract permitting argument-memory reads is satisfied;
- * `memory(none)` is satisfied only if the function has no input-pointer loads. */
-static void parse_memory_attr(cur_t *cur, bool *forbids_argmem_read) {
+/* Parse `memory(...)` and check whether argument-memory reads/writes are permitted.
+ * When `allow_write` is false (no writable output parameter), `memory(write)` is refused
+ * as before; when `allow_write` is true, `memory(argmem: write)` forbids argument-memory
+ * reads while permitting stores into the output buffer parameter. */
+static void parse_memory_attr(cur_t *cur, bool *forbids_argmem_read, bool *forbids_argmem_write, bool allow_write) {
   expect(cur, "(");
   mem_mode_t def_mode = MEM_UNSET;
   mem_mode_t arg_mode = MEM_UNSET;
@@ -118,7 +118,12 @@ static void parse_memory_attr(cur_t *cur, bool *forbids_argmem_read) {
   mem_mode_t eff = arg_mode != MEM_UNSET ? arg_mode : (def_mode != MEM_UNSET ? def_mode : MEM_NONE);
   if (eff == MEM_NONE) {
     *forbids_argmem_read = true;
-  } else if (eff != MEM_READ && eff != MEM_READWRITE) {
+    *forbids_argmem_write = true;
+  } else if (eff == MEM_READ) {
+    *forbids_argmem_write = true;
+  } else if (eff == MEM_WRITE && allow_write) {
+    *forbids_argmem_read = true;
+  } else if (eff != MEM_READWRITE) {
     unsupported(cur->line, "memory() attribute forbids argument-memory reads with an unsupported contract");
   }
 }
@@ -143,12 +148,13 @@ static bool is_known_quoted_attr(const char *quoted) {
   return false;
 }
 
-static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool is_group) {
+static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool *forbids_argmem_write, bool allow_write,
+                            bool is_group) {
   static const char *const harmless[] = {
       "unnamed_addr", "local_unnamed_addr", "nounwind",   "nofree",      "nosync",
       "norecurse",    "mustprogress",       "willreturn", "inlinehint",  "noinline",
       "alwaysinline", "optsize",            "minsize",    "cold",        "hot",
-      "optnone",      "ssp",                "sspreq",     "sspstrong",   "readonly",
+      "optnone",      "ssp",                "sspreq",     "sspstrong",
   };
   const char *tok = peek(cur);
   for (size_t i = 0; i < sizeof(harmless) / sizeof(harmless[0]); i++) {
@@ -157,7 +163,16 @@ static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool is_group
       return;
     }
   }
+  if (accept(cur, "readonly")) {
+    *forbids_argmem_write = true;
+    return;
+  }
   if (accept(cur, "readnone")) {
+    *forbids_argmem_read = true;
+    *forbids_argmem_write = true;
+    return;
+  }
+  if (allow_write && accept(cur, "writeonly")) {
     *forbids_argmem_read = true;
     return;
   }
@@ -171,7 +186,7 @@ static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool is_group
     return;
   }
   if (accept(cur, "memory")) {
-    parse_memory_attr(cur, forbids_argmem_read);
+    parse_memory_attr(cur, forbids_argmem_read, forbids_argmem_write, allow_write);
     return;
   }
   if (tok[0] == '"') {
@@ -197,7 +212,7 @@ static void parse_fn_trailing_attrs(cur_t *cur, fn_t *fn) {
       uint32_t id = parse_small(cur, "an attribute group number");
       record_attr_group_ref(fn, id, cur->line, false);
     } else {
-      parse_attr_item(cur, &fn->forbids_argmem_read, false);
+      parse_attr_item(cur, &fn->forbids_argmem_read, &fn->forbids_argmem_write, fn->out_bytes > 0, false);
     }
   }
   if (!accept(cur, "{")) {
@@ -231,10 +246,12 @@ static void validate_fn_attr_groups(const attr_table_t *table, fn_t *fn) {
     (void)parse_small(&cur, "an attribute group number");
     expect(&cur, "=");
     expect(&cur, "{");
-    bool dummy_forbids = false;
-    bool *forbids_ptr = fn->attr_group_is_call[r] ? &dummy_forbids : &fn->forbids_argmem_read;
+    bool dummy_read = false;
+    bool dummy_write = false;
+    bool *read_ptr = fn->attr_group_is_call[r] ? &dummy_read : &fn->forbids_argmem_read;
+    bool *write_ptr = fn->attr_group_is_call[r] ? &dummy_write : &fn->forbids_argmem_write;
     while (cur.pos < cur.count && strcmp(peek(&cur), "}") != 0) {
-      parse_attr_item(&cur, forbids_ptr, true);
+      parse_attr_item(&cur, read_ptr, write_ptr, fn->out_bytes > 0, true);
     }
     expect(&cur, "}");
     if (cur.pos != cur.count) {
@@ -243,9 +260,17 @@ static void validate_fn_attr_groups(const attr_table_t *table, fn_t *fn) {
   }
   if (fn->forbids_argmem_read) {
     for (int i = 0; i < fn->ins_count; i++) {
-      if (fn->ins[i].op == OP_LOAD && fn->ins[i].slot1 == 0) {
+      if (fn->ins[i].op == OP_LOAD && fn->ins[i].slot1 <= 0) {
         unsupported(fn->ins[i].line,
-                    "function attribute forbids argument-memory reads, but body loads from input pointer");
+                    "function attribute forbids argument-memory reads, but body loads from argument pointer");
+      }
+    }
+  }
+  if (fn->forbids_argmem_write) {
+    for (int i = 0; i < fn->ins_count; i++) {
+      if (fn->ins[i].op == OP_STORE && fn->ins[i].slot1 < 0) {
+        unsupported(fn->ins[i].line,
+                    "function attribute forbids argument-memory writes, but body stores to output pointer");
       }
     }
   }

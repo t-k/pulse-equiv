@@ -1,0 +1,4 @@
+RET	SIZE	INIT	CASE
+void	4_single	poison	equal
+scalar_range	8_single	zero	equal
+void	5_multi	poison	missing_write

@@ -42,6 +42,7 @@ enum {
   MAX_LANES = 64,
   MAX_CONTRACT_BYTES = 4096,
   MAX_SLOT_BYTES = 1024,
+  MAX_OUT_BYTES = 64,
   MAX_ATTR_REFS = 64
 };
 
@@ -335,9 +336,16 @@ typedef struct {
 } arg_t;
 
 typedef struct {
+  int param;        /* 0-based parameter index for writable output buffer, or -1 */
+  uint32_t bytes;   /* output buffer size in bytes (0 = disabled, 1..MAX_OUT_BYTES) */
+  bool init_zero;   /* false = uninitialized (poison), true = zero-initialized */
+} out_cfg_t;
+
+typedef struct {
   const char *name;
   int line;
   ty_t ret_ty;
+  bool ret_void;
   range_t ret_range;
   arg_t args[MAX_ARGS];
   int arg_count;
@@ -346,11 +354,18 @@ typedef struct {
   block_t *blocks;
   int block_count;
   bool forbids_argmem_read;
+  bool forbids_argmem_write;
+  int out_param;
+  uint32_t out_bytes;
+  bool out_init_zero;
+  bool out_writeonly;
   uint32_t attr_groups[MAX_ATTR_REFS];
   int attr_group_lines[MAX_ATTR_REFS];
   bool attr_group_is_call[MAX_ATTR_REFS];
   int attr_group_count;
 } fn_t;
+
+static out_cfg_t g_out_cfg = {-1, 0, false};
 
 /* ---------- reading and tokenizing ---------- */
 
@@ -1446,9 +1461,13 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   ins->op = OP_CTTZ;
 }
 
-static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t ret_ty) {
+static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t ret_ty, bool ret_void) {
   if (strcmp(opcode, "ret") == 0) {
     ins->op = OP_RET;
+    if (ret_void) {
+      expect(cur, "void");
+      return;
+    }
     ins->ty = parse_type(cur);
     if (!ty_eq(ins->ty, ret_ty)) {
       unsupported(cur->line, "ret type differs from the function return type");
@@ -1568,7 +1587,7 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
   ins->line = cur->line;
   const char *first = next_tok(cur);
   if (strcmp(first, "ret") == 0 || strcmp(first, "br") == 0 || strcmp(first, "switch") == 0) {
-    parse_terminator(cur, ins, first, ret_ty);
+    parse_terminator(cur, ins, first, ret_ty, fn->ret_void);
     parse_trailer(cur, fn);
     return;
   }
@@ -1659,16 +1678,20 @@ static void parse_define(cur_t *cur, fn_t *fn) {
     } else if (accept(cur, "range")) {
       fn->ret_range = parse_range(cur);
     } else if (!have_type) {
-      fn->ret_ty = parse_type(cur);
+      if (fn->out_bytes > 0 && accept(cur, "void")) {
+        fn->ret_void = true;
+      } else {
+        fn->ret_ty = parse_type(cur);
+      }
       have_type = true;
     } else {
       unsupported(cur->line, "unsupported token '%s' in function header", peek(cur));
     }
   }
-  if (!have_type || fn->ret_ty.kind != TY_INT) {
+  if (!have_type || (!fn->ret_void && fn->ret_ty.kind != TY_INT)) {
     unsupported(cur->line, "function must return an integer of at most %d bits", MAX_SCALAR_BITS);
   }
-  if (fn->ret_range.present && fn->ret_range.bits != fn->ret_ty.bits) {
+  if (fn->ret_range.present && (fn->ret_void || fn->ret_range.bits != fn->ret_ty.bits)) {
     unsupported(cur->line, "return range width does not match the return type");
   }
   cur->pos++; /* @name, already matched by the caller */
@@ -1701,6 +1724,33 @@ static void parse_define(cur_t *cur, fn_t *fn) {
           unsupported(cur->line, "unsupported captures component '%s'", peek(cur));
         }
         expect(cur, ")");
+      } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "writable")) {
+        /* Output parameter is modelled as a writable local buffer. */
+      } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "writeonly")) {
+        fn->out_writeonly = true;
+      } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "initializes")) {
+        /* initializes((lo, hi), ...) promises bytes [lo, hi) are written before return;
+           sound under --out-init poison when hi <= out_bytes because all [0, out_bytes) are checked. */
+        if (fn->out_init_zero) {
+          unsupported(cur->line, "initializes() attribute is not supported with --out-init zero");
+        }
+        expect(cur, "(");
+        bool first_iv = true;
+        while (!accept(cur, ")")) {
+          if (!first_iv) {
+            expect(cur, ",");
+          }
+          first_iv = false;
+          expect(cur, "(");
+          uint64_t lo = (uint64_t)parse_int_const(cur, 64);
+          expect(cur, ",");
+          uint64_t hi = (uint64_t)parse_int_const(cur, 64);
+          expect(cur, ")");
+          if (lo > hi || hi > fn->out_bytes) {
+            unsupported(cur->line, "initializes(%llu, %llu) exceeds --out-bytes %u",
+                        (unsigned long long)lo, (unsigned long long)hi, fn->out_bytes);
+          }
+        }
       } else {
         unsupported(cur->line, "unsupported parameter attribute '%s'", peek(cur));
       }
@@ -1756,6 +1806,9 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   g_file = path;
   check_input_bytes(text, len);
   fn_t *fn = arena_alloc(sizeof(fn_t));
+  fn->out_param = g_out_cfg.param;
+  fn->out_bytes = g_out_cfg.bytes;
+  fn->out_init_zero = g_out_cfg.init_zero;
   fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
   fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
   const char *wanted = fmt_text("@%s", fn_name);
@@ -1913,6 +1966,10 @@ static int slot_of(const fn_t *fn, const char *name) {
   if (name == NULL) {
     return 0;
   }
+  if (fn->out_bytes > 0 && fn->out_param >= 0 && fn->out_param < fn->arg_count &&
+      strcmp(fn->args[fn->out_param].name, name) == 0) {
+    return -1;
+  }
   for (int i = 0; i < fn->ins_count; i++) {
     if (fn->ins[i].dst != NULL && strcmp(fn->ins[i].dst, name) == 0) {
       return fn->ins[i].op == OP_ALLOCA ? i + 1 : fn->ins[i].op == OP_GEP ? fn->ins[i].slot1 : 0;
@@ -1922,7 +1979,16 @@ static int slot_of(const fn_t *fn, const char *name) {
 }
 
 static void resolve_slots(fn_t *fn) {
-  bool any = false;
+  if (fn->out_bytes > 0) {
+    if (fn->out_param < 0 || fn->out_param >= fn->arg_count) {
+      unsupported(fn->line, "--out-param %d is out of range for function with %d parameters", fn->out_param,
+                  fn->arg_count);
+    }
+    if (fn->args[fn->out_param].ty.kind != TY_PTR) {
+      unsupported(fn->line, "--out-param %d must be a pointer parameter", fn->out_param);
+    }
+  }
+  bool any = fn->out_bytes > 0;
   for (int i = 0; i < fn->ins_count; i++) {
     any = any || fn->ins[i].op == OP_ALLOCA;
   }
@@ -1968,7 +2034,7 @@ static void resolve_slots(fn_t *fn) {
       unsupported(ins->line, "a store into the input buffer is not supported (only into a local object)");
     }
     if (ins->op == OP_LIFE) {
-      const ins_t *obj = ins->slot1 ? &fn->ins[ins->slot1 - 1] : NULL;
+      const ins_t *obj = ins->slot1 > 0 ? &fn->ins[ins->slot1 - 1] : NULL;
       if (obj == NULL || strcmp(obj->dst, ins->a.ref) != 0) {
         unsupported(ins->line, "a lifetime marker must name an alloca itself");
       }
@@ -1980,12 +2046,21 @@ static void resolve_slots(fn_t *fn) {
         fn->ins[ins->slot1 - 1].alloca_live = false; /* initially dead (LangRef) */
       }
     }
-    if ((ins->op == OP_LOAD || ins->op == OP_STORE) && ins->slot1 &&
+    if ((ins->op == OP_LOAD || ins->op == OP_STORE) && ins->slot1 > 0 &&
         ins->load_lg > fn->ins[ins->slot1 - 1].load_lg) {
       /* The object is placed at a multiple of its own alignment only; a stronger promise would
          depend on where it lands. */
       unsupported(ins->line, "an access with align %u to an object with align %u is not supported",
                   1U << ins->load_lg, 1U << fn->ins[ins->slot1 - 1].load_lg);
+    }
+    if ((ins->op == OP_LOAD || ins->op == OP_STORE) && ins->slot1 < 0) {
+      if (ins->op == OP_LOAD && fn->out_writeonly) {
+        unsupported(ins->line, "load from a writeonly output parameter is not supported");
+      }
+      if (ins->load_lg > 4) {
+        unsupported(ins->line, "access with align %u on output buffer is not supported (at most 16)",
+                    1U << ins->load_lg);
+      }
     }
     /* Every other use of a pointer to a local object. */
     const opnd_t *uses[4 + MAX_PHI_INCOMING];
@@ -3038,6 +3113,28 @@ static int gep_steps(const ins_t *ins, ins_t steps[3]) {
   return n;
 }
 
+static int out_chunks(uint32_t out_bytes, uint32_t offs[16], uint32_t szs[16]) {
+  int n = 0;
+  uint32_t off = 0;
+  while (off < out_bytes) {
+    uint32_t rem = out_bytes - off;
+    uint32_t sz = rem >= 8 ? 8 : rem >= 4 ? 4 : rem >= 2 ? 2 : 1;
+    offs[n] = off;
+    szs[n] = sz;
+    n++;
+    off += sz;
+  }
+  return n;
+}
+
+static int out_cell_reg(const dump_t *d) {
+  return d->reg_count + d->fn->ins_count;
+}
+
+static int slot_cell_reg(const dump_t *d, int slot1) {
+  return slot1 < 0 ? out_cell_reg(d) : d->reg_count + slot1 - 1;
+}
+
 static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   static const char *const binop[] = {"Add",  "Sub",  "Mul",  "And",     "Or",      "Xor",     "Shl",    "LShr",
                                       "AShr", "UMax", "UMin", "SMax",    "SMin",    "UAddSat", "USubSat", "SAddSat",
@@ -3045,7 +3142,7 @@ static void dump_body_instr(const dump_t *d, const ins_t *ins) {
   int dst = ins->dst != NULL ? dump_reg(d, ins->dst, ins->line) : 0;
   ty_t ptr_ty = {TY_PTR, 1, 0, false};
   ty_t i64 = {TY_INT, 1, 64, false};
-  int cell = d->reg_count + ins->slot1 - 1; /* the register of a local object's state */
+  int cell = slot_cell_reg(d, ins->slot1); /* the register of a local object's state */
   if (ins->op == OP_ALLOCA) {
     sb_add(d->out, "IAlloca %d %d %u %s", dst, cell, ins->alloca_size, ins->alloca_live ? "true" : "false");
     return;
@@ -3183,6 +3280,8 @@ static void dump_terminator(const dump_t *d, const ins_t *ins) {
 }
 
 static void dump_block(const dump_t *d, int block) {
+  static const char *const no_flags =
+      "({ nuw = false; nsw = false; exact = false; disjoint = false; nneg = false; samesign = false })";
   const fn_t *fn = d->fn;
   const block_t *b = &fn->blocks[block];
   int phi_count = 0;
@@ -3201,6 +3300,19 @@ static void dump_block(const dump_t *d, int block) {
     sb_add(d->out, "] }");
   }
   sb_add(d->out, "];\n    body = [");
+  bool emitted = false;
+  if (block == 0 && fn->out_bytes > 0) {
+    int cell = out_cell_reg(d);
+    sb_add(d->out, "\n      IAlloca %d %d %u true", fn->out_param, cell, fn->out_bytes);
+    emitted = true;
+    if (fn->out_init_zero) {
+      uint32_t offs[16], szs[16];
+      int nchunks = out_chunks(fn->out_bytes, offs, szs);
+      for (int c = 0; c < nchunks; c++) {
+        sb_add(d->out, ";\n      IStore %d (TInt %u) (OInt 0) (OInt %u) 0", cell, szs[c] * 8, offs[c]);
+      }
+    }
+  }
   for (int k = phi_count; k + 1 < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
     if (ins->op == OP_PHI) {
@@ -3211,25 +3323,89 @@ static void dump_block(const dump_t *d, int block) {
     ty_t nd_tys[7];
     int nd_n = call_noundef_args(ins, nd_ops, nd_tys);
     for (int j = 0; j < nd_n; j++) {
-      sb_add(d->out, "%s\n      INoundef %s %s", k == phi_count && j == 0 ? "" : ";", dump_ty(nd_tys[j]),
+      sb_add(d->out, "%s\n      INoundef %s %s", emitted ? ";" : "", dump_ty(nd_tys[j]),
              dump_opnd(d, nd_ops[j], nd_tys[j], ins->line));
+      emitted = true;
     }
     int count = gep_steps(ins, steps);
     for (int j = 0; j < count; j++) {
-      sb_add(d->out, "%s\n      ", k == phi_count && nd_n == 0 && j == 0 ? "" : ";");
+      sb_add(d->out, "%s\n      ", emitted ? ";" : "");
       dump_body_instr(d, &steps[j]);
+      emitted = true;
     }
     if (range_after_call(ins)) {
       int dst = dump_reg(d, ins->dst, ins->line);
       sb_add(d->out, ";\n      IRange %d %s (OReg %d) %s", dst, dump_ty(ins->ty), dst, dump_range(ins->result_range));
+      emitted = true;
     }
     if (ins->result_noundef) {
       int dst = dump_reg(d, ins->dst, ins->line);
       sb_add(d->out, ";\n      INoundef %s (OReg %d)", dump_ty(ins->ty), dst);
+      emitted = true;
+    }
+  }
+  const ins_t *term = &fn->ins[b->first + b->count - 1];
+  int packed_reg = -1;
+  uint32_t packed_bits = 0;
+  if (fn->out_bytes > 0 && term->op == OP_RET) {
+    int cell = out_cell_reg(d);
+    int next_r = cell + 1;
+    uint32_t offs[16], szs[16];
+    int nchunks = out_chunks(fn->out_bytes, offs, szs);
+    uint32_t ret_bits = fn->ret_void ? 0 : fn->ret_ty.bits;
+    packed_bits = ret_bits + fn->out_bytes * 8;
+    if (fn->ret_void && nchunks == 1) {
+      int r = next_r++;
+      sb_add(d->out, "%s\n      ISlotLoad %d %d (TInt %u) (OInt 0) 0", emitted ? ";" : "", r, cell, packed_bits);
+      emitted = true;
+      packed_reg = r;
+    } else {
+      int acc = -1;
+      int start_c = 0;
+      if (fn->ret_void) {
+        int ld = next_r++;
+        acc = next_r++;
+        sb_add(d->out, "%s\n      ISlotLoad %d %d (TInt %u) (OInt 0) 0", emitted ? ";" : "", ld, cell, szs[0] * 8);
+        sb_add(d->out, ";\n      ICast %d ZExt %s (TInt %u) (OReg %d) (TInt %u)", acc, no_flags, szs[0] * 8, ld,
+               packed_bits);
+        emitted = true;
+        start_c = 1;
+      } else {
+        const char *ret_op = dump_opnd(d, term->a, term->ty, term->line);
+        if (fn->ret_range.present) {
+          int rv = next_r++;
+          sb_add(d->out, "%s\n      IRange %d (TInt %u) %s %s", emitted ? ";" : "", rv, ret_bits, ret_op,
+                 dump_range(fn->ret_range));
+          emitted = true;
+          ret_op = fmt_text("(OReg %d)", rv);
+        }
+        acc = next_r++;
+        sb_add(d->out, "%s\n      ICast %d ZExt %s (TInt %u) %s (TInt %u)", emitted ? ";" : "", acc, no_flags,
+               ret_bits, ret_op, packed_bits);
+        emitted = true;
+      }
+      for (int c = start_c; c < nchunks; c++) {
+        int ld = next_r++;
+        int z = next_r++;
+        int sh = next_r++;
+        int nxt = next_r++;
+        uint32_t shift = ret_bits + offs[c] * 8;
+        sb_add(d->out, ";\n      ISlotLoad %d %d (TInt %u) (OInt %u) 0", ld, cell, szs[c] * 8, offs[c]);
+        sb_add(d->out, ";\n      ICast %d ZExt %s (TInt %u) (OReg %d) (TInt %u)", z, no_flags, szs[c] * 8, ld,
+               packed_bits);
+        sb_add(d->out, ";\n      IBin %d Shl %s (TInt %u) (OReg %d) (OInt %u)", sh, no_flags, packed_bits, z, shift);
+        sb_add(d->out, ";\n      IBin %d Or %s (TInt %u) (OReg %d) (OReg %d)", nxt, no_flags, packed_bits, acc, sh);
+        acc = nxt;
+      }
+      packed_reg = acc;
     }
   }
   sb_add(d->out, "];\n    term = ");
-  dump_terminator(d, &fn->ins[b->first + b->count - 1]);
+  if (packed_reg >= 0) {
+    sb_add(d->out, "TRet (TInt %u) (OReg %d)", packed_bits, packed_reg);
+  } else {
+    dump_terminator(d, term);
+  }
   sb_add(d->out, " }");
 }
 
@@ -3248,7 +3424,8 @@ static void dump_fstar(const fn_t *fn, sb_t *out) {
   for (int i = 0; i < fn->arg_count; i++) {
     sb_add(out, "%s%s", i == 0 ? "" : "; ", dump_ty(fn->args[i].ty));
   }
-  sb_add(out, "];\n  ret_range = %s;\n  blocks = [\n", dump_range(fn->ret_range));
+  range_t no_range = {0};
+  sb_add(out, "];\n  ret_range = %s;\n  blocks = [\n", dump_range(fn->out_bytes > 0 ? no_range : fn->ret_range));
   for (int block = 0; block < fn->block_count; block++) {
     dump_block(&d, block);
     sb_add(out, block + 1 < fn->block_count ? ";\n" : "\n");
@@ -3324,7 +3501,7 @@ static void tok_body_instr(const dump_t *d, const ins_t *ins) {
   int dst = ins->dst != NULL ? dump_reg(d, ins->dst, ins->line) : 0;
   ty_t ptr_ty = {TY_PTR, 1, 0, false};
   ty_t i64 = {TY_INT, 1, 64, false};
-  int cell = d->reg_count + ins->slot1 - 1; /* the register of a local object's state */
+  int cell = slot_cell_reg(d, ins->slot1); /* the register of a local object's state */
   if (ins->op == OP_ALLOCA) {
     sb_add(out, " 18 %d %d %u", dst, cell, ins->alloca_size);
     tok_bool(out, ins->alloca_live);
@@ -3547,6 +3724,11 @@ static void tok_block(const dump_t *d, int block) {
     }
   }
   int body = 0;
+  uint32_t out_offs[16], out_szs[16];
+  int out_nchunks = fn->out_bytes > 0 ? out_chunks(fn->out_bytes, out_offs, out_szs) : 0;
+  if (block == 0 && fn->out_bytes > 0) {
+    body += 1 + (fn->out_init_zero ? out_nchunks : 0);
+  }
   for (int k = phi_count; k + 1 < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
     ins_t steps[3];
@@ -3555,7 +3737,24 @@ static void tok_block(const dump_t *d, int block) {
     body += call_noundef_args(ins, nd_ops, nd_tys) + gep_steps(ins, steps) + (range_after_call(ins) ? 1 : 0) +
             (ins->result_noundef ? 1 : 0);
   }
+  const ins_t *term = &fn->ins[b->first + b->count - 1];
+  if (fn->out_bytes > 0 && term->op == OP_RET) {
+    if (fn->ret_void) {
+      body += out_nchunks == 1 ? 1 : 2 + 4 * (out_nchunks - 1);
+    } else {
+      body += (fn->ret_range.present ? 1 : 0) + 1 + 4 * out_nchunks;
+    }
+  }
   sb_add(d->out, " %d", body);
+  if (block == 0 && fn->out_bytes > 0) {
+    int cell = out_cell_reg(d);
+    sb_add(d->out, " 18 %d %d %u 1", fn->out_param, cell, fn->out_bytes);
+    if (fn->out_init_zero) {
+      for (int c = 0; c < out_nchunks; c++) {
+        sb_add(d->out, " 22 %d 0 %u 1 0 1 %u 0", cell, out_szs[c] * 8, out_offs[c]);
+      }
+    }
+  }
   for (int k = phi_count; k + 1 < b->count; k++) {
     const ins_t *ins = &fn->ins[b->first + k];
     if (ins->op == OP_PHI) {
@@ -3588,7 +3787,60 @@ static void tok_block(const dump_t *d, int block) {
       sb_add(d->out, " 0 %d", dst);
     }
   }
-  tok_terminator(d, &fn->ins[b->first + b->count - 1]);
+  if (fn->out_bytes > 0 && term->op == OP_RET) {
+    int cell = out_cell_reg(d);
+    int next_r = cell + 1;
+    uint32_t ret_bits = fn->ret_void ? 0 : fn->ret_ty.bits;
+    uint32_t packed_bits = ret_bits + fn->out_bytes * 8;
+    int packed_reg = -1;
+    if (fn->ret_void && out_nchunks == 1) {
+      int r = next_r++;
+      sb_add(d->out, " 21 %d %d 0 %u 1 0 0", r, cell, packed_bits);
+      packed_reg = r;
+    } else {
+      int acc = -1;
+      int start_c = 0;
+      if (fn->ret_void) {
+        int ld = next_r++;
+        acc = next_r++;
+        sb_add(d->out, " 21 %d %d 0 %u 1 0 0", ld, cell, out_szs[0] * 8);
+        sb_add(d->out, " 2 %d 0 0 0 0 0 0 0 0 %u 0 %d 0 %u", acc, out_szs[0] * 8, ld, packed_bits);
+        start_c = 1;
+      } else {
+        int rv = -1;
+        if (fn->ret_range.present) {
+          rv = next_r++;
+          sb_add(d->out, " 16 %d 0 %u", rv, ret_bits);
+          tok_opnd(d, term->a, term->ty, term->line);
+          tok_range(d->out, fn->ret_range);
+        }
+        acc = next_r++;
+        sb_add(d->out, " 2 %d 0 0 0 0 0 0 0 0 %u", acc, ret_bits);
+        if (rv >= 0) {
+          sb_add(d->out, " 0 %d", rv);
+        } else {
+          tok_opnd(d, term->a, term->ty, term->line);
+        }
+        sb_add(d->out, " 0 %u", packed_bits);
+      }
+      for (int c = start_c; c < out_nchunks; c++) {
+        int ld = next_r++;
+        int z = next_r++;
+        int sh = next_r++;
+        int nxt = next_r++;
+        uint32_t shift = ret_bits + out_offs[c] * 8;
+        sb_add(d->out, " 21 %d %d 0 %u 1 %u 0", ld, cell, out_szs[c] * 8, out_offs[c]);
+        sb_add(d->out, " 2 %d 0 0 0 0 0 0 0 0 %u 0 %d 0 %u", z, out_szs[c] * 8, ld, packed_bits);
+        sb_add(d->out, " 0 %d 6 0 0 0 0 0 0 0 %u 0 %d 1 %u", sh, packed_bits, z, shift);
+        sb_add(d->out, " 0 %d 4 0 0 0 0 0 0 0 %u 0 %d 0 %d", nxt, packed_bits, acc, sh);
+        acc = nxt;
+      }
+      packed_reg = acc;
+    }
+    sb_add(d->out, " 0 0 %u 0 %d", packed_bits, packed_reg);
+  } else {
+    tok_terminator(d, term);
+  }
 }
 
 static void dump_tokens(const fn_t *fn, sb_t *out) {
@@ -3606,7 +3858,8 @@ static void dump_tokens(const fn_t *fn, sb_t *out) {
   for (int i = 0; i < fn->arg_count; i++) {
     tok_ty(out, fn->args[i].ty);
   }
-  tok_range(out, fn->ret_range);
+  range_t no_range = {0};
+  tok_range(out, fn->out_bytes > 0 ? no_range : fn->ret_range);
   sb_add(out, " %d", fn->block_count);
   for (int block = 0; block < fn->block_count; block++) {
     tok_block(&d, block);
@@ -3675,9 +3928,9 @@ static int usage(void) {
                   "  Writes an SMT-LIB2 script to stdout. Query 1: A undefined. Query 2: B undefined.\n"
                   "  Query 3: return values differ. Equal means all three are unsat.\n"
                   "  --only K emits query K alone and asks the solver for the witness.\n"
-                  "       pequiv fstar --fn FILE FUNCTION\n"
+                  "       pequiv fstar --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
                   "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n"
-                  "       pequiv tokens --fn FILE FUNCTION\n"
+                  "       pequiv tokens --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
                   "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n");
   return 2;
 }
@@ -3695,15 +3948,50 @@ int main(int argc, char **argv) {
   const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
   uint32_t bytes = 0;
   uint32_t only = 0;
-  if (argc == 5 && strcmp(argv[1], "fstar") == 0 && strcmp(argv[2], "--fn") == 0 && is_function_name(argv[4])) {
-    sb_t term = {0};
-    dump_fstar(parse_module(argv[3], argv[4]), &term);
-    return write_out(&term);
-  }
-  if (argc == 5 && strcmp(argv[1], "tokens") == 0 && strcmp(argv[2], "--fn") == 0 && is_function_name(argv[4])) {
-    sb_t list = {0};
-    dump_tokens(parse_module(argv[3], argv[4]), &list);
-    return write_out(&list);
+  if (argc >= 5 && (strcmp(argv[1], "fstar") == 0 || strcmp(argv[1], "tokens") == 0)) {
+    bool is_tokens = strcmp(argv[1], "tokens") == 0;
+    const char *fn_file = NULL, *fn_name = NULL;
+    g_out_cfg = (out_cfg_t){-1, 0, false};
+    bool saw_out_init = false;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "--fn") == 0 && i + 2 < argc) {
+        fn_file = argv[i + 1];
+        fn_name = argv[i + 2];
+        i += 2;
+      } else if (strcmp(argv[i], "--out-param") == 0 && i + 1 < argc) {
+        g_out_cfg.param = (int)parse_cli_number(argv[++i], 0, MAX_ARGS - 1, "out-param");
+      } else if (strcmp(argv[i], "--out-bytes") == 0 && i + 1 < argc) {
+        g_out_cfg.bytes = parse_cli_number(argv[++i], 1, MAX_OUT_BYTES, "out-bytes");
+      } else if (strcmp(argv[i], "--out-init") == 0 && i + 1 < argc) {
+        const char *mode = argv[++i];
+        if (strcmp(mode, "poison") == 0) {
+          g_out_cfg.init_zero = false;
+        } else if (strcmp(mode, "zero") == 0) {
+          g_out_cfg.init_zero = true;
+        } else {
+          fprintf(stderr, "unsupported: --out-init must be 'poison' or 'zero'\n");
+          return 2;
+        }
+        saw_out_init = true;
+      } else {
+        return usage();
+      }
+    }
+    if (fn_file == NULL || fn_name == NULL || !is_function_name(fn_name)) {
+      return usage();
+    }
+    if ((g_out_cfg.param >= 0) != (g_out_cfg.bytes > 0) || (saw_out_init && g_out_cfg.bytes == 0)) {
+      fprintf(stderr, "unsupported: --out-param and --out-bytes must be given together\n");
+      return 2;
+    }
+    sb_t out = {0};
+    const fn_t *fn = parse_module(fn_file, fn_name);
+    if (is_tokens) {
+      dump_tokens(fn, &out);
+    } else {
+      dump_fstar(fn, &out);
+    }
+    return write_out(&out);
   }
   if (argc < 2 || strcmp(argv[1], "emit") != 0) {
     return usage();

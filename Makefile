@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle clean
+.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-span-synth clean
 
 all: build/pequiv
 
@@ -76,6 +76,16 @@ test-tfuzz-smoke: build/pequiv-tfuzz
 # Independent-oracle cross-check (llvm-as + native clang execution) across test/cases.tsv.
 test-oracle: build/pequiv
 	PEQUIV=build/pequiv python3 test/oracle-corpus.py
+
+# Checked-path tests for IEEE 754 f64, writable output buffers, and span certificate synthesis.
+test-f64: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv python3 test/f64.py
+
+test-outbuf: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv python3 test/outbuf.py
+
+test-span-synth: build/pequiv verify-fstar
+	python3 test/span-synth.py
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).
 test-consumers: build/pequiv

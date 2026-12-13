@@ -1,0 +1,9 @@
+# Writable output buffer verification matrix (test/outbuf.py).
+# RET:    void, scalar, scalar_range
+# SIZE:   4_single, 5_multi, 8_single
+# INIT:   poison, zero
+# CASE:   equal, wrong_byte, missing_write, oob_store
+RET:    void, scalar, scalar_range
+SIZE:   4_single, 5_multi, 8_single
+INIT:   poison, zero
+CASE:   equal, wrong_byte, missing_write, oob_store

@@ -1,15 +1,18 @@
 #!/bin/bash
-# usage: check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL
+# usage: check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL [--out-param K --out-bytes M [--out-init poison|zero]]
 # Translates both functions to number lists (`pequiv tokens`) and runs the checker compiled from
 # the verified F* development (build/pair-checker, `make build/pair-checker`) on them.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHECKER="$ROOT/build/pair-checker"
-if [ "$#" -ne 6 ]; then
-  echo "usage: check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL" >&2
+if [ "$#" -lt 6 ]; then
+  echo "usage: check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL [--out-param K --out-bytes M [--out-init poison|zero]]" >&2
   exit 4
 fi
-for n in "$5" "$6"; do
+A_LL="$1"; FN_A="$2"; B_LL="$3"; FN_B="$4"; BYTES="$5"; FUEL="$6"
+shift 6
+OUT_FLAGS=("$@")
+for n in "$BYTES" "$FUEL"; do
   case "$n" in
     '' | *[!0-9]*) echo "check-pair: BYTES and FUEL must be numbers" >&2; exit 4 ;;
   esac
@@ -45,17 +48,17 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
 trap 'st=$?; rm -rf "$work"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then echo "check-pair.sh: stopped before a verdict" >&2; st=4; fi; exit "$st"' EXIT
 # The translator refuses IR outside the accepted subset; that is a verdict too.
 translate() { # FILE FN OUT SIDE
-  if ! "$ROOT/build/pequiv" tokens --fn "$1" "$2" > "$3" 2> "$3.err"; then
+  if ! "$ROOT/build/pequiv" tokens --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3" 2> "$3.err"; then
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
 }
-translate "$1" "$2" "$work/a.tokens" A
-translate "$3" "$4" "$work/b.tokens" B
+translate "$A_LL" "$FN_A" "$work/a.tokens" A
+translate "$B_LL" "$FN_B" "$work/b.tokens" B
 # A run that exceeds the limit proves nothing: report it as Unknown.
 limit="${PEQUIV_TIME_LIMIT:-300}"
 rc=0
-perl "$ROOT/tools/run-limited.pl" "$limit" "$CHECKER" "$work" "$SOLVER" "$5" "$6" "$work/a.tokens" "$work/b.tokens" || rc=$?
+perl "$ROOT/tools/run-limited.pl" "$limit" "$CHECKER" "$work" "$SOLVER" "$BYTES" "$FUEL" "$work/a.tokens" "$work/b.tokens" || rc=$?
 if [ "$rc" = 142 ]; then echo "verdict: Unknown (no answer within ${limit}s)"; rc=2; fi
 finished=1
 exit "$rc"
