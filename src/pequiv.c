@@ -259,6 +259,8 @@ typedef enum {
   OP_STORE,  /* store of a (type ty) through the pointer b, align 2^load_lg; no dst */
   OP_LIFE,   /* llvm.lifetime.start (life_start) or .end on the pointer a, life_size bytes; no dst */
   OP_FREEZE,
+  OP_OVF,     /* call { iN, i1 } @llvm.{u,s}{add,sub,mul}.with.overflow.iN (lowered before emit) */
+  OP_EXTRACT, /* extractvalue { iN, i1 } %ovf, 0|1 (lowered before emit) */
   OP_BR,
   OP_CONDBR,
   OP_SWITCH,
@@ -282,7 +284,8 @@ typedef struct {
   opnd_t a, b, c;
   bool nuw, nsw, exact, disjoint, nneg, samesign;
   const char *pred;
-  int fpred; /* index into fpred_names for OP_FCMP */
+  int fpred;     /* index into fpred_names for OP_FCMP */
+  int ovf_kind;  /* 0=uadd, 1=sadd, 2=usub, 3=ssub, 4=umul, 5=smul for OP_OVF; 0|1 index for OP_EXTRACT */
   bool zero_is_poison; /* also is_int_min_poison of llvm.abs */
   int reduce_op; /* index into reduce_names */
   int un_op;     /* index into un_names */
@@ -1406,6 +1409,77 @@ static bool parse_intrinsic_tbl(cur_t *cur, ins_t *ins, const char *callee) {
 /* Modelled calls: llvm.cttz.iN on scalars, llvm.vector.reduce.<op> on integer vectors,
    the binary intrinsics above and llvm.bswap/ctpop/abs on scalars and integer vectors,
    llvm.fshl/fshr and llvm.ucmp/scmp on scalars, and the CRC instructions (checked path only). */
+static bool parse_ovf_call(cur_t *cur, ins_t *ins) {
+  static const char *const ovf_names[6] = {
+      "uadd.with.overflow.", "sadd.with.overflow.", "usub.with.overflow.",
+      "ssub.with.overflow.", "umul.with.overflow.", "smul.with.overflow.",
+  };
+  if (ins->result_range.present || ins->result_noundef) {
+    unsupported(cur->line, "range or noundef return attribute on with.overflow call is not supported");
+  }
+  ty_t elem = parse_int_type(cur);
+  expect(cur, ",");
+  expect(cur, "i1");
+  expect(cur, "}");
+  const char *callee = next_tok(cur);
+  int kind = -1;
+  for (int i = 0; i < 6; i++) {
+    if (strcmp(callee, fmt_text("@llvm.%si%u", ovf_names[i], elem.bits)) == 0) {
+      kind = i;
+      break;
+    }
+  }
+  if (kind < 0) {
+    unsupported(cur->line, "call returning aggregate to '%s' is not supported", callee);
+  }
+  if ((kind == 4 || kind == 5) && elem.bits > MAX_SCALAR_BITS / 2) {
+    unsupported(cur->line, "with.overflow mul above %d bits is not supported", MAX_SCALAR_BITS / 2);
+  }
+  expect(cur, "(");
+  opnd_t args[2];
+  for (int k = 0; k < 2; k++) {
+    if (k > 0) {
+      expect(cur, ",");
+    }
+    if (!ty_eq(parse_type(cur), elem)) {
+      unsupported(cur->line, "argument type of '%s' differs from its result type", callee);
+    }
+    while (accept(cur, "noundef")) {
+      ins->arg_noundef[k] = true;
+    }
+    args[k] = parse_operand(cur, elem);
+  }
+  expect(cur, ")");
+  ins->op = OP_OVF;
+  ins->ty = elem;
+  ins->ovf_kind = kind;
+  ins->a = args[0];
+  ins->b = args[1];
+  return true;
+}
+
+static void parse_extractvalue(cur_t *cur, ins_t *ins) {
+  expect(cur, "{");
+  ty_t elem = parse_int_type(cur);
+  expect(cur, ",");
+  expect(cur, "i1");
+  expect(cur, "}");
+  const char *src = next_tok(cur);
+  if (src[0] != '%' || src[1] == '\0') {
+    unsupported(cur->line, "extractvalue operand must be a register, found '%s'", src);
+  }
+  expect(cur, ",");
+  uint32_t idx = parse_small(cur, "an extractvalue index");
+  if (idx > 1) {
+    unsupported(cur->line, "extractvalue index %u out of range for { i%u, i1 }", idx, elem.bits);
+  }
+  ins->op = OP_EXTRACT;
+  ins->src_ty = elem;
+  ins->a.ref = src;
+  ins->ovf_kind = (int)idx;
+  ins->ty = idx == 0 ? elem : (ty_t){TY_INT, 1, 1, false};
+}
+
 static void parse_call(cur_t *cur, ins_t *ins) {
   for (;;) {
     if (accept(cur, "range")) {
@@ -1415,6 +1489,10 @@ static void parse_call(cur_t *cur, ins_t *ins) {
     } else {
       break;
     }
+  }
+  if (accept(cur, "{")) {
+    (void)parse_ovf_call(cur, ins);
+    return;
   }
   ins->ty = parse_type(cur);
   const char *callee = next_tok(cur);
@@ -1654,6 +1732,8 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
     parse_alloca(cur, ins);
   } else if (strcmp(opcode, "call") == 0) {
     parse_call(cur, ins);
+  } else if (strcmp(opcode, "extractvalue") == 0) {
+    parse_extractvalue(cur, ins);
   } else {
     unsupported(cur->line, "unsupported instruction '%s'", opcode);
   }
@@ -1776,6 +1856,7 @@ static const char *entry_label(const fn_t *fn) {
   return fmt_text("%d", unnamed);
 }
 
+static void lower_ovf(fn_t *fn);
 static void resolve_slots(fn_t *fn);
 
 /* The model takes the allocation size of iN (N = 8 .. 128) to be N / 8 bytes, which is the getelementptr
@@ -1953,6 +2034,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   if (!little_endian) {
     unsupported(0, "big-endian datalayout is not supported");
   }
+  lower_ovf(fn);
   resolve_slots(fn);
   validate_fn_attr_groups(&attr_table, fn);
   return fn;
@@ -1973,6 +2055,195 @@ static fn_t *parse_module(const char *path, const char *fn_name) {
  * IR (PEquiv.IR.IAlloca), so they may reach only a getelementptr base, the pointer of a load or a
  * store, and llvm.lifetime; every other use is refused. The SMT path refuses local objects.
  */
+
+static opnd_t make_const_opnd(uint32_t bits, u128 val) {
+  u128 *lv = arena_alloc(sizeof(u128));
+  *lv = val;
+  opnd_t o = {NULL, bv_lit(bits, val), lv, 1};
+  return o;
+}
+
+static opnd_t make_reg_opnd(const char *name) {
+  opnd_t o = {name, NULL, NULL, 0};
+  return o;
+}
+
+static void push_lowered(ins_t *dst_arr, int *count, const ins_t *ins) {
+  if (*count >= MAX_INSTRUCTIONS) {
+    unsupported(ins->line, "more than %d instructions after lowering with.overflow", MAX_INSTRUCTIONS);
+  }
+  dst_arr[(*count)++] = *ins;
+}
+
+static void lower_ovf(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_OVF || fn->ins[i].op == OP_EXTRACT) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  typedef struct {
+    const char *orig;
+    const char *val_reg;
+    const char *flag_reg;
+    ty_t elem_ty;
+  } ovf_map_t;
+  ovf_map_t *maps = arena_alloc(sizeof(ovf_map_t) * (size_t)fn->ins_count);
+  int map_count = 0;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_OVF) {
+      maps[map_count].orig = fn->ins[i].dst;
+      maps[map_count].val_reg = fmt_text("%%__ovf_v_%d", map_count);
+      maps[map_count].flag_reg = fmt_text("%%__ovf_f_%d", map_count);
+      maps[map_count].elem_ty = fn->ins[i].ty;
+      map_count++;
+    }
+  }
+
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int ovf_seq = 0;
+  ty_t i1_ty = {TY_INT, 1, 1, false};
+
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op == OP_OVF) {
+        int id = ovf_seq++;
+        const char *vr = maps[id].val_reg;
+        const char *fr = maps[id].flag_reg;
+        ty_t t = src->ty;
+        int line = src->line;
+        ins_t v = {0};
+        v.line = line;
+        v.dst = vr;
+        v.ty = t;
+        v.a = src->a;
+        v.b = src->b;
+        v.arg_noundef[0] = src->arg_noundef[0];
+        v.arg_noundef[1] = src->arg_noundef[1];
+        if (src->ovf_kind == 0) {
+          v.op = OP_ADD;
+          push_lowered(out, &out_count, &v);
+          ins_t f = {0};
+          f.line = line; f.op = OP_ICMP; f.dst = fr; f.pred = "ult"; f.src_ty = t; f.ty = i1_ty;
+          f.a = make_reg_opnd(vr); f.b = src->a;
+          push_lowered(out, &out_count, &f);
+        } else if (src->ovf_kind == 1) {
+          v.op = OP_ADD;
+          push_lowered(out, &out_count, &v);
+          const char *t1 = fmt_text("%%__ovf_t1_%d", id);
+          const char *t2 = fmt_text("%%__ovf_t2_%d", id);
+          const char *t3 = fmt_text("%%__ovf_t3_%d", id);
+          ins_t x1 = {0}; x1.line = line; x1.op = OP_XOR; x1.dst = t1; x1.ty = t; x1.a = src->a; x1.b = make_reg_opnd(vr);
+          ins_t x2 = {0}; x2.line = line; x2.op = OP_XOR; x2.dst = t2; x2.ty = t; x2.a = src->b; x2.b = make_reg_opnd(vr);
+          ins_t a3 = {0}; a3.line = line; a3.op = OP_AND; a3.dst = t3; a3.ty = t; a3.a = make_reg_opnd(t1); a3.b = make_reg_opnd(t2);
+          ins_t f = {0}; f.line = line; f.op = OP_ICMP; f.dst = fr; f.pred = "slt"; f.src_ty = t; f.ty = i1_ty;
+          f.a = make_reg_opnd(t3); f.b = make_const_opnd(t.bits, 0);
+          push_lowered(out, &out_count, &x1);
+          push_lowered(out, &out_count, &x2);
+          push_lowered(out, &out_count, &a3);
+          push_lowered(out, &out_count, &f);
+        } else if (src->ovf_kind == 2) {
+          v.op = OP_SUB;
+          push_lowered(out, &out_count, &v);
+          ins_t f = {0};
+          f.line = line; f.op = OP_ICMP; f.dst = fr; f.pred = "ult"; f.src_ty = t; f.ty = i1_ty;
+          f.a = src->a; f.b = src->b;
+          push_lowered(out, &out_count, &f);
+        } else if (src->ovf_kind == 3) {
+          v.op = OP_SUB;
+          push_lowered(out, &out_count, &v);
+          const char *t1 = fmt_text("%%__ovf_t1_%d", id);
+          const char *t2 = fmt_text("%%__ovf_t2_%d", id);
+          const char *t3 = fmt_text("%%__ovf_t3_%d", id);
+          ins_t x1 = {0}; x1.line = line; x1.op = OP_XOR; x1.dst = t1; x1.ty = t; x1.a = src->a; x1.b = src->b;
+          ins_t x2 = {0}; x2.line = line; x2.op = OP_XOR; x2.dst = t2; x2.ty = t; x2.a = src->a; x2.b = make_reg_opnd(vr);
+          ins_t a3 = {0}; a3.line = line; a3.op = OP_AND; a3.dst = t3; a3.ty = t; a3.a = make_reg_opnd(t1); a3.b = make_reg_opnd(t2);
+          ins_t f = {0}; f.line = line; f.op = OP_ICMP; f.dst = fr; f.pred = "slt"; f.src_ty = t; f.ty = i1_ty;
+          f.a = make_reg_opnd(t3); f.b = make_const_opnd(t.bits, 0);
+          push_lowered(out, &out_count, &x1);
+          push_lowered(out, &out_count, &x2);
+          push_lowered(out, &out_count, &a3);
+          push_lowered(out, &out_count, &f);
+        } else if (src->ovf_kind == 4) {
+          v.op = OP_MUL;
+          push_lowered(out, &out_count, &v);
+          ty_t wt = {TY_INT, 1, t.bits * 2, false};
+          const char *za = fmt_text("%%__ovf_za_%d", id);
+          const char *zb = fmt_text("%%__ovf_zb_%d", id);
+          const char *pr = fmt_text("%%__ovf_p_%d", id);
+          const char *hi = fmt_text("%%__ovf_hi_%d", id);
+          ins_t c1 = {0}; c1.line = line; c1.op = OP_ZEXT; c1.dst = za; c1.src_ty = t; c1.ty = wt; c1.a = src->a;
+          ins_t c2 = {0}; c2.line = line; c2.op = OP_ZEXT; c2.dst = zb; c2.src_ty = t; c2.ty = wt; c2.a = src->b;
+          ins_t pm = {0}; pm.line = line; pm.op = OP_MUL; pm.dst = pr; pm.ty = wt; pm.a = make_reg_opnd(za); pm.b = make_reg_opnd(zb);
+          ins_t sh = {0}; sh.line = line; sh.op = OP_LSHR; sh.dst = hi; sh.ty = wt; sh.a = make_reg_opnd(pr); sh.b = make_const_opnd(wt.bits, t.bits);
+          ins_t f = {0}; f.line = line; f.op = OP_ICMP; f.dst = fr; f.pred = "ne"; f.src_ty = wt; f.ty = i1_ty;
+          f.a = make_reg_opnd(hi); f.b = make_const_opnd(wt.bits, 0);
+          push_lowered(out, &out_count, &c1);
+          push_lowered(out, &out_count, &c2);
+          push_lowered(out, &out_count, &pm);
+          push_lowered(out, &out_count, &sh);
+          push_lowered(out, &out_count, &f);
+        } else {
+          v.op = OP_MUL;
+          push_lowered(out, &out_count, &v);
+          ty_t wt = {TY_INT, 1, t.bits * 2, false};
+          const char *sa = fmt_text("%%__ovf_sa_%d", id);
+          const char *sb = fmt_text("%%__ovf_sb_%d", id);
+          const char *pr = fmt_text("%%__ovf_p_%d", id);
+          const char *tr = fmt_text("%%__ovf_tr_%d", id);
+          const char *se = fmt_text("%%__ovf_se_%d", id);
+          ins_t c1 = {0}; c1.line = line; c1.op = OP_SEXT; c1.dst = sa; c1.src_ty = t; c1.ty = wt; c1.a = src->a;
+          ins_t c2 = {0}; c2.line = line; c2.op = OP_SEXT; c2.dst = sb; c2.src_ty = t; c2.ty = wt; c2.a = src->b;
+          ins_t pm = {0}; pm.line = line; pm.op = OP_MUL; pm.dst = pr; pm.ty = wt; pm.a = make_reg_opnd(sa); pm.b = make_reg_opnd(sb);
+          ins_t ct = {0}; ct.line = line; ct.op = OP_TRUNC; ct.dst = tr; ct.src_ty = wt; ct.ty = t; ct.a = make_reg_opnd(pr);
+          ins_t cs = {0}; cs.line = line; cs.op = OP_SEXT; cs.dst = se; cs.src_ty = t; cs.ty = wt; cs.a = make_reg_opnd(tr);
+          ins_t f = {0}; f.line = line; f.op = OP_ICMP; f.dst = fr; f.pred = "ne"; f.src_ty = wt; f.ty = i1_ty;
+          f.a = make_reg_opnd(pr); f.b = make_reg_opnd(se);
+          push_lowered(out, &out_count, &c1);
+          push_lowered(out, &out_count, &c2);
+          push_lowered(out, &out_count, &pm);
+          push_lowered(out, &out_count, &ct);
+          push_lowered(out, &out_count, &cs);
+          push_lowered(out, &out_count, &f);
+        }
+      } else if (src->op == OP_EXTRACT) {
+        int found = -1;
+        for (int m = 0; m < map_count; m++) {
+          if (strcmp(maps[m].orig, src->a.ref) == 0) {
+            found = m;
+            break;
+          }
+        }
+        if (found < 0 || !ty_eq(maps[found].elem_ty, src->src_ty)) {
+          unsupported(src->line, "extractvalue operand '%s' is not a matching with.overflow result", src->a.ref);
+        }
+        ins_t bc = {0};
+        bc.line = src->line;
+        bc.op = OP_BITCAST;
+        bc.dst = src->dst;
+        bc.ty = src->ty;
+        bc.src_ty = src->ty;
+        bc.a = make_reg_opnd(src->ovf_kind == 0 ? maps[found].val_reg : maps[found].flag_reg);
+        push_lowered(out, &out_count, &bc);
+      } else {
+        push_lowered(out, &out_count, src);
+      }
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
 
 static int slot_of(const fn_t *fn, const char *name) {
   if (name == NULL) {
@@ -2954,6 +3225,10 @@ static void emit_instr(emit_t *em, const ins_t *ins, int block, const char *reac
       break;
     case OP_FCMP:
       emit_fcmp(em, ins);
+      break;
+    case OP_OVF:
+    case OP_EXTRACT:
+      unsupported(ins->line, "internal: unlowered with.overflow instruction");
       break;
     case OP_BR:
     case OP_CONDBR:

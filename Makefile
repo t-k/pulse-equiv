@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-span-synth test-tcb clean
+.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -83,6 +83,9 @@ test-f64: build/pequiv build/pair-checker
 
 test-outbuf: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv python3 test/outbuf.py
+
+test-ovf: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv python3 test/ovf.py
 
 test-span-synth: build/pequiv verify-fstar
 	python3 test/span-synth.py
