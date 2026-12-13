@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$source" ] && [ -n "$target" ] && [ -n "$out" ] || { echo "emit-fn-ir.sh: missing argument" >&2; exit 2; }
 
-"$cc" -x c -std=c11 -target "$target" -O2 -fno-vectorize -fno-slp-vectorize \
+"$cc" -x c -std=c11 -target "$target" -O2 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize \
   -I"$(dirname "$source")" ${flags[@]+"${flags[@]}"} -S -emit-llvm -o "$out" "$source"
 {
   echo "; pequiv provenance"

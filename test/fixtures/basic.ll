@@ -10,7 +10,7 @@ define i32 @ret_b0(ptr %0) {
 
 define i32 @ret_b0_gep(ptr noundef readonly captures(none) %0) local_unnamed_addr {
   %2 = getelementptr inbounds nuw i8, ptr %0, i64 0
-  %3 = load i8, ptr %2, align 1, !tbaa !0
+  %3 = load i8, ptr %2, align 1
   %4 = zext i8 %3 to i32
   ret i32 %4
 }

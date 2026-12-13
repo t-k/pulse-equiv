@@ -149,6 +149,26 @@ def main() -> int:
             print(f"FAIL report collision guard: rc={r.returncode}")
             fails += 1
 
+        # 6. Release archive layout (bin/pequiv without build/) works with PEQUIV unset
+        import shutil
+        rel = os.path.join(tmp, "release-pkg")
+        os.makedirs(os.path.join(rel, "bin"), exist_ok=True)
+        shutil.copy2(PEQUIV, os.path.join(rel, "bin", "pequiv"))
+        shutil.copytree(os.path.join(ROOT, "scripts"), os.path.join(rel, "scripts"))
+        shutil.copytree(os.path.join(ROOT, "tools"), os.path.join(rel, "tools"))
+        clean_env = {k: v for k, v in os.environ.items() if k != "PEQUIV"}
+        r = subprocess.run(
+            [sys.executable, os.path.join(rel, "tools", "pequiv-compare.py"),
+             "--mode", "smt", "--a", ll, "id", "--b", ll, "id2", "--bytes", "1", "--json"],
+            capture_output=True, text=True, env=clean_env,
+        )
+        d = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+        if r.returncode == 0 and d.get("verdict") == "OracleEqual" and d.get("contract", {}).get("shared_input_buffer") is True:
+            passed += 1
+        else:
+            print(f"FAIL release archive layout: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+            fails += 1
+
     print(f"compare: passed={passed}, failed={fails}, skipped={skipped}")
     return 0 if fails == 0 else 1
 

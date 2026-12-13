@@ -29,7 +29,7 @@ case "$fn" in *[!A-Za-z0-9_]*) echo "emit-span-ir.sh: bad function name" >&2; ex
 {
   cat "$source"
   printf '\n__attribute__((flatten)) bool pequiv_entry(const uint8_t *p, size_t n) { return %s(p, n); }\n' "$fn"
-} | "$cc" -x c -std=c11 -target "$target" -O2 -fno-vectorize -fno-slp-vectorize \
+} | "$cc" -x c -std=c11 -target "$target" -O2 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize \
     -I"$(dirname "$source")" ${flags[@]+"${flags[@]}"} -S -emit-llvm -o "$out" -
 {
   echo "; pequiv provenance"

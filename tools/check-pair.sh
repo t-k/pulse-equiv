@@ -5,6 +5,13 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHECKER="$ROOT/build/pair-checker"
+if [ -x "$ROOT/build/pequiv" ]; then
+  PEQUIV_BIN="$ROOT/build/pequiv"
+elif [ -x "$ROOT/bin/pequiv" ]; then
+  PEQUIV_BIN="$ROOT/bin/pequiv"
+else
+  PEQUIV_BIN="$ROOT/build/pequiv"
+fi
 if [ "$#" -lt 6 ]; then
   echo "usage: check-pair.sh A.ll FN_A B.ll FN_B BYTES FUEL [--out-param K --out-bytes M [--out-init poison|zero]]" >&2
   exit 4
@@ -74,11 +81,11 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/pequiv-pair.XXXXXX")"
 trap 'st=$?; rm -rf "$work"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then echo "check-pair.sh: stopped before a verdict" >&2; st=4; fi; exit "$st"' EXIT
 # The translator refuses IR outside the accepted subset; that is a verdict too.
 translate() { # FILE FN OUT SIDE
-  if ! "$ROOT/build/pequiv" tokens --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3" 2> "$3.err"; then
+  if ! "$PEQUIV_BIN" tokens --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3" 2> "$3.err"; then
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
-  if ! "$ROOT/build/pequiv" sig --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3.sig" 2> "$3.err"; then
+  if ! "$PEQUIV_BIN" sig --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3.sig" 2> "$3.err"; then
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
@@ -96,7 +103,9 @@ if [ "$SIG_A" != "$SIG_B" ]; then
   exit 3
 fi
 if [ "${#OUT_FLAGS[@]}" -gt 0 ]; then
-  echo "contract: disjoint output buffer, 16-byte aligned base, init=$OUT_INIT (${OUT_FLAGS[*]})"
+  echo "contract: shared input buffer ($BYTES bytes, 16-byte aligned); disjoint output buffer, 16-byte aligned base, init=$OUT_INIT (${OUT_FLAGS[*]})"
+else
+  echo "contract: shared input buffer ($BYTES bytes, 16-byte aligned)"
 fi
 # A run that exceeds the limit proves nothing: report it as Unknown.
 limit="${PEQUIV_TIME_LIMIT:-300}"

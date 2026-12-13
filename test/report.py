@@ -38,7 +38,7 @@ def main() -> int:
         and rep["checked"] is False
         and rep["proof_checked"] is False
         and rep["exit_code"] == 0
-        and rep["contract"] == {"bytes": 1, "alignment": 16}
+        and rep["contract"] == {"bytes": 1, "alignment": 16, "shared_input_buffer": True}
         and rep["side_a"]["sha256"] == sha256(basic)
         and rep["side_b"]["sha256"] == sha256(basic)
     ):

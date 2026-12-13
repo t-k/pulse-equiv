@@ -194,7 +194,9 @@ def main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     t0 = time.monotonic()
     pequiv_rev, pequiv_dirty = git_info(PEQUIV_ROOT)
-    default_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
+    build_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
+    bin_pequiv = os.path.join(PEQUIV_ROOT, "bin", "pequiv")
+    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
     env = dict(os.environ)
     if "PEQUIV" not in env:
         env["PEQUIV"] = default_pequiv
@@ -417,6 +419,7 @@ def main(argv=None) -> int:
         "contract": {
             "bytes": nbytes,
             "alignment": 16,
+            "shared_input_buffer": True,
             "timeout_s": timeout,
             **({"fuel": fuel} if mode == "checked" else {}),
         },

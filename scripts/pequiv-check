@@ -9,7 +9,16 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-pequiv=${PEQUIV:-$here/../build/pequiv}
+root=$(cd "$here/.." && pwd)
+if [ -n "${PEQUIV:-}" ]; then
+  pequiv=$PEQUIV
+elif [ -x "$root/build/pequiv" ]; then
+  pequiv=$root/build/pequiv
+elif [ -x "$root/bin/pequiv" ]; then
+  pequiv=$root/bin/pequiv
+else
+  pequiv=$root/build/pequiv
+fi
 z3_bin=${Z3_EXE:-$(command -v z3 2>/dev/null || echo /opt/homebrew/bin/z3)}
 timeout=60
 contract_bytes=""
@@ -61,7 +70,11 @@ answers=$(grep -E '^(sat|unsat|unknown|timeout)$' "$scratch/all.out" | tr '\n' '
 
 failing=0
 case "$answers" in
-  "unsat unsat unsat") echo "verdict: OracleEqual"; finished=1; exit 0 ;;
+  "unsat unsat unsat")
+    echo "contract: shared input buffer (${contract_bytes} bytes, 16-byte aligned)"
+    echo "verdict: OracleEqual"
+    finished=1
+    exit 0 ;;
   "sat"*) failing=1 ;;
   "unsat sat"*) failing=2 ;;
   "unsat unsat sat") failing=3 ;;

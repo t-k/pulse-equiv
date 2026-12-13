@@ -444,7 +444,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Print synthesized candidate without running check-span.sh")
     args = ap.parse_args(argv)
 
-    pequiv_bin = os.environ.get("PEQUIV", os.path.join(PEQUIV_ROOT, "build", "pequiv"))
+    build_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
+    bin_pequiv = os.path.join(PEQUIV_ROOT, "bin", "pequiv")
+    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
+    pequiv_bin = os.environ.get("PEQUIV", default_pequiv)
     cert_text = synthesize_cert(args.a[0], args.a[1], args.b[0], args.b[1], pequiv_bin, width_override=args.width)
 
     if args.dry_run:

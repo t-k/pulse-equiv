@@ -3,6 +3,16 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - 2026-12-13
+
+### Changed
+- **Refuse `!tbaa` metadata (`Unsupported` / `Refused`)**: conflicting TBAA tags on overlapping accesses are UB in LLVM, so `src/pequiv.c` no longer treats `!tbaa` as harmless. Compile C inputs with `-fno-strict-aliasing` (`scripts/emit-ir.sh`, `scripts/emit-fn-ir.sh`, and `scripts/emit-span-ir.sh` now pass `-fno-strict-aliasing` automatically).
+- **Explicit input-buffer contract in output and JSON**: `scripts/pequiv-check` and `tools/check-pair.sh` print the shared input buffer contract (`shared input buffer (N bytes, 16-byte aligned)`), and JSON reports (`pequiv-compare.py`, `pequiv-suite.py`, `pequiv-report.py`) include `"shared_input_buffer": true`.
+- **Fuzzing engine**: `make test-fuzz-smoke` and GitHub Actions CI now default to `targeted-fuzzing` (`tf-cc` / `libtf_fuzzer.a`), falling back to `libFuzzer` when `tf-cc` is not installed.
+
+### Fixed
+- **Release archive binary lookup**: `scripts/pequiv-check`, `tools/check-pair.sh`, `tools/check-span.sh`, `tools/pequiv-compare.py`, `tools/pequiv-suite.py`, `tools/pequiv-report.py`, and `tools/span-synth.py` now fall back to `<root>/bin/pequiv` when `<root>/build/pequiv` is absent, so unpacked GitHub Release tarballs work out-of-the-box. Release CI now smoke-tests the unpacked tarball directly.
+
 ## [0.1.1] - 2026-12-13
 
 ### Changed

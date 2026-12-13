@@ -360,6 +360,7 @@ def run_one_check(
         contract = {
             "bytes": nbytes,
             "alignment": 16,
+            "shared_input_buffer": True,
             "timeout_s": timeout,
             **({"fuel": fuel} if mode == "checked" else {}),
             **({"out_param": int(out_param), "out_bytes": int(out_bytes), "out_init": out_init or "poison"} if out_flags else {}),
@@ -552,7 +553,9 @@ def main(argv=None) -> int:
     manifest_path = os.path.abspath(args.manifest)
     pequiv_rev, pequiv_dirty = git_info(PEQUIV_ROOT)
     env = dict(os.environ)
-    default_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
+    build_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
+    bin_pequiv = os.path.join(PEQUIV_ROOT, "bin", "pequiv")
+    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
     if "PEQUIV" not in env:
         env["PEQUIV"] = default_pequiv
     resolved_pequiv = resolve_exe(env["PEQUIV"])

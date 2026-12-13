@@ -26,7 +26,7 @@ done
 case "$fn" in *[!A-Za-z0-9_]*) echo "emit-ir.sh: bad function name" >&2; exit 2 ;; esac
 
 printf '#include <stdint.h>\n#include "%s"\nuint32_t pequiv_entry(const uint8_t *p) { return %s(p); }\n' "$(basename "$header")" "$fn" |
-  "$cc" -x c -std=c11 -target "$target" -O2 -fno-vectorize -fno-slp-vectorize \
+  "$cc" -x c -std=c11 -target "$target" -O2 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize \
     -I"$(dirname "$header")" ${flags[@]+"${flags[@]}"} -S -emit-llvm -o "$out" -
 {
   echo "; pequiv provenance"

@@ -22,7 +22,7 @@ def write_ll(path, body):
 
 
 def compile_c_to_ll(c_code, out_ll, opt="-O2"):
-    r = run([CLANG, opt, "-S", "-emit-llvm", "-x", "c", "-", "-o", out_ll], input=c_code)
+    r = run([CLANG, opt, "-fno-strict-aliasing", "-S", "-emit-llvm", "-x", "c", "-", "-o", out_ll], input=c_code)
     assert r.returncode == 0, f"clang failed: {r.stderr}"
 
 

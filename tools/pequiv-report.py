@@ -62,7 +62,9 @@ def main(argv=None) -> int:
 
     file_a, fn_a = args.a
     file_b, fn_b = args.b
-    default_pequiv = os.path.join(ROOT, "build", "pequiv")
+    build_pequiv = os.path.join(ROOT, "build", "pequiv")
+    bin_pequiv = os.path.join(ROOT, "bin", "pequiv")
+    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
     pequiv_bin = os.environ.get("PEQUIV", default_pequiv)
     pair_checker = os.path.join(ROOT, "build", "pair-checker")
 
@@ -103,7 +105,7 @@ def main(argv=None) -> int:
     verdict = parse_verdict(proc.stdout)
     is_checked_equal = args.mode == "checked" and proc.returncode == 0 and verdict == "Equal (checked)"
 
-    contract = {"bytes": args.bytes, "alignment": 16}
+    contract = {"bytes": args.bytes, "alignment": 16, "shared_input_buffer": True}
     if args.mode == "checked":
         contract["fuel"] = args.fuel
 

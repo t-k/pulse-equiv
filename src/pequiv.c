@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PEQUIV_VERSION "0.1.1"
+#define PEQUIV_VERSION "0.2.0"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
@@ -758,9 +758,11 @@ static const char *parse_label_ref(cur_t *cur) {
   return text + 1;
 }
 
-/* After an instruction only harmless metadata may follow. */
+/* After an instruction only harmless metadata may follow.
+   !tbaa is NOT harmless: conflicting TBAA tags on overlapping accesses are UB in LLVM,
+   so !tbaa is refused unless the C code is compiled with -fno-strict-aliasing. */
 static void parse_trailer(cur_t *cur, fn_t *fn) {
-  static const char *const harmless[] = {"!tbaa", "!llvm.loop", "!prof", "!dbg"};
+  static const char *const harmless[] = {"!llvm.loop", "!prof", "!dbg"};
   while (cur->pos < cur->count) {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
@@ -769,6 +771,9 @@ static void parse_trailer(cur_t *cur, fn_t *fn) {
     }
     expect(cur, ",");
     const char *kind = next_tok(cur);
+    if (strcmp(kind, "!tbaa") == 0) {
+      unsupported(cur->line, "!tbaa metadata is not modelled (compile with -fno-strict-aliasing)");
+    }
     bool known = false;
     for (size_t i = 0; i < sizeof(harmless) / sizeof(harmless[0]); i++) {
       known = known || strcmp(kind, harmless[i]) == 0;

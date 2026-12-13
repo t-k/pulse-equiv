@@ -443,6 +443,44 @@ def main() -> int:
             print(f"FAIL dup witness byte: expected rc=3 Unknown, got rc={r.returncode} out={r.stdout!r}")
             fails += 1
 
+        # 6f. !tbaa metadata must be refused (conflicting TBAA tags on overlapping loads are UB in LLVM)
+        tbaa_ll = os.path.join(tmp, "tbaa_ub.ll")
+        zero_ll = os.path.join(tmp, "zero32.ll")
+        with open(tbaa_ll, "w") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+                "define i32 @two_type_loads(ptr %p) {\n"
+                "  %a = load i32, ptr %p, align 1, !tbaa !3\n"
+                "  %b = load i32, ptr %p, align 1, !tbaa !4\n"
+                "  %r = xor i32 %a, %b\n"
+                "  ret i32 %r\n"
+                "}\n"
+                '!0 = !{!"root"}\n'
+                '!1 = !{!"typeA", !0}\n'
+                '!2 = !{!"typeB", !0}\n'
+                "!3 = !{!1, !1, i64 0}\n"
+                "!4 = !{!2, !2, i64 0}\n"
+            )
+        with open(zero_ll, "w") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+                "define i32 @two_type_loads(ptr %p) {\n"
+                "  ret i32 0\n"
+                "}\n"
+            )
+        r = run_cmd([PEQUIV_CHECK, "--a", tbaa_ll, "two_type_loads", "--b", zero_ll, "two_type_loads", "--bytes", "4"], env=env)
+        if r.returncode == 2 and "verdict: Unsupported" in r.stdout and "!tbaa" in r.stdout:
+            passed += 1
+        else:
+            print(f"FAIL tbaa SMT refusal: expected rc=2 Unsupported, got rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+            fails += 1
+        r = run_cmd([PEQUIV, "tokens", "--fn", tbaa_ll, "two_type_loads"], env=env)
+        if r.returncode == 2 and "!tbaa" in r.stderr:
+            passed += 1
+        else:
+            print(f"FAIL tbaa tokens refusal: expected rc=2, got rc={r.returncode} err={r.stderr!r}")
+            fails += 1
+
     print(f"attributes: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1
 

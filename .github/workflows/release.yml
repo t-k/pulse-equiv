@@ -30,13 +30,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install clang on Linux
+      - name: Install clang and z3 on Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
+          sudo apt-get install -y --no-install-recommends clang z3
 
-      - name: Build and verify version matches tag
+      - name: Build, verify version, package, and smoke-test unpacked tarball
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -55,6 +55,26 @@ jobs:
           cp -R scripts tools "dist/${pkg}/"
           cp README.md LICENSE CHANGELOG.md "dist/${pkg}/"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+
+          # Smoke-test the unpacked release archive outside the source tree (no build/ dir).
+          smoke="$(mktemp -d)"
+          tar -C "$smoke" -xzf "dist/${pkg}.tar.gz"
+          "$smoke/${pkg}/bin/pequiv" --version | grep -qx "$expected"
+          cat > "$smoke/demo.c" <<'EOF'
+          #include <stdint.h>
+          uint32_t ref_fn(const uint8_t *p) { return (uint32_t)p[0] * 2u; }
+          uint32_t opt_fn(const uint8_t *p) { return (uint32_t)p[0] << 1; }
+          EOF
+          if command -v z3 >/dev/null 2>&1; then
+            out="$(python3 "$smoke/${pkg}/tools/pequiv-compare.py" --mode smt \
+              --a "$smoke/demo.c" ref_fn --b "$smoke/demo.c" opt_fn --bytes 1)"
+            echo "$out"
+            printf '%s\n' "$out" | grep -q "verdict: OracleEqual"
+          else
+            "$smoke/${pkg}/scripts/emit-fn-ir.sh" --source "$smoke/demo.c" --target arm64-apple-macos14 -o "$smoke/demo.ll"
+            "$smoke/${pkg}/bin/pequiv" emit --a "$smoke/demo.ll" ref_fn --b "$smoke/demo.ll" opt_fn --bytes 1 > /dev/null
+          fi
+          rm -rf "$smoke"
 
       - name: Upload release tarball
         uses: actions/upload-artifact@v4.6.2

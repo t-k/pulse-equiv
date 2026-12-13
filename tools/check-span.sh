@@ -23,12 +23,19 @@ trap 'st=$?; rm -rf "$work"; if [ "$st" = 0 ] && [ "${finished:-}" != 1 ]; then 
 tag="$(cat "$1" "$3" "$5" | shasum -a 256 | cut -c1-16)$(printf '%s|%s' "$2" "$4" | shasum -a 256 | cut -c1-8)"
 mod="Span$tag"
 # The translator refuses IR outside the accepted subset; that is a verdict too.
+if [ -x "$ROOT/build/pequiv" ]; then
+  PEQUIV_BIN="$ROOT/build/pequiv"
+elif [ -x "$ROOT/bin/pequiv" ]; then
+  PEQUIV_BIN="$ROOT/bin/pequiv"
+else
+  PEQUIV_BIN="$ROOT/build/pequiv"
+fi
 translate() { # FILE FN OUT SIDE
-  if ! "$ROOT/build/pequiv" fstar --fn "$1" "$2" > "$3" 2> "$3.err"; then
+  if ! "$PEQUIV_BIN" fstar --fn "$1" "$2" > "$3" 2> "$3.err"; then
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
-  if ! "$ROOT/build/pequiv" sig --fn "$1" "$2" > "$3.sig" 2> "$3.err"; then
+  if ! "$PEQUIV_BIN" sig --fn "$1" "$2" > "$3.sig" 2> "$3.err"; then
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
