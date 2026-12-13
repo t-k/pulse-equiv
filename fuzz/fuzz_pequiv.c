@@ -53,7 +53,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   char fn_name[128];
   find_first_define_name((const char *)data, size, fn_name, sizeof(fn_name));
 
-  /* 1. Parse + dump_tokens + dump_fstar */
+  /* 1. Parse + dump_tokens + dump_fstar (default mode) */
+  g_out_cfg = (out_cfg_t){-1, 0, false};
   if (setjmp(g_fuzz_jmp) == 0) {
     char *copy = arena_alloc(size + 1);
     memcpy(copy, data, size);
@@ -66,6 +67,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
 
   /* 2. Parse + SMT emit (independent setjmp so SMT-only refusals don't mask step 1) */
+  g_out_cfg = (out_cfg_t){-1, 0, false};
   if (setjmp(g_fuzz_jmp) == 0) {
     char *copy = arena_alloc(size + 1);
     memcpy(copy, data, size);
@@ -74,6 +76,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     emit_function(fn, "A", 16, &smt);
     arena_release();
   }
+
+  /* 3. Parse + dump_tokens + dump_fstar in writable output buffer mode */
+  g_out_cfg = (out_cfg_t){(int)(data[0] % 3), (uint32_t)((data[0] % 8) + 1), (data[0] & 8) != 0};
+  if (setjmp(g_fuzz_jmp) == 0) {
+    char *copy = arena_alloc(size + 1);
+    memcpy(copy, data, size);
+    const fn_t *fn = parse_module_text("<fuzz>", copy, size, fn_name);
+    sb_t tok = {0};
+    dump_tokens(fn, &tok);
+    sb_t fst = {0};
+    dump_fstar(fn, &fst);
+    arena_release();
+  }
+  g_out_cfg = (out_cfg_t){-1, 0, false};
 
   return 0;
 }

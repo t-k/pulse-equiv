@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Trusted Computing Base (TCB) audit gate for PulseEquiv.
+
+Checks:
+  1. F* soundness hygiene: zero `admit`, `assume val`, `assume type`,
+     `admit_smt_queries`, `unsafe_coerce`, `magic`, or `--lax` in proof/fstar/*.fst*.
+  2. Untrusted driver hygiene: tools/driver.ml only prints `Equal (checked)` after
+     `Kern.check` and `NotEqual (replayed)` after `Kern.refute`.
+  3. Binary freshness: build/pequiv and build/pair-checker are newer than their sources.
+  4. Translator fstar <-> tokens exact round-trip (via F* NBE) on f64 and writable
+     output buffer modes (single-chunk, multi-chunk, and --out-init zero).
+"""
+
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PEQUIV = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
+CHECKER = os.path.join(ROOT, "build", "pair-checker")
+FSTAR = os.environ.get(
+    "FSTAR",
+    os.path.expanduser("~/.local/share/toolchains/fstar/current/bin/fstar.exe"),
+)
+FSTAR_CACHE = os.path.join(ROOT, "build", "fstar-cache")
+
+FORBIDDEN_PATTERNS = [
+    ("admit", re.compile(r"\badmit\b")),
+    ("assume val", re.compile(r"\bassume\s+val\b")),
+    ("assume type", re.compile(r"\bassume\s+type\b")),
+    ("admit_smt_queries", re.compile(r"admit_smt_queries")),
+    ("unsafe_coerce", re.compile(r"\bunsafe_coerce\b")),
+    ("Obj.magic", re.compile(r"\bObj\.magic\b")),
+    ("--lax", re.compile(r"--lax\b")),
+]
+
+
+def strip_fstar_comments(text):
+    """Strip nested (* ... *) comments and // line comments (preserving string literals)."""
+    out = []
+    i = 0
+    n = len(text)
+    depth = 0
+    in_str = False
+    while i < n:
+        if depth == 0 and not in_str and text[i] == '"':
+            in_str = True
+            out.append(text[i])
+            i += 1
+        elif in_str:
+            if text[i] == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+            elif text[i] == '"':
+                in_str = False
+                out.append(text[i])
+                i += 1
+            else:
+                out.append(text[i])
+                i += 1
+        elif text[i : i + 2] == "(*":
+            depth += 1
+            i += 2
+        elif depth > 0 and text[i : i + 2] == "*)":
+            depth -= 1
+            i += 2
+        elif depth == 0 and text[i : i + 2] == "//":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif depth == 0:
+            out.append(text[i])
+            i += 1
+        else:
+            if text[i] == "\n":
+                out.append("\n")
+            i += 1
+    return "".join(out)
+
+
+def check_fstar_hygiene():
+    files = sorted(
+        glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
+        + glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fsti"))
+    )
+    assert files, "no F* files found under proof/fstar/"
+    violations = []
+    for path in files:
+        with open(path, "r", encoding="utf-8") as f:
+            stripped = strip_fstar_comments(f.read())
+        for label, pat in FORBIDDEN_PATTERNS:
+            for m in pat.finditer(stripped):
+                line_no = stripped[: m.start()].count("\n") + 1
+                violations.append(f"{os.path.relpath(path, ROOT)}:{line_no}: forbidden '{label}'")
+    if violations:
+        raise AssertionError("F* soundness hygiene violations:\n  " + "\n  ".join(violations))
+    return len(files)
+
+
+def check_driver_hygiene():
+    driver = os.path.join(ROOT, "tools", "driver.ml")
+    with open(driver, "r", encoding="utf-8") as f:
+        src = f.read()
+    eq_hits = [m.start() for m in re.finditer(r"Equal \(checked\)", src)]
+    ne_hits = [m.start() for m in re.finditer(r"NotEqual \(replayed\)", src)]
+    assert len(eq_hits) == 1, f"expected exactly 1 'Equal (checked)' site in driver.ml, found {len(eq_hits)}"
+    assert len(ne_hits) == 1, f"expected exactly 1 'NotEqual (replayed)' site in driver.ml, found {len(ne_hits)}"
+    assert "Kern.check " in src, "driver.ml must call Kern.check"
+    assert "Kern.refute " in src, "driver.ml must call Kern.refute"
+    # Verify Equal (checked) is gated by `if ok then` after `let ok = Kern.check`.
+    eq_window = src[max(0, eq_hits[0] - 250) : eq_hits[0] + 40]
+    assert "let ok = Kern.check" in eq_window and "if ok then" in eq_window, (
+        "Equal (checked) in driver.ml is not directly gated by Kern.check"
+    )
+    ne_window = src[max(0, ne_hits[0] - 250) : ne_hits[0] + 40]
+    assert "if Kern.refute" in ne_window, (
+        "NotEqual (replayed) in driver.ml is not directly gated by Kern.refute"
+    )
+
+
+def check_freshness():
+    assert os.path.isfile(PEQUIV), f"missing {PEQUIV}"
+    assert os.path.isfile(CHECKER), f"missing {CHECKER}"
+    peq_m = os.path.getmtime(PEQUIV)
+    for src in [os.path.join(ROOT, "src", "pequiv.c"), os.path.join(ROOT, "src", "attributes.h")]:
+        assert os.path.getmtime(src) <= peq_m, f"{PEQUIV} is older than {src}"
+    chk_m = os.path.getmtime(CHECKER)
+    sources = (
+        glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
+        + [os.path.join(ROOT, "tools", "driver.ml"), os.path.join(ROOT, "tools", "lrat_trim.ml")]
+    )
+    for src in sources:
+        assert os.path.getmtime(src) <= chk_m, f"{CHECKER} is older than {src}"
+
+
+def check_fstar_tokens_roundtrip():
+    """Prove via F* NBE that `pequiv tokens` decodes to the exact `pequiv fstar` term on f64 & outbuf."""
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="pequiv-tcb-") as td:
+        multi_ll = os.path.join(td, "multi.ll")
+        with open(multi_ll, "w", encoding="utf-8") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n\n'
+                "define range(i32 0, 2) i32 @multi(i32 %x, ptr %out) {\n"
+                "  store i32 %x, ptr %out, align 1\n"
+                "  %p4 = getelementptr inbounds i8, ptr %out, i64 4\n"
+                "  store i8 7, ptr %p4, align 1\n"
+                "  ret i32 1\n"
+                "}\n"
+            )
+        specs = [
+            ("f64_lt", os.path.join(ROOT, "test", "fixtures", "f64-order.ll"), "f64_lt", []),
+            ("outbuf_void", os.path.join(ROOT, "test", "fixtures", "outbuf-encode.ll"), "encode_u32_le",
+             ["--out-param", "0", "--out-bytes", "4"]),
+            ("outbuf_multi_zero", multi_ll, "multi",
+             ["--out-param", "1", "--out-bytes", "5", "--out-init", "zero"]),
+        ]
+        for label, ll, fn, extra in specs:
+            fstar_out = subprocess.check_output([PEQUIV, "fstar", "--fn", ll, fn] + extra, text=True).strip()
+            tok_out = subprocess.check_output([PEQUIV, "tokens", "--fn", ll, fn] + extra, text=True).strip()
+            tok_list = "; ".join(tok_out.split())
+            cases.append((label, fstar_out, tok_list))
+
+        fst_path = os.path.join(td, "TcbRoundtrip.fst")
+        lines = [
+            "module TcbRoundtrip",
+            "open PEquiv.IR",
+            "open PEquiv.Decode",
+        ]
+        for label, fstar_term, tok_list in cases:
+            lines.append(f"let f_{label} : func = {fstar_term}")
+            lines.append(f"let t_{label} : list nat = [{tok_list}]")
+            lines.append(f"let _ = assert_norm (func_of_tokens t_{label} == Some f_{label})")
+        with open(fst_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+        r = subprocess.run(
+            [
+                FSTAR,
+                "--use_nbe", "true",
+                "--include", os.path.join(ROOT, "proof", "fstar"),
+                "--include", FSTAR_CACHE,
+                "--already_cached", "PEquiv",
+                fst_path,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r.returncode == 0, f"F* round-trip check failed:\n{r.stdout}\n{r.stderr}"
+    return len(cases)
+
+
+def main():
+    n_fst = check_fstar_hygiene()
+    check_driver_hygiene()
+    check_freshness()
+    n_rt = check_fstar_tokens_roundtrip()
+    print(f"tcb-audit: OK (fstar_modules={n_fst}, zero_admits=true, driver_ok=true, roundtrip_cases={n_rt})")
+
+
+if __name__ == "__main__":
+    main()
