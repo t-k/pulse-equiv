@@ -1,0 +1,12 @@
+# Parameter-level readnone attribute matrix (test/pointer-readnone.py).
+# TARGET: parameter receiving `readnone` (in_ptr, out_ptr, non_ptr).
+# ACCESS: memory access performed by the body (none, load_in, load_out, store_out).
+# ALLOCA: whether the function also has a local alloca (exercises both !any and any paths in resolve_slots).
+# PATH:   smt or checked.
+TARGET: in_ptr, out_ptr, non_ptr
+ACCESS: none, load_in, load_out, store_out
+ALLOCA: no_alloca, with_alloca
+PATH:   smt, checked
+
+IF [PATH] = "smt" THEN [TARGET] <> "out_ptr" AND [ACCESS] IN {"none", "load_in"} AND [ALLOCA] = "no_alloca";
+IF [TARGET] = "non_ptr" THEN [ACCESS] = "none";

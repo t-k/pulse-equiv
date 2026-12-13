@@ -1,0 +1,12 @@
+# Input pointer parameter contract across SMT and checked paths (test/pointer-readnone.py).
+# INPUT_PTRS: number of non-output pointer parameters (0, 1, 2).
+# OUT_BUF:    whether an explicit --out-param/--out-bytes output pointer is present.
+# PATH:       smt or checked.
+# SIDE:       both (A and B share signature) or b_only (A has 1 input ptr, B has 2).
+INPUT_PTRS: 0, 1, 2
+OUT_BUF:    none, out_param
+PATH:       smt, checked
+SIDE:       both, b_only
+
+IF [PATH] = "smt" THEN [OUT_BUF] = "none";
+IF [SIDE] = "b_only" THEN [INPUT_PTRS] = 2;

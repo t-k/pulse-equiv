@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-span-synth test-tcb clean
+.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -29,6 +29,7 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/avx2-ptestz.py
 	PEQUIV=build/pequiv python3 test/const-lut.py
 	PEQUIV=build/pequiv python3 test/memset.py
+	PEQUIV=build/pequiv python3 test/pointer-readnone.py
 	python3 test/span-scaffold.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
@@ -41,6 +42,7 @@ test-asan: build/pequiv-asan
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/avx2-ptestz.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/const-lut.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/memset.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/pointer-readnone.py
 
 # Emit fresh consumer IR under build/e2e without running Z3 checks.
 e2e-ir: build/pequiv
@@ -82,6 +84,9 @@ test-ovf: build/pequiv build/pair-checker
 
 test-fuel-refusal: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/fuel-refusal.py
+
+test-pointer-readnone: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/pointer-readnone.py
 
 test-span-synth: build/pequiv build/span-checker
 	python3 test/span-synth.py

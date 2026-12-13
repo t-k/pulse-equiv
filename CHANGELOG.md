@@ -3,6 +3,12 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- **Checked-mode multi-pointer input refusal**: `resolve_slots` now rejects functions taking more than one non-output pointer parameter (`functions may take at most one input pointer parameter, found N`), so `--mode checked` (`tools/check-pair.sh` / `tools/pequiv-compare.py`) reports `verdict: Refused` (exit 3) instead of aliasing both pointer arguments to the single input buffer and reporting a spurious `NotEqual (replayed)` (or unsound `Equal (checked)`). Zero-input-pointer scalar/output-only functions and single-input + `--out-param` functions remain accepted.
+- **`readnone` parameter attribute support**: accepts the `readnone` parameter attribute emitted by `clang -O2` for unused pointer parameters (such as `--bytes 0` wrappers) on both SMT and F\* checked paths, while refusing non-pointer `readnone` parameters, conflicting parameter attributes (`readonly` / `writeonly` / `writable` / `initializes(...)`) in either order, and any body load/store accessing a `readnone` input or output pointer.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

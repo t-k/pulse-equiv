@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PEQUIV_VERSION "0.4.0"
+#define PEQUIV_VERSION "0.4.1"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
@@ -389,6 +389,8 @@ typedef struct {
   out_init_t out_init;
   bool out_writeonly;
   bool out_readonly;
+  bool in_readnone;
+  bool out_readnone;
   uint32_t attr_groups[MAX_ATTR_REFS];
   int attr_group_lines[MAX_ATTR_REFS];
   bool attr_group_is_call[MAX_ATTR_REFS];
@@ -2074,6 +2076,11 @@ static void parse_define(cur_t *cur, fn_t *fn) {
     if (arg->ty.kind == TY_VEC) {
       unsupported(cur->line, "vector parameters are not supported");
     }
+    bool p_readonly = false;
+    bool p_readnone = false;
+    bool p_writeonly = false;
+    bool p_writable = false;
+    bool p_initializes = false;
     while (peek(cur)[0] != '%') {
       bool known = false;
       for (size_t i = 0; i < sizeof(harmless_param) / sizeof(harmless_param[0]); i++) {
@@ -2082,8 +2089,19 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       if (known) {
         cur->pos++;
       } else if (accept(cur, "readonly")) {
+        p_readonly = true;
         if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param) {
           fn->out_readonly = true;
+        }
+      } else if (accept(cur, "readnone")) {
+        if (arg->ty.kind != TY_PTR) {
+          unsupported(cur->line, "readnone parameter attribute is only supported on pointer parameters");
+        }
+        p_readnone = true;
+        if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param) {
+          fn->out_readnone = true;
+        } else {
+          fn->in_readnone = true;
         }
       } else if (accept(cur, "captures")) {
         /* captures(address) lets the body observe the address only, and
@@ -2096,7 +2114,9 @@ static void parse_define(cur_t *cur, fn_t *fn) {
         expect(cur, ")");
       } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "writable")) {
         /* Output parameter is modelled as a writable local buffer. */
+        p_writable = true;
       } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "writeonly")) {
+        p_writeonly = true;
         fn->out_writeonly = true;
       } else if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param && accept(cur, "initializes")) {
         /* initializes((lo, hi), ...) promises bytes [lo, hi) are written before return;
@@ -2104,6 +2124,7 @@ static void parse_define(cur_t *cur, fn_t *fn) {
         if (fn->out_init != OUT_INIT_POISON) {
           unsupported(cur->line, "initializes() attribute is only supported with --out-init poison");
         }
+        p_initializes = true;
         expect(cur, "(");
         bool first_iv = true;
         while (!accept(cur, ")")) {
@@ -2124,6 +2145,9 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       } else {
         unsupported(cur->line, "unsupported parameter attribute '%s'", peek(cur));
       }
+    }
+    if (p_readnone && (p_readonly || p_writeonly || p_writable || p_initializes)) {
+      unsupported(cur->line, "conflicting parameter attributes with 'readnone'");
     }
     arg->name = next_tok(cur);
   }
@@ -3616,6 +3640,15 @@ static void resolve_slots(fn_t *fn) {
       unsupported(fn->line, "--out-param %d must be a pointer parameter", fn->out_param);
     }
   }
+  int input_pointers = 0;
+  for (int i = 0; i < fn->arg_count; i++) {
+    if (fn->args[i].ty.kind == TY_PTR && !(fn->out_bytes > 0 && i == fn->out_param)) {
+      input_pointers++;
+    }
+  }
+  if (input_pointers > 1) {
+    unsupported(fn->line, "functions may take at most one input pointer parameter, found %d", input_pointers);
+  }
   bool any = fn->out_bytes > 0;
   for (int i = 0; i < fn->ins_count; i++) {
     any = any || fn->ins[i].op == OP_ALLOCA;
@@ -3627,6 +3660,9 @@ static void resolve_slots(fn_t *fn) {
       }
       if (fn->ins[i].op == OP_LIFE) {
         unsupported(fn->ins[i].line, "a lifetime marker must name an alloca itself");
+      }
+      if (fn->ins[i].op == OP_LOAD && fn->in_readnone) {
+        unsupported(fn->ins[i].line, "load from a readnone input parameter is not supported");
       }
     }
     return;
@@ -3684,7 +3720,13 @@ static void resolve_slots(fn_t *fn) {
       unsupported(ins->line, "an access with align %u to an object with align %u is not supported",
                   1U << ins->load_lg, 1U << fn->ins[ins->slot1 - 1].load_lg);
     }
+    if (ins->op == OP_LOAD && ins->slot1 == 0 && fn->in_readnone) {
+      unsupported(ins->line, "load from a readnone input parameter is not supported");
+    }
     if ((ins->op == OP_LOAD || ins->op == OP_STORE) && ins->slot1 < 0) {
+      if (fn->out_readnone) {
+        unsupported(ins->line, "access to a readnone output parameter is not supported");
+      }
       if (ins->op == OP_LOAD && fn->out_writeonly) {
         unsupported(ins->line, "load from a writeonly output parameter is not supported");
       }
