@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """One-command equivalence comparison CLI for PulseEquiv.
 
-Accepts C headers (`--header FILE --fn FN`), C sources (`.c`), or LLVM IR (`.ll`),
-emits fresh IR into an isolated scratch directory when needed, runs `scripts/pequiv-check`
-(`smt`) or `tools/check-pair.sh` (`checked`), formats any counterexample, optionally
-cross-checks with `tools/pequiv-oracle.py` (`--oracle`), and atomically writes a JSON
-record when `--report` is given.
+Accepts C headers (`--header FILE --fn FN`, for 32-bit/size_t scan kernels via emit-ir.sh;
+use C sources with `--a`/`--b` when full 64-bit return values matter), C sources (`.c`),
+or LLVM IR (`.ll`), emits fresh IR into an isolated scratch directory when needed, runs
+`scripts/pequiv-check` (`smt`) or `tools/check-pair.sh` (`checked`), formats any
+counterexample, optionally cross-checks with `tools/pequiv-oracle.py` (`--oracle`), and
+atomically writes a JSON record when `--report` is given.
 
 Verdicts always come from the existing PulseEquiv CLIs; this wrapper does not widen
 any soundness guarantee.
@@ -23,6 +24,11 @@ import time
 from datetime import datetime, timezone
 
 PEQUIV_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class _NonExitingParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
 
 
 def sha256_file(path: str):
@@ -70,6 +76,15 @@ def write_json_atomic(path: str, data: dict) -> None:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
         raise
+
+
+def extract_flag_value(argv: list[str], flag: str):
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok[len(flag) + 1 :]
+    return None
 
 
 def emit_header(header: str, fn: str, target: str, defines: list[str], includes: list[str], out_ll: str) -> None:
@@ -133,6 +148,28 @@ def parse_verdict_and_witness(stdout: str):
     return verdict, len(verdicts), bytes_hex, bindings
 
 
+def exit_code_matches_verdict(mode: str, verdict: str, rc: int) -> bool:
+    if mode == "smt":
+        if verdict == "OracleEqual":
+            return rc == 0
+        if verdict in ("NotEqual", "UndefinedA", "UndefinedB"):
+            return rc == 1
+        if verdict == "Unsupported":
+            return rc == 2
+        if verdict == "Unknown" or verdict.startswith("Unknown ("):
+            return rc == 3
+        return False
+    if verdict == "Equal (checked)":
+        return rc == 0
+    if verdict == "NotEqual (replayed)":
+        return rc == 1
+    if verdict == "Unknown" or verdict.startswith("Unknown ("):
+        return rc == 2
+    if verdict == "Refused" or verdict.startswith("Refused ("):
+        return rc == 3
+    return False
+
+
 def ascii_preview(bytes_hex: list[str]) -> str:
     chars = []
     for b in bytes_hex:
@@ -145,9 +182,18 @@ def ascii_preview(bytes_hex: list[str]) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Compile (if C) and compare two functions with PulseEquiv.")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    t0 = time.monotonic()
+    pequiv_rev, pequiv_dirty = git_info(PEQUIV_ROOT)
+    default_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
+    env = dict(os.environ)
+    if "PEQUIV" not in env:
+        env["PEQUIV"] = default_pequiv
+    pair_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
+
+    ap = _NonExitingParser(description="Compile (if C) and compare two functions with PulseEquiv.")
     ap.add_argument("--mode", choices=["smt", "checked"], default="checked")
-    ap.add_argument("--header", help="C header for single-header two-variant comparison (via emit-ir.sh)")
+    ap.add_argument("--header", help="C header for single-header two-variant comparison (32-bit/size_t scan kernels via emit-ir.sh)")
     ap.add_argument("--fn", help="Function name in --header")
     ap.add_argument("--a", nargs=2, metavar=("FILE", "FN"), help="Side A (.ll or .c) and function name")
     ap.add_argument("--b", nargs=2, metavar=("FILE", "FN"), help="Side B (.ll or .c) and function name")
@@ -163,23 +209,18 @@ def main(argv=None) -> int:
     ap.add_argument("--oracle", action="store_true", help="Also cross-check with tools/pequiv-oracle.py")
     ap.add_argument("--report", help="Atomically write JSON verification record to this path")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print JSON record to stdout")
-    args = ap.parse_args(argv)
 
-    t0 = time.monotonic()
-    timeout = args.timeout if args.timeout is not None else (60 if args.mode == "smt" else 300)
-    pequiv_rev, pequiv_dirty = git_info(PEQUIV_ROOT)
-    default_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
-    env = dict(os.environ)
-    if "PEQUIV" not in env:
-        env["PEQUIV"] = default_pequiv
-    translator_bin = resolve_exe(default_pequiv if args.mode == "checked" else env["PEQUIV"])
-    pair_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
-
-    target_a = args.target_a or args.target
-    target_b = args.target_b or args.target
+    report_path = extract_flag_value(raw_argv, "--report")
+    as_json = "--json" in raw_argv
+    mode = "checked"
+    timeout = 300
+    nbytes = None
+    fuel = 64
+    translator_bin = resolve_exe(default_pequiv)
+    report_safe_to_write = True
 
     error_msg = None
-    verdict = "Unknown"
+    verdict = "Error"
     exit_code = 4
     checked_equal = False
     bytes_hex: list[str] = []
@@ -190,6 +231,17 @@ def main(argv=None) -> int:
     side_b_meta: dict = {}
 
     try:
+        args = ap.parse_args(raw_argv)
+        report_path = args.report
+        as_json = args.as_json
+        mode = args.mode
+        nbytes = args.bytes
+        fuel = args.fuel
+        timeout = args.timeout if args.timeout is not None else (60 if mode == "smt" else 300)
+        translator_bin = resolve_exe(default_pequiv if mode == "checked" else env["PEQUIV"])
+        target_a = args.target_a or args.target
+        target_b = args.target_b or args.target
+
         using_header = args.header is not None
         using_ab = args.a is not None or args.b is not None
         if using_header and using_ab:
@@ -197,9 +249,18 @@ def main(argv=None) -> int:
         if using_header:
             if not args.fn:
                 raise RuntimeError("--header requires --fn")
+            input_files = [args.header]
         else:
             if not (args.a and args.b):
                 raise RuntimeError("specify both --a FILE FN and --b FILE FN (or --header FILE --fn FN)")
+            input_files = [args.a[0], args.b[0]]
+
+        if report_path:
+            rep_real = os.path.realpath(os.path.abspath(report_path))
+            for inp in input_files:
+                if os.path.realpath(os.path.abspath(inp)) == rep_real:
+                    report_safe_to_write = False
+                    raise RuntimeError(f"--report path collides with input file: {inp}")
 
         with tempfile.TemporaryDirectory(prefix="pequiv-compare-") as tmp:
             if using_header:
@@ -209,6 +270,22 @@ def main(argv=None) -> int:
                 emit_header(args.header, args.fn, target_b, args.define_b, args.include_dir, ir_b)
                 fn_a = fn_b = "pequiv_entry"
                 src_a = src_b = os.path.abspath(args.header)
+                side_a_meta = {
+                    "source": src_a,
+                    "header_function": args.fn,
+                    "function": fn_a,
+                    "target": target_a,
+                    "defines": list(args.define_a),
+                    "ir_sha256": sha256_file(ir_a),
+                }
+                side_b_meta = {
+                    "source": src_b,
+                    "header_function": args.fn,
+                    "function": fn_b,
+                    "target": target_b,
+                    "defines": list(args.define_b),
+                    "ir_sha256": sha256_file(ir_b),
+                }
             else:
                 src_a, fn_a = os.path.abspath(args.a[0]), args.a[1]
                 src_b, fn_b = os.path.abspath(args.b[0]), args.b[1]
@@ -222,17 +299,16 @@ def main(argv=None) -> int:
                 else:
                     ir_b = os.path.join(tmp, "side_b.ll")
                     emit_source(src_b, target_b, args.define_b, args.include_dir, ir_b)
-
-            side_a_meta = {"source": src_a, "function": fn_a, "ir_sha256": sha256_file(ir_a)}
-            side_b_meta = {"source": src_b, "function": fn_b, "ir_sha256": sha256_file(ir_b)}
+                side_a_meta = {"source": src_a, "function": fn_a, "ir_sha256": sha256_file(ir_a)}
+                side_b_meta = {"source": src_b, "function": fn_b, "ir_sha256": sha256_file(ir_b)}
 
             run_env = dict(env)
-            if args.mode == "smt":
+            if mode == "smt":
                 cmd = [
                     os.path.join(PEQUIV_ROOT, "scripts", "pequiv-check"),
                     "--a", ir_a, fn_a,
                     "--b", ir_b, fn_b,
-                    "--bytes", str(args.bytes),
+                    "--bytes", str(nbytes),
                     "--timeout", str(timeout),
                 ]
             else:
@@ -241,41 +317,65 @@ def main(argv=None) -> int:
                     os.path.join(PEQUIV_ROOT, "tools", "check-pair.sh"),
                     ir_a, fn_a,
                     ir_b, fn_b,
-                    str(args.bytes),
-                    str(args.fuel),
+                    str(nbytes),
+                    str(fuel),
                 ]
 
             proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
             raw_output = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()
             parsed_verdict, vcount, bytes_hex, bindings = parse_verdict_and_witness(proc.stdout)
             if parsed_verdict is None:
-                verdict = f"Unknown (expected 1 verdict line, got {vcount})"
-                exit_code = 3 if args.mode == "smt" else 2
+                error_msg = f"checker emitted {vcount} verdict lines (rc={proc.returncode})"
+                verdict = "Error"
+                exit_code = proc.returncode if proc.returncode != 0 else 4
+            elif not exit_code_matches_verdict(mode, parsed_verdict, proc.returncode):
+                error_msg = f"checker verdict {parsed_verdict!r} disagreed with exit code {proc.returncode}"
+                verdict = "Error"
+                exit_code = 4
             else:
                 verdict = parsed_verdict
                 exit_code = proc.returncode
-            checked_equal = args.mode == "checked" and exit_code == 0 and verdict == "Equal (checked)"
+            checked_equal = (error_msg is None) and mode == "checked" and exit_code == 0 and verdict == "Equal (checked)"
 
-            if args.oracle:
+            if args.oracle and error_msg is None:
                 ocmd = [
                     sys.executable,
                     os.path.join(PEQUIV_ROOT, "tools", "pequiv-oracle.py"),
-                    "--mode", args.mode,
+                    "--mode", mode,
                     "--a", ir_a, fn_a,
                     "--b", ir_b, fn_b,
-                    "--bytes", str(args.bytes),
-                    "--fuel", str(args.fuel),
+                    "--bytes", str(nbytes),
+                    "--fuel", str(fuel),
+                    "--timeout", str(timeout),
                     "--json",
                 ]
                 orun = subprocess.run(ocmd, capture_output=True, text=True, env=run_env)
+                oracle_failed = False
                 try:
                     oracle_data = json.loads(orun.stdout)
+                    if not isinstance(oracle_data, dict) or "verdict" not in oracle_data or "contradictions" not in oracle_data:
+                        oracle_failed = True
+                        error_msg = "oracle returned JSON missing required fields"
                 except json.JSONDecodeError:
                     oracle_data = {"status": "error", "raw": orun.stdout.strip(), "stderr": orun.stderr.strip()}
-                if orun.returncode != 0:
-                    error_msg = "independent oracle reported a contradiction or failure"
-                    if exit_code == 0:
-                        exit_code = 1
+                    oracle_failed = True
+                    error_msg = "oracle returned invalid JSON"
+
+                if not oracle_failed:
+                    if oracle_data.get("verdict") != verdict or oracle_data.get("pequiv_exit_code") != exit_code:
+                        oracle_failed = True
+                        error_msg = (
+                            f"oracle re-check disagreed with primary verdict "
+                            f"({oracle_data.get('verdict')} rc={oracle_data.get('pequiv_exit_code')} vs {verdict} rc={exit_code})"
+                        )
+                    elif orun.returncode != 0 or oracle_data.get("contradictions"):
+                        oracle_failed = True
+                        error_msg = "independent oracle reported a contradiction or failure"
+
+                if oracle_failed:
+                    checked_equal = False
+                    verdict = "Error"
+                    exit_code = 4
     except Exception as exc:
         error_msg = str(exc)
         verdict = "Error"
@@ -285,7 +385,7 @@ def main(argv=None) -> int:
     record = {
         "schema_version": 1,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "mode": args.mode,
+        "mode": mode,
         "verdict": verdict,
         "checked": checked_equal,
         "proof_checked": checked_equal,
@@ -293,10 +393,10 @@ def main(argv=None) -> int:
         "elapsed_s": elapsed,
         "error": error_msg,
         "contract": {
-            "bytes": args.bytes,
+            "bytes": nbytes,
             "alignment": 16,
             "timeout_s": timeout,
-            **({"fuel": args.fuel} if args.mode == "checked" else {}),
+            **({"fuel": fuel} if mode == "checked" else {}),
         },
         "side_a": side_a_meta,
         "side_b": side_b_meta,
@@ -310,15 +410,15 @@ def main(argv=None) -> int:
             "revision": pequiv_rev,
             "dirty": pequiv_dirty,
             "translator_sha256": sha256_file(translator_bin),
-            "pair_checker_sha256": sha256_file(pair_checker) if args.mode == "checked" else None,
+            "pair_checker_sha256": sha256_file(pair_checker) if mode == "checked" else None,
         },
         "raw_output": raw_output,
     }
 
-    if args.report:
-        write_json_atomic(args.report, record)
+    if report_path and report_safe_to_write:
+        write_json_atomic(report_path, record)
 
-    if args.as_json:
+    if as_json:
         sys.stdout.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
     else:
         if error_msg:
@@ -329,7 +429,8 @@ def main(argv=None) -> int:
         for k, v in sorted(bindings.items()):
             print(f"witness.{k}: {v}")
         if oracle_data is not None:
-            print(f"oracle.contradictions: {len(oracle_data.get('contradictions', []))}")
+            contras = oracle_data.get("contradictions") if isinstance(oracle_data, dict) else None
+            print(f"oracle.contradictions: {len(contras) if isinstance(contras, list) else 'error'}")
 
     return exit_code
 

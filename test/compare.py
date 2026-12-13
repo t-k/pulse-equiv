@@ -22,6 +22,7 @@ def run_compare(args):
 def main() -> int:
     fails = 0
     passed = 0
+    skipped = 0
     has_checked = os.path.isfile(PAIR_CHECKER)
 
     with tempfile.TemporaryDirectory(prefix="pequiv-compare-test-") as tmp:
@@ -66,6 +67,7 @@ def main() -> int:
             rep_mode = row["REPORT"]
 
             if mode == "checked" and not has_checked:
+                skipped += 1
                 continue
 
             args = ["--mode", mode, "--bytes", "1", "--fuel", "8"]
@@ -98,6 +100,8 @@ def main() -> int:
                     and d["exit_code"] == want_rc
                     and d["checked"] == (mode == "checked" and rel == "equal")
                 )
+                if inp == "header":
+                    ok = ok and d["side_a"].get("header_function") == "scan_hdr"
             if ok:
                 passed += 1
             else:
@@ -125,7 +129,27 @@ def main() -> int:
             print(f"FAIL conflict error report: rc={r.returncode} d={d}")
             fails += 1
 
-    print(f"compare: passed={passed}, failed={fails}")
+        # 4. Argparse error (--bytes invalid) must also overwrite stale report and exit 4
+        with open(stale, "w") as f:
+            json.dump({"verdict": "Equal (checked)", "checked": True}, f)
+        r = run_compare(["--a", ll, "id", "--b", ll, "id", "--bytes", "notanint", "--report", stale])
+        d = json.loads(open(stale).read())
+        if r.returncode == 4 and d["verdict"] == "Error" and d["checked"] is False:
+            passed += 1
+        else:
+            print(f"FAIL argparse error report: rc={r.returncode} d={d}")
+            fails += 1
+
+        # 5. --report colliding with an input file must fail with rc=4 without modifying the input
+        orig_ll = open(ll).read()
+        r = run_compare(["--mode", "smt", "--a", ll, "id", "--b", ll, "id2", "--bytes", "1", "--report", ll])
+        if r.returncode == 4 and open(ll).read() == orig_ll:
+            passed += 1
+        else:
+            print(f"FAIL report collision guard: rc={r.returncode}")
+            fails += 1
+
+    print(f"compare: passed={passed}, failed={fails}, skipped={skipped}")
     return 0 if fails == 0 else 1
 
 

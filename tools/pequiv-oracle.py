@@ -207,6 +207,7 @@ def main(argv=None) -> int:
     ap.add_argument("--b", nargs=2, metavar=("FILE", "FN"), required=True)
     ap.add_argument("--bytes", type=int, required=True)
     ap.add_argument("--fuel", type=int, default=64)
+    ap.add_argument("--timeout", type=int, default=60)
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
 
@@ -236,7 +237,8 @@ def main(argv=None) -> int:
     if args.mode == "smt":
         cmd = [
             os.path.join(ROOT, "scripts", "pequiv-check"),
-            "--a", file_a, fn_a, "--b", file_b, fn_b, "--bytes", str(args.bytes),
+            "--a", file_a, fn_a, "--b", file_b, fn_b,
+            "--bytes", str(args.bytes), "--timeout", str(args.timeout),
         ]
     else:
         cmd = [
@@ -281,16 +283,19 @@ def main(argv=None) -> int:
         alive2_result = {"status": "skipped", "reason": "function names differ"}
     else:
         ar = subprocess.run([alive_tv, "--func=" + fn_a, file_a, file_b], capture_output=True, text=True)
-        failed = ar.returncode != 0 or "Transformation doesn't verify" in ar.stdout
+        says_not_verify = "Transformation doesn't verify" in ar.stdout
+        is_equal = verdict in ("OracleEqual", "Equal (checked)")
+        tool_failed = ar.returncode != 0 and not says_not_verify
+        contradicts = tool_failed or (says_not_verify and is_equal)
         alive2_result = {
-            "status": "failed" if failed else "ok",
+            "status": "failed" if contradicts else ("counterexample" if says_not_verify else "ok"),
             "tool": alive_tv,
             "returncode": ar.returncode,
             "stdout": ar.stdout.strip()[:2000],
             "stderr": ar.stderr.strip()[:2000],
         }
-        if failed:
-            contradictions.append(f"alive-tv reported failure or counterexample (rc={ar.returncode})")
+        if contradicts:
+            contradictions.append(f"alive-tv disagreed or failed (rc={ar.returncode})")
 
     report = {
         "mode": args.mode,
