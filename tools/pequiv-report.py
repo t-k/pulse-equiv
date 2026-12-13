@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Record a machine-readable JSON verification report from the existing PulseEquiv CLI.
+
+The verdict and exit code are taken verbatim from `scripts/pequiv-check` (smt mode)
+or `tools/check-pair.sh` (checked mode). This wrapper does not widen any guarantee.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_revision(root: str) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", root, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def parse_verdict(output: str) -> str:
+    verdict = "Unknown"
+    for line in output.splitlines():
+        m = re.match(r"^verdict:\s*(.+?)\s*$", line)
+        if m:
+            verdict = m.group(1)
+    return verdict
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Emit JSON verification record for a PulseEquiv check.")
+    ap.add_argument("--mode", choices=["smt", "checked"], default="smt")
+    ap.add_argument("--a", nargs=2, metavar=("FILE", "FN"), required=True)
+    ap.add_argument("--b", nargs=2, metavar=("FILE", "FN"), required=True)
+    ap.add_argument("--bytes", type=int, required=True)
+    ap.add_argument("--fuel", type=int, default=64, help="Checked-mode fuel (ignored in smt mode)")
+    ap.add_argument("--timeout", type=int, default=60, help="SMT-mode timeout in seconds")
+    ap.add_argument("--out", help="Write JSON report to this file instead of stdout")
+    args = ap.parse_args(argv)
+
+    file_a, fn_a = args.a
+    file_b, fn_b = args.b
+    pequiv_bin = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
+    pair_checker = os.path.join(ROOT, "build", "pair-checker")
+
+    if args.mode == "smt":
+        cmd = [
+            os.path.join(ROOT, "scripts", "pequiv-check"),
+            "--a", file_a, fn_a,
+            "--b", file_b, fn_b,
+            "--bytes", str(args.bytes),
+            "--timeout", str(args.timeout),
+        ]
+        checker_bin = pequiv_bin
+    else:
+        cmd = [
+            os.path.join(ROOT, "tools", "check-pair.sh"),
+            file_a, fn_a,
+            file_b, fn_b,
+            str(args.bytes),
+            str(args.fuel),
+        ]
+        checker_bin = pair_checker
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    combined = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+    verdict = parse_verdict(proc.stdout)
+    is_checked_equal = args.mode == "checked" and proc.returncode == 0 and verdict == "Equal (checked)"
+
+    contract = {"bytes": args.bytes, "alignment": 16}
+    if args.mode == "checked":
+        contract["fuel"] = args.fuel
+
+    report = {
+        "schema_version": 1,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": args.mode,
+        "verdict": verdict,
+        "checked": is_checked_equal,
+        "proof_checked": is_checked_equal,
+        "exit_code": proc.returncode,
+        "contract": contract,
+        "side_a": {
+            "file": file_a,
+            "function": fn_a,
+            "sha256": sha256_file(file_a) if os.path.isfile(file_a) else None,
+        },
+        "side_b": {
+            "file": file_b,
+            "function": fn_b,
+            "sha256": sha256_file(file_b) if os.path.isfile(file_b) else None,
+        },
+        "translator_revision": git_revision(ROOT),
+        "translator_sha256": sha256_file(pequiv_bin) if os.path.isfile(pequiv_bin) else None,
+        "checker_sha256": sha256_file(checker_bin) if os.path.isfile(checker_bin) else None,
+        "raw_output": combined.strip(),
+    }
+
+    payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        with open(args.out, "w") as f:
+            f.write(payload)
+    else:
+        sys.stdout.write(payload)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
