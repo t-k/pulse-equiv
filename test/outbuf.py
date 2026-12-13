@@ -337,6 +337,13 @@ define i8 @f(i32 %x, ptr %out) {
     expect_reject(["tokens", "--fn", nonptr, "f", "--out-param", "0", "--out-bytes", "1"], "must be a pointer parameter")
     expect_reject(["tokens", "--fn", nonptr, "f", "--out-param", "5", "--out-bytes", "1"], "out of range")
     expect_reject(["tokens", "--fn", nonptr, "f", "--out-param", "1"], "must be given together")
+    expect_reject(["tokens", "--fn", nonptr, "f", "--fn", nonptr, "f"], "duplicate --fn")
+
+    # check-pair.sh must refuse unknown extra flags such as --fn override.
+    r = run([CHECK_PAIR, nonptr, "f", nonptr, "f", "0", "4", "--fn", nonptr, "f"])
+    assert r.returncode == 4 and "unknown option" in r.stderr, (
+        f"expected rc=4 for --fn override in check-pair.sh, got rc={r.returncode} err={r.stderr!r}"
+    )
 
 
 def main():

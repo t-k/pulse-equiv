@@ -348,6 +348,38 @@ def test_rejections(td):
         write_file(p, body)
         expect_reject(p, "f", msg)
 
+    # Padded double datalayout (f64:128:128) must be rejected.
+    padded = os.path.join(td, "padded_f64.ll")
+    with open(padded, "w", encoding="utf-8") as f:
+        f.write(
+            'target datalayout = "e-f64:128:128-i64:64-n32:64-S128"\n\n'
+            "define double @f(ptr %p) {\n"
+            "  %q = getelementptr double, ptr %p, i64 1\n"
+            "  %v = load double, ptr %q, align 8\n"
+            "  ret double %v\n"
+            "}\n"
+        )
+    expect_reject(padded, "f", "aligns f64 to 128 bits")
+
+    # Checked path must reject double vs i64 ABI signature mismatch (return and param).
+    ret_d = os.path.join(td, "sig_ret_d.ll")
+    ret_i = os.path.join(td, "sig_ret_i.ll")
+    write_file(ret_d, "define double @f(ptr %_p) {\n  ret double 0x3FF0000000000000\n}\n")
+    write_file(ret_i, "define i64 @f(ptr %_p) {\n  ret i64 4607182418800017408\n}\n")
+    r = run([CHECK_PAIR, ret_d, "f", ret_i, "f", "1", "4"])
+    assert r.returncode == 3 and "signature mismatch" in r.stdout, (
+        f"expected checked signature mismatch for double vs i64 ret, got rc={r.returncode} out={r.stdout!r}"
+    )
+
+    arg_d = os.path.join(td, "sig_arg_d.ll")
+    arg_i = os.path.join(td, "sig_arg_i.ll")
+    write_file(arg_d, "define i64 @f(ptr %_p, double %x) {\n  %b = bitcast double %x to i64\n  ret i64 %b\n}\n")
+    write_file(arg_i, "define i64 @f(ptr %_p, i64 %x) {\n  ret i64 %x\n}\n")
+    r = run([CHECK_PAIR, arg_d, "f", arg_i, "f", "1", "4"])
+    assert r.returncode == 3 and "signature mismatch" in r.stdout, (
+        f"expected checked signature mismatch for double vs i64 param, got rc={r.returncode} out={r.stdout!r}"
+    )
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="pequiv-f64-") as td:

@@ -1797,6 +1797,10 @@ static void check_layout(const char *quoted, int line) {
       if (((a == 8 || a == 16 || a == 32 || a == 64 || a == 128) && b > a) || b > 128) {
         unsupported(line, "a datalayout that aligns i%u to %u bits is not supported", a, b);
       }
+    } else if (item[0] == 'f' && sscanf(item, "f%u:%u", &a, &b) == 2) {
+      if (a == 64 && b > 64) {
+        unsupported(line, "a datalayout that aligns f64 to %u bits is not supported", b);
+      }
     } else if (item[0] == 'p' && (item[1] == ':' || (item[1] == '0' && item[2] == ':'))) {
       int n = sscanf(item + (item[1] == ':' ? 2 : 3), "%u:%u:%u:%u", &a, &b, &c, &d);
       (void)e;
@@ -3931,6 +3935,14 @@ static int write_out(sb_t *out) {
   return 0;
 }
 
+static void dump_sig(const fn_t *fn, sb_t *out) {
+  sb_add(out, "%s (", fn->ret_void ? "void" : ty_name(fn->ret_ty));
+  for (int i = 0; i < fn->arg_count; i++) {
+    sb_add(out, "%s%s", i == 0 ? "" : ", ", ty_name(fn->args[i].ty));
+  }
+  sb_add(out, ")\n");
+}
+
 static int usage(void) {
   fprintf(stderr, "usage: pequiv emit --a FILE FUNCTION --b FILE FUNCTION --bytes N [--only 1|2|3]\n"
                   "  Writes an SMT-LIB2 script to stdout. Query 1: A undefined. Query 2: B undefined.\n"
@@ -3938,9 +3950,12 @@ static int usage(void) {
                   "  --only K emits query K alone and asks the solver for the witness.\n"
                   "       pequiv fstar --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
                   "  Writes the function as an F* term of type PEquiv.IR.func to stdout.\n"
-                  "  (--out-param models a disjoint writable output buffer of M bytes, non-aliasing with inputs.)\n"
+                  "  (--out-param models a disjoint, 16-byte-aligned writable output buffer of M bytes;\n"
+                  "   --out-init poison requires all M bytes written; --out-init zero assumes zero-initialized bytes.)\n"
                   "       pequiv tokens --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
-                  "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n");
+                  "  Writes the same function as the number list PEquiv.Decode.func_of_tokens reads.\n"
+                  "       pequiv sig --fn FILE FUNCTION [--out-param K --out-bytes M [--out-init poison|zero]]\n"
+                  "  Writes the canonical ABI signature (distinguishing double from i64 and void).\n");
   return 2;
 }
 
@@ -3957,13 +3972,17 @@ int main(int argc, char **argv) {
   const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
   uint32_t bytes = 0;
   uint32_t only = 0;
-  if (argc >= 5 && (strcmp(argv[1], "fstar") == 0 || strcmp(argv[1], "tokens") == 0)) {
-    bool is_tokens = strcmp(argv[1], "tokens") == 0;
+  if (argc >= 5 && (strcmp(argv[1], "fstar") == 0 || strcmp(argv[1], "tokens") == 0 || strcmp(argv[1], "sig") == 0)) {
+    int mode = strcmp(argv[1], "tokens") == 0 ? 1 : strcmp(argv[1], "sig") == 0 ? 2 : 0;
     const char *fn_file = NULL, *fn_name = NULL;
     g_out_cfg = (out_cfg_t){-1, 0, false};
     bool saw_out_init = false;
     for (int i = 2; i < argc; i++) {
       if (strcmp(argv[i], "--fn") == 0 && i + 2 < argc) {
+        if (fn_file != NULL) {
+          fprintf(stderr, "unsupported: duplicate --fn option\n");
+          return 2;
+        }
         fn_file = argv[i + 1];
         fn_name = argv[i + 2];
         i += 2;
@@ -3972,10 +3991,10 @@ int main(int argc, char **argv) {
       } else if (strcmp(argv[i], "--out-bytes") == 0 && i + 1 < argc) {
         g_out_cfg.bytes = parse_cli_number(argv[++i], 1, MAX_OUT_BYTES, "out-bytes");
       } else if (strcmp(argv[i], "--out-init") == 0 && i + 1 < argc) {
-        const char *mode = argv[++i];
-        if (strcmp(mode, "poison") == 0) {
+        const char *imode = argv[++i];
+        if (strcmp(imode, "poison") == 0) {
           g_out_cfg.init_zero = false;
-        } else if (strcmp(mode, "zero") == 0) {
+        } else if (strcmp(imode, "zero") == 0) {
           g_out_cfg.init_zero = true;
         } else {
           fprintf(stderr, "unsupported: --out-init must be 'poison' or 'zero'\n");
@@ -3995,8 +4014,10 @@ int main(int argc, char **argv) {
     }
     sb_t out = {0};
     const fn_t *fn = parse_module(fn_file, fn_name);
-    if (is_tokens) {
+    if (mode == 1) {
       dump_tokens(fn, &out);
+    } else if (mode == 2) {
+      dump_sig(fn, &out);
     } else {
       dump_fstar(fn, &out);
     }

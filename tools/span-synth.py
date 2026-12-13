@@ -59,14 +59,35 @@ def parse_fstar_blocks(text: str):
         for pm in re.finditer(r"\{\s*phi_dst\s*=\s*(\d+);\s*phi_ty\s*=\s*(\(TInt \d+\)|TPtr|\(TVec \d+ \d+\));", blk_txt):
             phis.append({"dst": int(pm.group(1)), "ty": pm.group(2).strip("()")})
 
-        # Body instructions (lines inside body = [ ... ];)
+        # Body instructions (lines inside body = [ ... ];), splitting only at top-level ';'
         bm = re.search(r"body\s*=\s*\[(.*?)\];\s*term\s*=", blk_txt, re.S)
         instrs = []
         if bm:
-            for raw in bm.group(1).split(";"):
-                s = raw.strip()
-                if s:
-                    instrs.append(s)
+            cur = []
+            d_paren = d_brace = d_brack = 0
+            for ch in bm.group(1):
+                if ch == "(":
+                    d_paren += 1
+                elif ch == ")":
+                    d_paren -= 1
+                elif ch == "{":
+                    d_brace += 1
+                elif ch == "}":
+                    d_brace -= 1
+                elif ch == "[":
+                    d_brack += 1
+                elif ch == "]":
+                    d_brack -= 1
+                if ch == ";" and d_paren == 0 and d_brace == 0 and d_brack == 0:
+                    s = "".join(cur).strip()
+                    if s:
+                        instrs.append(s)
+                    cur = []
+                else:
+                    cur.append(ch)
+            s = "".join(cur).strip()
+            if s:
+                instrs.append(s)
 
         # Terminator successors
         tm = re.search(r"term\s*=\s*(.*?)\s*\}$", blk_txt, re.S)

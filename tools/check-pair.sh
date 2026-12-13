@@ -11,7 +11,33 @@ if [ "$#" -lt 6 ]; then
 fi
 A_LL="$1"; FN_A="$2"; B_LL="$3"; FN_B="$4"; BYTES="$5"; FUEL="$6"
 shift 6
-OUT_FLAGS=("$@")
+OUT_FLAGS=()
+OUT_INIT="poison"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out-param|--out-bytes)
+      if [ "$#" -lt 2 ]; then
+        echo "check-pair: $1 requires a value" >&2
+        exit 4
+      fi
+      OUT_FLAGS+=("$1" "$2")
+      shift 2
+      ;;
+    --out-init)
+      if [ "$#" -lt 2 ]; then
+        echo "check-pair: --out-init requires 'poison' or 'zero'" >&2
+        exit 4
+      fi
+      OUT_INIT="$2"
+      OUT_FLAGS+=("$1" "$2")
+      shift 2
+      ;;
+    *)
+      echo "check-pair: unknown option '$1' (only --out-param, --out-bytes, --out-init are allowed)" >&2
+      exit 4
+      ;;
+  esac
+done
 for n in "$BYTES" "$FUEL"; do
   case "$n" in
     '' | *[!0-9]*) echo "check-pair: BYTES and FUEL must be numbers" >&2; exit 4 ;;
@@ -52,11 +78,22 @@ translate() { # FILE FN OUT SIDE
     echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
     exit 3
   fi
+  if ! "$ROOT/build/pequiv" sig --fn "$1" "$2" ${OUT_FLAGS[@]+"${OUT_FLAGS[@]}"} > "$3.sig" 2> "$3.err"; then
+    echo "verdict: Refused (side $4: $(head -n 1 "$3.err" | tr -cd '[:print:]'))"
+    exit 3
+  fi
 }
 translate "$A_LL" "$FN_A" "$work/a.tokens" A
 translate "$B_LL" "$FN_B" "$work/b.tokens" B
+SIG_A="$(cat "$work/a.tokens.sig")"
+SIG_B="$(cat "$work/b.tokens.sig")"
+if [ "$SIG_A" != "$SIG_B" ]; then
+  echo "verdict: Refused (signature mismatch: $SIG_A vs $SIG_B)"
+  finished=1
+  exit 3
+fi
 if [ "${#OUT_FLAGS[@]}" -gt 0 ]; then
-  echo "contract: disjoint output buffer (${OUT_FLAGS[*]})"
+  echo "contract: disjoint output buffer, 16-byte aligned base, init=$OUT_INIT (${OUT_FLAGS[*]})"
 fi
 # A run that exceeds the limit proves nothing: report it as Unknown.
 limit="${PEQUIV_TIME_LIMIT:-300}"

@@ -114,16 +114,25 @@ def check_driver_hygiene():
     require(len(ne_hits) == 1, f"expected exactly 1 'NotEqual (replayed)' site in driver.ml, found {len(ne_hits)}")
     require("Kern.check " in src, "driver.ml must call Kern.check")
     require("Kern.refute " in src, "driver.ml must call Kern.refute")
-    # Verify Equal (checked) is gated by `if ok then` after `let ok = Kern.check`.
-    eq_window = src[max(0, eq_hits[0] - 250) : eq_hits[0] + 40]
+    # Verify Equal (checked) is in the true branch of `if ok then` after `let ok = Kern.check`,
+    # with no `else` intervening.
     require(
-        "let ok = Kern.check" in eq_window and "if ok then" in eq_window,
-        "Equal (checked) in driver.ml is not directly gated by Kern.check",
+        re.search(
+            r"let\s+ok\s*=\s*Kern\.check\b[^\n]*\n(?:(?!\belse\b).)*?\bif\s+ok\s+then\s*\(\s*print_endline\s+\"verdict:\s+Equal\s+\(checked\)\";\s*exit\s+0\s*\)",
+            src,
+            re.S,
+        )
+        is not None,
+        "Equal (checked) in driver.ml is not directly in the true branch of Kern.check",
     )
-    ne_window = src[max(0, ne_hits[0] - 250) : ne_hits[0] + 40]
     require(
-        "if Kern.refute" in ne_window,
-        "NotEqual (replayed) in driver.ml is not directly gated by Kern.refute",
+        re.search(
+            r"if\s+Kern\.refute\b(?:(?!\belse\b).)*?print_endline\s+\"verdict:\s+NotEqual\s+\(replayed\)\";\s*exit\s+1",
+            src,
+            re.S,
+        )
+        is not None,
+        "NotEqual (replayed) in driver.ml is not directly in the true branch of Kern.refute",
     )
 
 
