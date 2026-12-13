@@ -1,0 +1,11 @@
+# Declarative suite runner matrix (test/suite.py).
+# MODE:        smt or checked
+# BUILD_KIND:  header (emit-ir.sh) or source (emit-fn-ir.sh)
+# MUTATION:    none, valid (changes code), noop (no-op mutation must fail)
+# OUTCOME:     match (verdict matches expect), mismatch (verdict differs from expect)
+MODE:       smt, checked
+BUILD_KIND: header, source
+MUTATION:   none, valid, noop
+OUTCOME:    match, mismatch
+
+IF [MUTATION] = "noop" THEN [OUTCOME] = "mismatch";
