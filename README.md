@@ -22,8 +22,8 @@ Unlike hand-written SMT-LIB models that can drift from shipped C code, PulseEqui
 Download the tarball for your platform from [GitHub Releases](https://github.com/t-k/pulse-equiv/releases) (`linux-x86_64` or `macos-arm64`), verify `SHA256SUMS`, and extract:
 
 ```sh
-tar -xzf pulse-equiv-v0.4.1-macos-arm64.tar.gz
-./pulse-equiv-v0.4.1-macos-arm64/bin/pequiv --version
+tar -xzf pulse-equiv-v0.5.0-macos-arm64.tar.gz
+./pulse-equiv-v0.5.0-macos-arm64/bin/pequiv --version
 ```
 
 ### Build from Source
@@ -126,14 +126,14 @@ PulseEquiv refuses unmodelled constructs rather than silently dropping semantics
 - **Scalar & Vector Ops**: `add sub mul and or xor shl lshr ashr`, `udiv sdiv urem srem` (with zero-divisor and `INT_MIN / -1` UB), `icmp`, `fcmp` (all 16 IEEE 754 predicates; fast-math flags refused), `zext sext trunc bitcast`, `insertelement` (constant lane / splat idioms up to 128 bits), `shufflevector` (uniform splat masks up to 128 bits), `select`, `phi`, `freeze`, `br`, `switch`, `ret`.
 - **Memory & Objects**: `load`, `getelementptr` (constant and variable indices with `inbounds`/`nusw`/`nuw`, plus `private`/`internal` `constant [N x i8]` lookup tables up to 256 bytes), entry-block `alloca` up to 1024 bytes, `store`, `llvm.memset.p0.{i64,i32}` (non-volatile constant length), `llvm.lifetime.{start,end}` (checked path), and writable output buffers (`--out-param`/`--out-bytes`/`--out-init`).
 - **Intrinsics**: `llvm.cttz`, `llvm.{umax,umin,smax,smin}`, `llvm.{uadd,usub,sadd,ssub}.sat`, `llvm.vector.reduce.*`, `llvm.{bswap,ctpop,abs,fshl,fshr,ucmp,scmp}`, `llvm.{u,s}{add,sub,mul}.with.overflow` + `extractvalue`, ARMv8/x86 CRC32/CRC32C, NEON `tbl1`..`tbl4`, and AVX2 `llvm.x86.avx.ptestz.256`.
-- **UB, Poison & Attributes**: tracks `nuw`, `nsw`, `exact`, `disjoint`, `nneg`, `samesign`, `range(...)`, `noundef` (`PEquiv.IR.INoundef`), refuses unmodelled `!tbaa` metadata (compile C with `-fno-strict-aliasing`; `scripts/emit-*.sh` do this automatically), and validates function/parameter/call-site attributes (`src/attributes.h`) including `memory(...)`, `readonly`, `readnone`, `writeonly`, and `initializes(...)`.
+- **UB, Poison & Attributes**: tracks `nuw`, `nsw`, `exact`, `disjoint`, `nneg`, `samesign`, `range(...)`, `noundef` (`PEquiv.IR.INoundef`), refuses unmodelled `!tbaa` metadata (compile C with `-fno-strict-aliasing`; `scripts/emit-*.sh` do this automatically), and validates function/parameter/call-site attributes (`src/attributes.h`) including `memory(...)`, `readonly`, `readnone`, `returned` (accepted only when every `ret` directly returns that parameter), `writeonly`, and `initializes(...)`.
 
 ## Architecture & Trusted Computing Base (TCB)
 
-- **Proved in F\*** (`proof/fstar/`, 58 modules, zero `admit`/`assume val`/`--lax`): IR semantics (`PEquiv.Sem`), symbolic execution with CFG merging and structural hashing (`PEquiv.Sym.*`, `PEquiv.Circuit.*`), miter soundness (`PEquiv.Miter`), CNF generation (`PEquiv.Cnf`), LRAT proof checking (`PEquiv.Lrat`), concrete counterexample replay (`PEquiv.Refute`), and strong induction for Span mode (`PEquiv.Span.*`).
+- **Proved in F\*** (`proof/fstar/`, 60 modules, zero `admit`/`assume val`/`--lax`): IR semantics (`PEquiv.Sem`), symbolic execution with CFG merging and structural hashing (`PEquiv.Sym.*`, `PEquiv.Circuit.*`), miter soundness (`PEquiv.Miter`), CNF generation (`PEquiv.Cnf`), LRAT proof checking (`PEquiv.Lrat`), concrete counterexample replay (`PEquiv.Refute`), and strong induction for Span mode (`PEquiv.Span.*`).
 - **Outside the TCB**: the SAT solver (CaDiCaL), its proof file, LRAT proof trimming (`tools/lrat_trim.ml`), the OCaml driver (`tools/driver.ml`), and Span certificates (`.cert.fst`). A lying solver is rejected.
 - **Inside the TCB**: the F\* semantics, the C translator (`src/pequiv.c`, `src/attributes.h`), `PEquiv.Decode`, `read_tokens` in `tools/driver.ml`, F\* extraction, and the OCaml compiler.
-- **Automated TCB Audit (`make test-tcb`)**: `tools/tcb-audit.py` checks zero admits across all 58 F\* modules, verifies `tools/driver.ml` verdict gating, checks binary freshness, and proves via F\* NBE that `pequiv tokens` decodes to the exact `pequiv fstar` term.
+- **Automated TCB Audit (`make test-tcb`)**: `tools/tcb-audit.py` checks zero admits across all 60 F\* modules, verifies `tools/driver.ml` verdict gating, checks binary freshness, and proves via F\* NBE that `pequiv tokens` decodes to the exact `pequiv fstar` term.
 
 ## Development & Testing
 
@@ -145,6 +145,7 @@ make test-outbuf      # Writable output buffers: poison / zero / symbolic (check
 make test-ovf         # llvm.{u,s}{add,sub,mul}.with.overflow + extractvalue (SMT + checked)
 make test-fuel-refusal      # Checked-mode fuel exhaustion vs outside-fragment refusal diagnostics
 make test-pointer-readnone  # Multi-pointer input contract refusal & parameter `readnone` attribute (SMT + checked)
+make test-param-returned    # Parameter `returned` attribute validation & direct-return acceptance (SMT + checked)
 make test-span-synth  # Automatic 1-cut and 16-byte NEON SIMD 2-cut Span certificate synthesis
 make test-tcb         # TCB soundness hygiene + F* NBE fstar/tokens round-trip audit
 make test-oracle      # Independent llvm-as + native clang cross-check across test/cases.tsv

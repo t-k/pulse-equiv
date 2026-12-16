@@ -3,6 +3,14 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- **`returned` parameter attribute support**: accepts the `returned` parameter attribute emitted by `clang -O1`/`-O2`/`-O3` on both SMT and F\* checked paths after statically verifying that the function is non-`void`, at most one parameter carries `returned`, its type matches the return type, no parameter/instruction/explicit block label collides with the parameter name (normalizing numeric local identifiers), and every `ret` instruction in the function directly returns that parameter. Functions whose `ret` returns another value or expression are refused (`Unsupported` / `Refused`) so no UB contract is silently dropped.
+- **Solver-free proof bundle tool (`tools/pequiv-bundle.py`)**: adds `prove-pair`/`replay-pair` (`pequiv-bundle-v1`) and `prove-span`/`replay-span` (`pequiv-span-bundle-v1`) to archive and independently replay F\*-checked LRAT proof bundles without re-running the SAT solver.
+- **F\*-verified `PEquiv.Footprint` gate & `capabilities --json`**: adds `PEquiv.Footprint` (`footprint_ok` in `build/pair-checker`) and `pequiv capabilities --json` for machine-readable translator/checker capability reporting.
+- **F\*-verified R1 directional refinement spec (`PEquiv.Refine`)**: adds the formal directional refinement specification module in `proof/fstar/PEquiv.Refine.fst`.
+
 ## [0.4.1] - 2026-12-13
 
 ### Fixed

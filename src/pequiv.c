@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PEQUIV_VERSION "0.4.1"
+#define PEQUIV_VERSION "0.5.0"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
@@ -391,6 +391,7 @@ typedef struct {
   bool out_readonly;
   bool in_readnone;
   bool out_readnone;
+  int returned_param; /* 0-based parameter index with `returned` attribute, or -1 */
   uint32_t attr_groups[MAX_ATTR_REFS];
   int attr_group_lines[MAX_ATTR_REFS];
   bool attr_group_is_call[MAX_ATTR_REFS];
@@ -2103,6 +2104,17 @@ static void parse_define(cur_t *cur, fn_t *fn) {
         } else {
           fn->in_readnone = true;
         }
+      } else if (accept(cur, "returned")) {
+        if (fn->ret_void) {
+          unsupported(cur->line, "returned parameter attribute is not supported on void functions");
+        }
+        if (fn->returned_param >= 0) {
+          unsupported(cur->line, "at most one parameter may have the 'returned' attribute");
+        }
+        if (!ty_eq(arg->ty, fn->ret_ty)) {
+          unsupported(cur->line, "returned parameter type does not match the function return type");
+        }
+        fn->returned_param = fn->arg_count - 1;
       } else if (accept(cur, "captures")) {
         /* captures(address) lets the body observe the address only, and
            captures(address_is_null) only whether it is null; the accepted subset cannot store,
@@ -2433,6 +2445,47 @@ static void check_layout(const char *quoted, int line) {
   }
 }
 
+static bool same_local_name(const char *a, const char *b) {
+  if (all_digits(a) && all_digits(b)) {
+    while (a[0] == '0' && a[1] != '\0') {
+      a++;
+    }
+    while (b[0] == '0' && b[1] != '\0') {
+      b++;
+    }
+  }
+  return strcmp(a, b) == 0;
+}
+
+static void validate_returned_param(const fn_t *fn) {
+  if (fn->returned_param < 0) {
+    return;
+  }
+  const char *ret_name = fn->args[fn->returned_param].name;
+  for (int i = 0; i < fn->arg_count; i++) {
+    if (i != fn->returned_param && same_local_name(fn->args[i].name + 1, ret_name + 1)) {
+      unsupported(fn->line, "value '%s' is defined twice", ret_name);
+    }
+  }
+  /* Start at b = 1: block 0 is the synthetic implicit entry block, not an explicit label. */
+  for (int b = 1; b < fn->block_count; b++) {
+    if (same_local_name(fn->blocks[b].label, ret_name + 1)) {
+      unsupported(fn->blocks[b].label_line, "value '%s' is defined twice", ret_name);
+    }
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    const ins_t *ins = &fn->ins[i];
+    if (ins->dst != NULL && same_local_name(ins->dst + 1, ret_name + 1)) {
+      unsupported(ins->line, "value '%s' is defined twice", ret_name);
+    }
+    if (ins->op == OP_RET) {
+      if (ins->a.ref == NULL || strcmp(ins->a.ref, ret_name) != 0) {
+        unsupported(ins->line, "returned parameter attribute requires every ret to return '%s'", ret_name);
+      }
+    }
+  }
+}
+
 static fn_t *parse_module_text(const char *path, const char *text, size_t len, const char *fn_name) {
   g_file = path;
   check_input_bytes(text, len);
@@ -2440,6 +2493,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   fn->out_param = g_out_cfg.param;
   fn->out_bytes = g_out_cfg.bytes;
   fn->out_init = g_out_cfg.init;
+  fn->returned_param = -1;
   fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
   fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
   const char *wanted = fmt_text("@%s", fn_name);
@@ -2592,6 +2646,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   if (!little_endian) {
     unsupported(0, "big-endian datalayout is not supported");
   }
+  validate_returned_param(fn);
   lower_ovf(fn);
   lower_ptestz(fn);
   lower_vec_ops(fn);

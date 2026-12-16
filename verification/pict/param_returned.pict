@@ -1,0 +1,14 @@
+# Parameter-level returned attribute matrix (test/param-returned.py).
+# TARGET:   how `returned` is placed on the function signature.
+# RET_EXPR: what the function body returns.
+# CFG:      control-flow shape (single ret vs multi-block ret).
+# PATH:     smt or checked.
+TARGET:   matching_int, wrong_width, ptr_param, void_ret, duplicate_two, duplicate_same
+RET_EXPR: direct_param, other_param, const_val, computed
+CFG:      single_ret, multi_all_match, multi_one_mismatch
+PATH:     smt, checked
+
+IF [TARGET] = "void_ret" THEN [PATH] = "checked" AND [RET_EXPR] = "direct_param" AND [CFG] = "single_ret";
+IF [TARGET] IN {"wrong_width", "ptr_param", "duplicate_two", "duplicate_same"} THEN [RET_EXPR] = "direct_param" AND [CFG] = "single_ret";
+IF [CFG] = "multi_all_match" THEN [RET_EXPR] = "direct_param";
+IF [CFG] = "multi_one_mismatch" THEN [RET_EXPR] IN {"other_param", "const_val"};
