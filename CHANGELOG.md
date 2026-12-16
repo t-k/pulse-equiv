@@ -3,6 +3,14 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- **AVX-512 `vpternlog` intrinsic lowering**: supports `@llvm.x86.avx512.pternlog.{d,q}.{128,256,512}` (`<4 x i32>`, `<8 x i32>`, `<16 x i32>`, `<2 x i64>`, `<4 x i64>`, `<8 x i64>`) on both SMT and F\* checked paths via Shannon-expanded vector bitwise lowering, preserving `noundef` and poison propagation for all 3 operands even when simplified formulas drop an operand, and rejecting non-constant or out-of-range (`> 255`) immediates. Also adds `avx512f` and `avx512vl` to the allowlisted `--isa` flags in `scripts/emit-ir.sh`, `scripts/emit-fn-ir.sh`, and `tools/pequiv-suite.py`.
+- **Non-uniform constant-mask `shufflevector` lowering**: supports arbitrary constant-mask `shufflevector` instructions (including NEON `vzip1q_u8`/`vzip2q_u8` interleaves for 16B→32B hex encoding, reversals, concatenations, slices, and single-operand shuffles with an unreferenced `poison`/`undef` peer) on both SMT and F\* checked paths. `<16 x i8>` -> `<8|16 x i8>` shuffles lower directly to a single `tbl1`/`tbl2` instruction; general `<= 128`-bit shuffles lower via grouped shift/mask/or bitcasts.
+- **Bundled `pair-checker` and `span-checker` in release tarballs**: `linux-x86_64` and `macos-arm64` GitHub Release archives now include precompiled F\*-extracted `bin/pair-checker` and `bin/span-checker` binaries alongside a bundled LGPL-3.0 `lib/libgmp.*` shared library (relative `$ORIGIN/../lib` / `@loader_path/../lib` lookup, `THIRD_PARTY_LICENSES/` notices included), enabling solver-free `pequiv-bundle.py` replay on clean CI runners without installing F\*, OCaml, or GMP.
+- **Consistent `bin/` checker fallback across all tools**: `tools/pequiv-bundle.py`, `tools/pequiv-compare.py`, `tools/pequiv-report.py`, `tools/pequiv-suite.py`, `tools/check-pair.sh`, and `tools/check-span.sh` now uniformly select executable `build/` binaries first and fall back to `bin/` in unpacked release tarballs, and `pequiv-bundle.py` snapshots bundled sibling `lib/libgmp.*` libraries into its private workdir.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
