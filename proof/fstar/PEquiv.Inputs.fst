@@ -190,6 +190,7 @@ let rec init_args_ok (asg:assignment) (base nargs:nat) (num:nat -> nat) (c:circu
 
 let side_orc (side:nat) (oa ob:S.oracle) : S.oracle = if side = 0 then oa else ob
 
+#push-options "--z3rlimit 20"
 let orc_word (n nargs:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle) (side:nat{side < 2}) (k w:nat)
   : Lemma (requires w <= max_freeze_width)
           (ensures asg_word (input_asg n nargs m args oa ob) (freeze_var (8 * n + 64 * nargs) side k) w 0 ==
@@ -209,7 +210,9 @@ let orc_word (n nargs:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle) (si
     end in
   Classical.forall_intro aux;
   asg_word_bits asg fv x w 0;
-  assert_norm (pow2 0 == 1)
+  assert_norm (pow2 0 == 1);
+  assert (x / 1 == x)
+#pop-options
 
 let orc_agrees_input (n nargs:nat) (m:S.memory) (args:list S.value) (oa ob:S.oracle) (side:nat{side < 2})
   : Lemma (orc_agrees (input_asg n nargs m args oa ob) (freeze_var (8 * n + 64 * nargs) side) (side_orc side oa ob)) =

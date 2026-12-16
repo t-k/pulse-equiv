@@ -3,6 +3,11 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1] - 2026-12-16
+
+### Fixed
+- **F\* `PEquiv.Inputs.orc_word` Z3 rlimit stability**: added `#push-options "--z3rlimit 20"` and `assert (x / 1 == x)` in `proof/fstar/PEquiv.Inputs.fst` so clean-cache F\* verification of all 60 modules succeeds deterministically under Z3 5.4.1 on both Linux and macOS release runners.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
