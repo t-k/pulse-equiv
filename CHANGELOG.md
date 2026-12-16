@@ -3,6 +3,11 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.2] - 2026-12-16
+
+### Fixed
+- **Release checker OCaml ABI portability**: `Makefile` and `.github/workflows/release.yml` now support `FSTAR_ML_SRC` to compile F\*'s official `Prims.ml` and `FStar_List_Tot_Base.ml` from the SHA-256-verified `fstar-v2026.11.15-src.tar.gz` archive instead of linking prebuilt `fstar.lib` `.cmi`/`.cmxa` files, avoiding OCaml `Stdlib` interface hash mismatches on Linux release runners.
+
 ## [0.6.1] - 2026-12-16
 
 ### Fixed

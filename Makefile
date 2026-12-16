@@ -170,6 +170,16 @@ CHECKER_LINK_FLAGS := -cclib '-Wl,-rpath,$$ORIGIN/../lib'
 else
 CHECKER_LINK_FLAGS :=
 endif
+# Optional path to F*'s ulib/ml/app directory (Prims.ml, FStar_List_Tot_Base.ml) to compile the
+# minimal F* runtime from source instead of linking prebuilt fstar.lib .cmi/.cmxa files.
+FSTAR_ML_SRC ?=
+ifneq ($(FSTAR_ML_SRC),)
+CHECKER_PKGS := zarith,batteries,ppx_deriving_yojson,ppx_deriving.show,unix
+CHECKER_RT_ML := Prims.ml FStar_List_Tot_Base.ml
+else
+CHECKER_PKGS := fstar.lib,unix
+CHECKER_RT_ML :=
+endif
 
 PAIR_ENTRIES = decodes problem check refute stuck params footprint_ok
 build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
@@ -182,8 +192,9 @@ build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	  || { echo "build/pair-checker: the extraction has no PEquiv.Verdict.Tokens.$$e"; exit 1; }; \
 	  echo "let $$e = pEquiv_Verdict_Tokens_$$e" >> build/pair-checker.tmp/Kern.ml; done
 	@cp tools/driver.ml tools/lrat_trim.ml build/pair-checker.tmp/
+	@if [ -n "$(FSTAR_ML_SRC)" ]; then cp "$(FSTAR_ML_SRC)/Prims.ml" "$(FSTAR_ML_SRC)/FStar_List_Tot_Base.ml" build/pair-checker.tmp/; fi
 	@cd build/pair-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" $(OPAM_EXEC) \
-	  ocamlfind ocamlopt -O3 -w -a $(CHECKER_LINK_FLAGS) -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml driver.ml -o checker > build.log 2>&1 \
+	  ocamlfind ocamlopt -O3 -w -a $(CHECKER_LINK_FLAGS) -package $(CHECKER_PKGS) -linkpkg $(CHECKER_RT_ML) Kern.ml lrat_trim.ml driver.ml -o checker > build.log 2>&1 \
 	  || { cat build.log; exit 1; }
 	@mv build/pair-checker.tmp/checker $@ && rm -rf build/pair-checker.tmp
 
@@ -199,8 +210,9 @@ build/span-checker: $(FSTAR_CHECKED) tools/span-driver.ml tools/lrat_trim.ml too
 	  || { echo "build/span-checker: the extraction has no PEquiv.Verdict.Span.Tokens.$$e"; exit 1; }; \
 	  echo "let $$e = pEquiv_Verdict_Span_Tokens_$$e" >> build/span-checker.tmp/Kern.ml; done
 	@cp tools/span-driver.ml tools/lrat_trim.ml tools/cert_parse.ml build/span-checker.tmp/
+	@if [ -n "$(FSTAR_ML_SRC)" ]; then cp "$(FSTAR_ML_SRC)/Prims.ml" "$(FSTAR_ML_SRC)/FStar_List_Tot_Base.ml" build/span-checker.tmp/; fi
 	@cd build/span-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" $(OPAM_EXEC) \
-	  ocamlfind ocamlopt -O3 -w -a $(CHECKER_LINK_FLAGS) -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml cert_parse.ml span-driver.ml -o checker > build.log 2>&1 \
+	  ocamlfind ocamlopt -O3 -w -a $(CHECKER_LINK_FLAGS) -package $(CHECKER_PKGS) -linkpkg $(CHECKER_RT_ML) Kern.ml lrat_trim.ml cert_parse.ml span-driver.ml -o checker > build.log 2>&1 \
 	  || { cat build.log; exit 1; }
 	@mv build/span-checker.tmp/checker $@ && rm -rf build/span-checker.tmp
 
