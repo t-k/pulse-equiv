@@ -66,7 +66,9 @@ def main(argv=None) -> int:
     bin_pequiv = os.path.join(ROOT, "bin", "pequiv")
     default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
     pequiv_bin = os.environ.get("PEQUIV", default_pequiv)
-    pair_checker = os.path.join(ROOT, "build", "pair-checker")
+    build_checker = os.path.join(ROOT, "build", "pair-checker")
+    bin_checker = os.path.join(ROOT, "bin", "pair-checker")
+    pair_checker = build_checker if os.path.isfile(build_checker) else (bin_checker if os.path.isfile(bin_checker) else build_checker)
 
     # Hash inputs and binaries before running the checker so the record matches what ran.
     sha_a = sha256_file(file_a) if os.path.isfile(file_a) else None

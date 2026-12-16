@@ -200,7 +200,9 @@ def main(argv=None) -> int:
     env = dict(os.environ)
     if "PEQUIV" not in env:
         env["PEQUIV"] = default_pequiv
-    pair_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
+    build_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
+    bin_checker = os.path.join(PEQUIV_ROOT, "bin", "pair-checker")
+    pair_checker = build_checker if os.path.isfile(build_checker) else (bin_checker if os.path.isfile(bin_checker) else build_checker)
 
     ap = _NonExitingParser(description="Compile (if C) and compare two functions with PulseEquiv.")
     ap.add_argument("--mode", choices=["smt", "checked"], default="checked")

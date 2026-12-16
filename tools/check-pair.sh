@@ -4,7 +4,13 @@
 # the verified F* development (build/pair-checker, `make build/pair-checker`) on them.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CHECKER="$ROOT/build/pair-checker"
+if [ -x "$ROOT/build/pair-checker" ]; then
+  CHECKER="$ROOT/build/pair-checker"
+elif [ -x "$ROOT/bin/pair-checker" ]; then
+  CHECKER="$ROOT/bin/pair-checker"
+else
+  CHECKER="$ROOT/build/pair-checker"
+fi
 if [ -x "$ROOT/build/pequiv" ]; then
   PEQUIV_BIN="$ROOT/build/pequiv"
 elif [ -x "$ROOT/bin/pequiv" ]; then
@@ -55,10 +61,12 @@ if [ ! -x "$CHECKER" ]; then
   exit 4
 fi
 # A checker older than a proof module or the driver is not the one they describe.
-stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" -newer "$CHECKER" -print -quit)"
-if [ -n "$stale" ]; then
-  echo "check-pair: $CHECKER is older than $stale; run make build/pair-checker" >&2
-  exit 4
+if [ -d "$ROOT/proof/fstar" ]; then
+  stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" -newer "$CHECKER" -print -quit)"
+  if [ -n "$stale" ]; then
+    echo "check-pair: $CHECKER is older than $stale; run make build/pair-checker" >&2
+    exit 4
+  fi
 fi
 # CaDiCaL 3 prints only part of the model unless asked for every literal (--modelalllits), and
 # the witness of a NotEqual verdict is read from that model (test/fixtures/witness-model.ll).

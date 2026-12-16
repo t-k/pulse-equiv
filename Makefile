@@ -163,6 +163,10 @@ test-diff-fstar: build/pequiv verify-fstar
 # The checker of the checked path (tools/check-pair.sh), extracted from PEquiv.Verdict.Tokens and
 # compiled once: each pair is two number lists read at run time (PEquiv.Decode), so a pair costs
 # the translation, the solver and the proof check, not an extraction and a compilation.
+OPAM_EXEC ?= opam exec --switch pequiv --
+STATIC_GMP ?= 0
+CHECKER_CC_FLAGS := $(if $(filter 1,$(STATIC_GMP)),-cc "$(CURDIR)/scripts/link-static-gmp.sh",)
+
 PAIR_ENTRIES = decodes problem check refute stuck params footprint_ok
 build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	@rm -rf build/pair-checker.tmp && mkdir -p build/pair-checker.tmp/cache
@@ -174,8 +178,8 @@ build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	  || { echo "build/pair-checker: the extraction has no PEquiv.Verdict.Tokens.$$e"; exit 1; }; \
 	  echo "let $$e = pEquiv_Verdict_Tokens_$$e" >> build/pair-checker.tmp/Kern.ml; done
 	@cp tools/driver.ml tools/lrat_trim.ml build/pair-checker.tmp/
-	@cd build/pair-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" opam exec --switch pequiv -- \
-	  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml driver.ml -o checker > build.log 2>&1 \
+	@cd build/pair-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" $(OPAM_EXEC) \
+	  ocamlfind ocamlopt -O3 -w -a $(CHECKER_CC_FLAGS) -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml driver.ml -o checker > build.log 2>&1 \
 	  || { cat build.log; exit 1; }
 	@mv build/pair-checker.tmp/checker $@ && rm -rf build/pair-checker.tmp
 
@@ -191,8 +195,8 @@ build/span-checker: $(FSTAR_CHECKED) tools/span-driver.ml tools/lrat_trim.ml too
 	  || { echo "build/span-checker: the extraction has no PEquiv.Verdict.Span.Tokens.$$e"; exit 1; }; \
 	  echo "let $$e = pEquiv_Verdict_Span_Tokens_$$e" >> build/span-checker.tmp/Kern.ml; done
 	@cp tools/span-driver.ml tools/lrat_trim.ml tools/cert_parse.ml build/span-checker.tmp/
-	@cd build/span-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" opam exec --switch pequiv -- \
-	  ocamlfind ocamlopt -O3 -w -a -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml cert_parse.ml span-driver.ml -o checker > build.log 2>&1 \
+	@cd build/span-checker.tmp && PATH="/usr/bin:$$PATH" OCAMLPATH="$(dir $(FSTAR))../lib" $(OPAM_EXEC) \
+	  ocamlfind ocamlopt -O3 -w -a $(CHECKER_CC_FLAGS) -package fstar.lib,unix -linkpkg Kern.ml lrat_trim.ml cert_parse.ml span-driver.ml -o checker > build.log 2>&1 \
 	  || { cat build.log; exit 1; }
 	@mv build/span-checker.tmp/checker $@ && rm -rf build/span-checker.tmp
 

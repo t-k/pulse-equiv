@@ -20,23 +20,59 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
+            fstar_asset: fstar-v2026.11.15-Linux-x86_64.tar.gz
+            z3_asset: z3-5.4.1-x64-glibc-2.39.zip
           - os: macos-latest
             target: macos-arm64
+            fstar_asset: fstar-v2026.11.15-Darwin-arm64.tar.gz
+            z3_asset: z3-5.4.1-arm64-osx-13.3.zip
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
-      - name: Install clang and z3 on Linux
+      - name: Install system build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang z3
+          sudo apt-get install -y --no-install-recommends clang libgmp-dev pkg-config m4 unzip
 
-      - name: Build, verify version, package, and smoke-test unpacked tarball
+      - name: Install system build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install gmp
+
+      - name: Install Z3 5.4.1 and F* v2026.11.15
+        env:
+          FSTAR_ASSET: ${{ matrix.fstar_asset }}
+          Z3_ASSET: ${{ matrix.z3_asset }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/z3" "$RUNNER_TEMP/fstar"
+          curl -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/${Z3_ASSET}" -o "$RUNNER_TEMP/z3.zip"
+          unzip -q "$RUNNER_TEMP/z3.zip" -d "$RUNNER_TEMP/z3"
+          z3_bin="$(dirname "$(find "$RUNNER_TEMP/z3" -type f -name z3 -perm -111 | head -n 1)")"
+          echo "$z3_bin" >> "$GITHUB_PATH"
+          "$z3_bin/z3" --version
+
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/v2026.11.15/${FSTAR_ASSET}" -o "$RUNNER_TEMP/fstar.tar.gz"
+          tar -C "$RUNNER_TEMP/fstar" -xzf "$RUNNER_TEMP/fstar.tar.gz"
+          fstar_exe="$(find "$RUNNER_TEMP/fstar" -type f -name fstar.exe -perm -111 | head -n 1)"
+          echo "FSTAR_EXE=$fstar_exe" >> "$GITHUB_ENV"
+          "$fstar_exe" --version
+
+      - name: Set up OCaml 5.3.0
+        uses: ocaml/setup-ocaml@v3.9.1
+        with:
+          ocaml-compiler: 5.3.0
+
+      - name: Install OCaml libraries for fstar.lib
+        run: |
+          opam install -y ocamlfind batteries pprint ppx_deriving ppx_deriving_yojson stdint yojson zarith
+
+      - name: Build pequiv, pair-checker, span-checker, package, and smoke-test
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -49,9 +85,29 @@ jobs:
             echo "version mismatch: expected '$expected', got '$ver'" >&2
             exit 1
           fi
+
+          jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make -j"$jobs" FSTAR="$FSTAR_EXE" OPAM_EXEC="opam exec --" STATIC_GMP=1 \
+            verify-fstar build/pair-checker build/span-checker
+
+          # Verify static libgmp linkage (no dynamic libgmp dependency).
+          if [ "$(uname -s)" = "Darwin" ]; then
+            otool -L build/pair-checker build/span-checker
+            if otool -L build/pair-checker build/span-checker | grep -iq gmp; then
+              echo "error: dynamic libgmp dependency detected on macOS" >&2
+              exit 1
+            fi
+          else
+            ldd build/pair-checker build/span-checker
+            if ldd build/pair-checker build/span-checker | grep -iq gmp; then
+              echo "error: dynamic libgmp dependency detected on Linux" >&2
+              exit 1
+            fi
+          fi
+
           pkg="pulse-equiv-${TAG}-${TARGET}"
           mkdir -p "dist/${pkg}/bin"
-          cp build/pequiv "dist/${pkg}/bin/pequiv"
+          cp build/pequiv build/pair-checker build/span-checker "dist/${pkg}/bin/"
           cp -R scripts tools "dist/${pkg}/"
           cp README.md LICENSE CHANGELOG.md "dist/${pkg}/"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
@@ -65,14 +121,31 @@ jobs:
           uint32_t ref_fn(const uint8_t *p) { return (uint32_t)p[0] * 2u; }
           uint32_t opt_fn(const uint8_t *p) { return (uint32_t)p[0] << 1; }
           EOF
-          if command -v z3 >/dev/null 2>&1; then
-            out="$(python3 "$smoke/${pkg}/tools/pequiv-compare.py" --mode smt \
-              --a "$smoke/demo.c" ref_fn --b "$smoke/demo.c" opt_fn --bytes 1)"
-            echo "$out"
-            printf '%s\n' "$out" | grep -q "verdict: OracleEqual"
+          out="$(python3 "$smoke/${pkg}/tools/pequiv-compare.py" --mode smt \
+            --a "$smoke/demo.c" ref_fn --b "$smoke/demo.c" opt_fn --bytes 1)"
+          echo "$out"
+          printf '%s\n' "$out" | grep -q "verdict: OracleEqual"
+
+          # Smoke-test bundled pair-checker (solver-free trivial bundle prove + replay) and span-checker.
+          if [ "$(uname -s)" = "Darwin" ]; then
+            target_triple="arm64-apple-macos14"
           else
-            "$smoke/${pkg}/scripts/emit-fn-ir.sh" --source "$smoke/demo.c" --target arm64-apple-macos14 -o "$smoke/demo.ll"
-            "$smoke/${pkg}/bin/pequiv" emit --a "$smoke/demo.ll" ref_fn --b "$smoke/demo.ll" opt_fn --bytes 1 > /dev/null
+            target_triple="x86_64-unknown-linux-gnu"
+          fi
+          "$smoke/${pkg}/scripts/emit-fn-ir.sh" --source "$smoke/demo.c" --target "$target_triple" -o "$smoke/demo.ll"
+          python3 "$smoke/${pkg}/tools/pequiv-bundle.py" prove-pair \
+            --a "$smoke/demo.ll" ref_fn --b "$smoke/demo.ll" ref_fn --bytes 1 --fuel 8 \
+            --emit-bundle "$smoke/bundle"
+          rep="$(python3 "$smoke/${pkg}/tools/pequiv-bundle.py" replay-pair --bundle "$smoke/bundle")"
+          echo "$rep"
+          printf '%s\n' "$rep" | grep -q "verdict: Equal (replayed)"
+          set +e
+          "$smoke/${pkg}/bin/span-checker" >/dev/null 2>&1
+          sc_rc=$?
+          set -e
+          if [ "$sc_rc" -ne 4 ]; then
+            echo "error: expected span-checker usage exit 4, got $sc_rc" >&2
+            exit 1
           fi
           rm -rf "$smoke"
 

@@ -5,7 +5,13 @@
 # precompiled checker (build/span-checker, `make build/span-checker`).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CHECKER="$ROOT/build/span-checker"
+if [ -x "$ROOT/build/span-checker" ]; then
+  CHECKER="$ROOT/build/span-checker"
+elif [ -x "$ROOT/bin/span-checker" ]; then
+  CHECKER="$ROOT/bin/span-checker"
+else
+  CHECKER="$ROOT/build/span-checker"
+fi
 if [ "$#" -lt 5 ]; then
   echo "usage: check-span.sh A.ll FN_A B.ll FN_B CERT.fst" >&2
   exit 4
@@ -14,10 +20,12 @@ if [ ! -x "$CHECKER" ]; then
   echo "check-span: $CHECKER is missing; run make build/span-checker" >&2
   exit 4
 fi
-stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/span-driver.ml" "$ROOT/tools/lrat_trim.ml" "$ROOT/tools/cert_parse.ml" -newer "$CHECKER" -print -quit)"
-if [ -n "$stale" ]; then
-  echo "check-span: $CHECKER is older than $stale; run make build/span-checker" >&2
-  exit 4
+if [ -d "$ROOT/proof/fstar" ]; then
+  stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/span-driver.ml" "$ROOT/tools/lrat_trim.ml" "$ROOT/tools/cert_parse.ml" -newer "$CHECKER" -print -quit)"
+  if [ -n "$stale" ]; then
+    echo "check-span: $CHECKER is older than $stale; run make build/span-checker" >&2
+    exit 4
+  fi
 fi
 # CaDiCaL's --unsat preset: on the 16-byte loop of span_is_pure_ascii it took
 # 25 s instead of 41 s, and no longer on the satisfiable obligations of the

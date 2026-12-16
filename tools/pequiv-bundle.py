@@ -53,6 +53,8 @@ def find_root_and_bins(root_arg: str | None) -> tuple[Path, Path, Path]:
     if not pequiv.is_file():
         pequiv = root / "bin" / "pequiv"
     checker = root / "build" / "pair-checker"
+    if not checker.is_file():
+        checker = root / "bin" / "pair-checker"
     if not pequiv.is_file() or not os.access(pequiv, os.X_OK):
         raise RuntimeError(f"pequiv binary not found: {pequiv}")
     if not checker.is_file() or not os.access(checker, os.X_OK):
@@ -572,6 +574,8 @@ def find_span_bins(root_arg: str | None) -> tuple[Path, Path, Path]:
     if not pequiv.is_file():
         pequiv = root / "bin" / "pequiv"
     span_checker = root / "build" / "span-checker"
+    if not span_checker.is_file():
+        span_checker = root / "bin" / "span-checker"
     if not pequiv.is_file() or not os.access(pequiv, os.X_OK):
         raise RuntimeError(f"pequiv binary not found: {pequiv}")
     if not span_checker.is_file() or not os.access(span_checker, os.X_OK):

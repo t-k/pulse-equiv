@@ -579,7 +579,12 @@ def main(argv=None) -> int:
     if "PEQUIV" not in env:
         env["PEQUIV"] = default_pequiv
     resolved_pequiv = resolve_exe(env["PEQUIV"])
-    pair_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
+    build_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
+    bin_checker = os.path.join(PEQUIV_ROOT, "bin", "pair-checker")
+    pair_checker = build_checker if os.path.isfile(build_checker) else (bin_checker if os.path.isfile(bin_checker) else build_checker)
+    build_span_checker = os.path.join(PEQUIV_ROOT, "build", "span-checker")
+    bin_span_checker = os.path.join(PEQUIV_ROOT, "bin", "span-checker")
+    span_checker = build_span_checker if os.path.isfile(build_span_checker) else (bin_span_checker if os.path.isfile(bin_span_checker) else build_span_checker)
 
     suite_name = os.path.basename(manifest_path)
     repo_root = os.path.dirname(manifest_path)
@@ -639,7 +644,7 @@ def main(argv=None) -> int:
                 "pair_checker_sha256": sha256_file(pair_checker),
                 "check_pair_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-pair.sh")),
                 "check_span_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-span.sh")),
-                "span_checker_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "build", "span-checker")),
+                "span_checker_sha256": sha256_file(span_checker),
                 "span_driver_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "span-driver.ml")),
                 "cert_parse_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "cert_parse.ml")),
                 "lrat_trim_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "lrat_trim.ml")),
