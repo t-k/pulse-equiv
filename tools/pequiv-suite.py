@@ -161,7 +161,7 @@ def stage_mutated_file(main_path: str, mut_target: str, mut_text: str, mut_dir: 
 
 
 ALLOWED_ISA = frozenset({
-    "avx2", "avx", "sse4.2", "sse4.1", "ssse3",
+    "avx512f", "avx512vl", "avx2", "avx", "sse4.2", "sse4.1", "ssse3",
     "bmi", "bmi2", "popcnt", "crc32", "pclmul", "aes", "sha2",
 })
 

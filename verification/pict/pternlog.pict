@@ -1,0 +1,9 @@
+# AVX-512 vpternlog (llvm.x86.avx512.pternlog.{d,q}.{128,256,512})
+ELEM: d, q
+WIDTH: 128, 256, 512
+IMM_CLASS: const0, const1, proj_a, xor3, mux_ca, nor_bc, maj, oob, nonconst
+NOUNDEF: none, all, unused_poison
+PATH: smt, checked
+
+IF [IMM_CLASS] IN {"oob", "nonconst"} THEN [NOUNDEF] = "none";
+IF [NOUNDEF] = "unused_poison" THEN [IMM_CLASS] IN {"const0", "const1", "proj_a", "nor_bc"};

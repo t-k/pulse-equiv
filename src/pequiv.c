@@ -268,6 +268,7 @@ typedef enum {
   OP_INSERTELEMENT, /* insertelement <N x iW> <vec>, iW <elt>, iK <idx> (lowered before emit) */
   OP_SHUFFLEVECTOR, /* shufflevector <N x iW> <v1>, <N x iW> <v2>, <M x i32> <mask> (lowered before emit) */
   OP_PTESTZ,  /* call i32 @llvm.x86.avx.ptestz.256(<4 x i64>, <4 x i64>) (lowered before emit) */
+  OP_PTERNLOG, /* call <L x iW> @llvm.x86.avx512.pternlog.{d,q}.{128,256,512} (lowered before emit) */
   OP_MEMSET,  /* call void @llvm.memset.p0.{i64,i32}(ptr, i8, len, i1 false) (lowered before emit) */
   OP_BR,
   OP_CONDBR,
@@ -295,6 +296,7 @@ typedef struct {
   int fpred;     /* index into fpred_names for OP_FCMP */
   int ovf_kind;  /* 0=uadd, 1=sadd, 2=usub, 3=ssub, 4=umul, 5=smul for OP_OVF; 0|1 index for OP_EXTRACT */
   uint32_t vec_lane; /* constant lane index for OP_INSERTELEMENT / uniform mask index for OP_SHUFFLEVECTOR */
+  uint8_t pternlog_imm; /* 8-bit truth table immediate for OP_PTERNLOG */
   bool a_poison;     /* OP_INSERTELEMENT base or OP_SHUFFLEVECTOR v1 is poison/undef */
   bool b_poison;     /* OP_SHUFFLEVECTOR v2 is poison/undef */
   const char *global_name; /* @name for constant global array GEP or direct load (lowered before emit) */
@@ -1594,6 +1596,77 @@ static bool parse_intrinsic_ptestz(cur_t *cur, ins_t *ins, const char *callee) {
   return true;
 }
 
+static bool parse_intrinsic_pternlog(cur_t *cur, ins_t *ins, const char *callee) {
+  static const struct {
+    const char *name;
+    uint32_t lanes;
+    uint32_t bits;
+  } table[] = {
+      {"@llvm.x86.avx512.pternlog.d.128", 4, 32},
+      {"@llvm.x86.avx512.pternlog.d.256", 8, 32},
+      {"@llvm.x86.avx512.pternlog.d.512", 16, 32},
+      {"@llvm.x86.avx512.pternlog.q.128", 2, 64},
+      {"@llvm.x86.avx512.pternlog.q.256", 4, 64},
+      {"@llvm.x86.avx512.pternlog.q.512", 8, 64},
+  };
+  ty_t vec_ty = {0};
+  bool matched = false;
+  for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+    if (strcmp(callee, table[i].name) == 0) {
+      vec_ty = (ty_t){TY_VEC, table[i].lanes, table[i].bits, false};
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    return false;
+  }
+  if (!ty_eq(ins->ty, vec_ty)) {
+    unsupported(cur->line, "call to '%s' must return %s", callee, ty_name(vec_ty));
+  }
+  check_call_range(cur, ins, callee);
+  expect(cur, "(");
+  for (int k = 0; k < 3; k++) {
+    if (k > 0) {
+      expect(cur, ",");
+    }
+    if (!ty_eq(parse_type(cur), vec_ty)) {
+      unsupported(cur->line, "argument %d of '%s' must have type %s", k, callee, ty_name(vec_ty));
+    }
+    while (accept(cur, "noundef")) {
+      ins->arg_noundef[k] = true;
+    }
+    opnd_t arg = parse_operand(cur, vec_ty);
+    if (k == 0) {
+      ins->a = arg;
+    } else if (k == 1) {
+      ins->b = arg;
+    } else {
+      ins->c = arg;
+    }
+  }
+  expect(cur, ",");
+  ty_t i32_ty = {TY_INT, 1, 32, false};
+  if (!ty_eq(parse_type(cur), i32_ty)) {
+    unsupported(cur->line, "argument 3 of '%s' must have type i32", callee);
+  }
+  while (accept(cur, "noundef")) {
+    /* immediate is a constant; noundef is trivially satisfied */
+  }
+  if (peek(cur)[0] == '%' || strcmp(peek(cur), "poison") == 0 || strcmp(peek(cur), "undef") == 0) {
+    unsupported(cur->line, "argument 3 of '%s' must be a constant i32 in 0..255", callee);
+  }
+  u128 imm = parse_int_const(cur, 32);
+  if (imm > 255) {
+    unsupported(cur->line, "immediate %s of '%s' is outside 0..255", u128_text(imm), callee);
+  }
+  expect(cur, ")");
+  ins->src_ty = vec_ty;
+  ins->pternlog_imm = (uint8_t)imm;
+  ins->op = OP_PTERNLOG;
+  return true;
+}
+
 static opnd_t parse_vec_or_poison(cur_t *cur, ty_t ty, bool *is_poison) {
   if (accept(cur, "poison") || accept(cur, "undef")) {
     *is_poison = true;
@@ -1712,7 +1785,7 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   if (parse_intrinsic_binop(cur, ins, callee) || parse_intrinsic_unop(cur, ins, callee) ||
       parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee) ||
       parse_intrinsic_crc(cur, ins, callee) || parse_intrinsic_tbl(cur, ins, callee) ||
-      parse_intrinsic_ptestz(cur, ins, callee)) {
+      parse_intrinsic_ptestz(cur, ins, callee) || parse_intrinsic_pternlog(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -2179,6 +2252,7 @@ static const char *entry_label(const fn_t *fn) {
 
 static void lower_ovf(fn_t *fn);
 static void lower_ptestz(fn_t *fn);
+static void lower_pternlog(fn_t *fn);
 static void lower_vec_ops(fn_t *fn);
 static void lower_const_globals(fn_t *fn);
 static void lower_memset(fn_t *fn);
@@ -2649,6 +2723,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   validate_returned_param(fn);
   lower_ovf(fn);
   lower_ptestz(fn);
+  lower_pternlog(fn);
   lower_vec_ops(fn);
   lower_const_globals(fn);
   lower_memset(fn);
@@ -3030,6 +3105,185 @@ static void lower_ptestz(fn_t *fn) {
       push_lowered(out, &out_count, &ri);
       push_lowered(out, &out_count, &ci);
       push_lowered(out, &out_count, &zi);
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
+static opnd_t make_vec_splat_opnd(ty_t ty, u128 val) {
+  u128 vals[MAX_LANES];
+  for (uint32_t i = 0; i < ty.lanes; i++) {
+    vals[i] = val;
+  }
+  return make_vec_const_opnd(ty.lanes, ty.bits, vals);
+}
+
+typedef struct {
+  ins_t *out;
+  int *out_count;
+  const ins_t *src;
+  int id;
+  int tmp_seq;
+  bool used[3];
+  bool noundef_left[3];
+} pt_ctx_t;
+
+static opnd_t pt_emit_bin(pt_ctx_t *ctx, op_t op, opnd_t x, int x_arg, opnd_t y, int y_arg) {
+  const char *reg = fmt_text("%%!ptl_%d_%d", ctx->id, ctx->tmp_seq++);
+  ins_t ni = {0};
+  ni.line = ctx->src->line;
+  ni.op = op;
+  ni.dst = reg;
+  ni.ty = ctx->src->ty;
+  ni.a = x;
+  ni.b = y;
+  if (x_arg >= 0) {
+    ctx->used[x_arg] = true;
+    if (ctx->noundef_left[x_arg]) {
+      ni.arg_noundef[0] = true;
+      ctx->noundef_left[x_arg] = false;
+    }
+  }
+  if (y_arg >= 0) {
+    ctx->used[y_arg] = true;
+    if (ctx->noundef_left[y_arg]) {
+      ni.arg_noundef[1] = true;
+      ctx->noundef_left[y_arg] = false;
+    }
+  }
+  push_lowered(ctx->out, ctx->out_count, &ni);
+  return make_reg_opnd(reg);
+}
+
+static opnd_t pt_emit_not(pt_ctx_t *ctx, opnd_t x, int x_arg) {
+  opnd_t all1 = make_vec_splat_opnd(ctx->src->ty, mask_bits(ctx->src->ty.bits));
+  return pt_emit_bin(ctx, OP_XOR, x, x_arg, all1, -1);
+}
+
+/* Lower 2-variable truth table t4 (bit (2*b + c)) over (b=arg1, c=arg2). */
+static opnd_t pt_emit_bc(pt_ctx_t *ctx, uint8_t t4, int *out_arg) {
+  opnd_t b = ctx->src->b;
+  opnd_t c = ctx->src->c;
+  *out_arg = -1;
+  switch (t4 & 0xFu) {
+  case 0x0u: return make_vec_splat_opnd(ctx->src->ty, 0);
+  case 0x1u: { opnd_t o = pt_emit_bin(ctx, OP_OR, b, 1, c, 2); return pt_emit_not(ctx, o, -1); }
+  case 0x2u: { opnd_t nb = pt_emit_not(ctx, b, 1); return pt_emit_bin(ctx, OP_AND, nb, -1, c, 2); }
+  case 0x3u: return pt_emit_not(ctx, b, 1);
+  case 0x4u: { opnd_t nc = pt_emit_not(ctx, c, 2); return pt_emit_bin(ctx, OP_AND, b, 1, nc, -1); }
+  case 0x5u: return pt_emit_not(ctx, c, 2);
+  case 0x6u: return pt_emit_bin(ctx, OP_XOR, b, 1, c, 2);
+  case 0x7u: { opnd_t a = pt_emit_bin(ctx, OP_AND, b, 1, c, 2); return pt_emit_not(ctx, a, -1); }
+  case 0x8u: return pt_emit_bin(ctx, OP_AND, b, 1, c, 2);
+  case 0x9u: { opnd_t x = pt_emit_bin(ctx, OP_XOR, b, 1, c, 2); return pt_emit_not(ctx, x, -1); }
+  case 0xAu: *out_arg = 2; return c;
+  case 0xBu: { opnd_t nb = pt_emit_not(ctx, b, 1); return pt_emit_bin(ctx, OP_OR, nb, -1, c, 2); }
+  case 0xCu: *out_arg = 1; return b;
+  case 0xDu: { opnd_t nc = pt_emit_not(ctx, c, 2); return pt_emit_bin(ctx, OP_OR, b, 1, nc, -1); }
+  case 0xEu: return pt_emit_bin(ctx, OP_OR, b, 1, c, 2);
+  case 0xFu: return make_vec_splat_opnd(ctx->src->ty, mask_bits(ctx->src->ty.bits));
+  }
+  return make_vec_splat_opnd(ctx->src->ty, 0);
+}
+
+static void lower_pternlog(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_PTERNLOG) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op != OP_PTERNLOG) {
+        push_lowered(out, &out_count, src);
+        continue;
+      }
+      pt_ctx_t ctx = {0};
+      ctx.out = out;
+      ctx.out_count = &out_count;
+      ctx.src = src;
+      ctx.id = seq++;
+      for (int i = 0; i < 3; i++) {
+        ctx.noundef_left[i] = src->arg_noundef[i];
+      }
+      uint8_t hi = (uint8_t)((src->pternlog_imm >> 4) & 0xFu);
+      uint8_t lo = (uint8_t)(src->pternlog_imm & 0xFu);
+      int res_arg = -1;
+      opnd_t res;
+      if (hi == lo) {
+        res = pt_emit_bc(&ctx, lo, &res_arg);
+      } else if (hi == (uint8_t)((~lo) & 0xFu)) {
+        if (lo == 0x0u) {
+          res = src->a;
+          res_arg = 0;
+        } else if (lo == 0xFu) {
+          res = pt_emit_not(&ctx, src->a, 0);
+        } else {
+          int lo_arg = -1;
+          opnd_t g_lo = pt_emit_bc(&ctx, lo, &lo_arg);
+          res = pt_emit_bin(&ctx, OP_XOR, src->a, 0, g_lo, lo_arg);
+        }
+      } else if (lo == 0x0u) {
+        int hi_arg = -1;
+        opnd_t g_hi = pt_emit_bc(&ctx, hi, &hi_arg);
+        res = pt_emit_bin(&ctx, OP_AND, src->a, 0, g_hi, hi_arg);
+      } else if (hi == 0x0u) {
+        int lo_arg = -1;
+        opnd_t g_lo = pt_emit_bc(&ctx, lo, &lo_arg);
+        opnd_t na = pt_emit_not(&ctx, src->a, 0);
+        res = pt_emit_bin(&ctx, OP_AND, na, -1, g_lo, lo_arg);
+      } else if (lo == 0xFu) {
+        int hi_arg = -1;
+        opnd_t g_hi = pt_emit_bc(&ctx, hi, &hi_arg);
+        opnd_t na = pt_emit_not(&ctx, src->a, 0);
+        res = pt_emit_bin(&ctx, OP_OR, na, -1, g_hi, hi_arg);
+      } else if (hi == 0xFu) {
+        int lo_arg = -1;
+        opnd_t g_lo = pt_emit_bc(&ctx, lo, &lo_arg);
+        res = pt_emit_bin(&ctx, OP_OR, src->a, 0, g_lo, lo_arg);
+      } else {
+        int hi_arg = -1, lo_arg = -1;
+        opnd_t g_hi = pt_emit_bc(&ctx, hi, &hi_arg);
+        opnd_t g_lo = pt_emit_bc(&ctx, lo, &lo_arg);
+        opnd_t t1 = pt_emit_bin(&ctx, OP_AND, src->a, 0, g_hi, hi_arg);
+        opnd_t na = pt_emit_not(&ctx, src->a, 0);
+        opnd_t t2 = pt_emit_bin(&ctx, OP_AND, na, -1, g_lo, lo_arg);
+        res = pt_emit_bin(&ctx, OP_OR, t1, -1, t2, -1);
+      }
+      /* Propagate poison and arg_noundef from any operand not referenced by the simplified formula. */
+      opnd_t orig[3] = {src->a, src->b, src->c};
+      for (int i = 0; i < 3; i++) {
+        if (!ctx.used[i] || ctx.noundef_left[i]) {
+          opnd_t z = pt_emit_bin(&ctx, OP_XOR, orig[i], i, orig[i], i);
+          res = pt_emit_bin(&ctx, OP_OR, res, res_arg, z, -1);
+          res_arg = -1;
+        }
+      }
+      if (ctx.tmp_seq == 0) {
+        opnd_t zero = make_vec_splat_opnd(src->ty, 0);
+        res = pt_emit_bin(&ctx, OP_OR, res, res_arg, zero, -1);
+        res_arg = -1;
+      }
+      /* Rename the last emitted instruction to src->dst and attach result attributes. */
+      ins_t *last = &out[out_count - 1];
+      last->dst = src->dst;
+      last->result_range = src->result_range;
+      last->result_noundef = src->result_noundef;
     }
     fn->blocks[b].first = new_first;
     fn->blocks[b].count = out_count - new_first;

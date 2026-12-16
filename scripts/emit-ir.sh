@@ -21,7 +21,7 @@ while [ $# -gt 0 ]; do
     --include-dir) flags+=("-I$2"); shift 2 ;;
     --isa)
       case "$2" in
-        avx2|avx|sse4.2|sse4.1|ssse3|bmi|bmi2|popcnt|crc32|pclmul|aes|sha2) flags+=("-m$2"); shift 2 ;;
+        avx512f|avx512vl|avx2|avx|sse4.2|sse4.1|ssse3|bmi|bmi2|popcnt|crc32|pclmul|aes|sha2) flags+=("-m$2"); shift 2 ;;
         *) echo "emit-ir.sh: unsupported --isa $2" >&2; exit 2 ;;
       esac ;;
     *) echo "emit-ir.sh: unknown argument $1" >&2; exit 2 ;;

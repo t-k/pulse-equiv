@@ -1,0 +1,10 @@
+ELEM	WIDTH	IMM_CLASS	NOUNDEF	PATH
+d	128	mux_ca	all	checked
+d	256	xor3	none	smt
+d	512	maj	all	checked
+q	128	const0	unused_poison	checked
+q	256	const1	unused_poison	smt
+q	512	proj_a	unused_poison	checked
+d	128	nor_bc	unused_poison	checked
+d	128	oob	none	smt
+q	512	nonconst	none	checked
