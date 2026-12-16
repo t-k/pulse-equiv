@@ -5679,6 +5679,20 @@ int main(int argc, char **argv) {
     printf("pequiv %s\n", PEQUIV_VERSION);
     return 0;
   }
+  if (argc == 3 && strcmp(argv[1], "capabilities") == 0 && strcmp(argv[2], "--json") == 0) {
+    printf("{\n"
+           "  \"schema\": \"pequiv-capabilities-v1\",\n"
+           "  \"version\": \"%s\",\n"
+           "  \"bundle_schema\": \"pequiv-bundle-v1\",\n"
+           "  \"max_align_bytes\": 16,\n"
+           "  \"max_input_pointers\": 1,\n"
+           "  \"max_scalar_arg_bits\": 64,\n"
+           "  \"footprint_modes\": [\"none\", \"lhs-implied\", \"window\"],\n"
+           "  \"requires_no_strict_aliasing\": true\n"
+           "}\n",
+           PEQUIV_VERSION);
+    return 0;
+  }
   const char *file_a = NULL, *name_a = NULL, *file_b = NULL, *name_b = NULL;
   uint32_t bytes = 0;
   uint32_t only = 0;

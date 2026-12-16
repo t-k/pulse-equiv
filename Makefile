@@ -148,7 +148,7 @@ test-diff-fstar: build/pequiv verify-fstar
 # The checker of the checked path (tools/check-pair.sh), extracted from PEquiv.Verdict.Tokens and
 # compiled once: each pair is two number lists read at run time (PEquiv.Decode), so a pair costs
 # the translation, the solver and the proof check, not an extraction and a compilation.
-PAIR_ENTRIES = decodes problem check refute stuck params
+PAIR_ENTRIES = decodes problem check refute stuck params footprint_ok
 build/pair-checker: $(FSTAR_CHECKED) tools/driver.ml tools/lrat_trim.ml
 	@rm -rf build/pair-checker.tmp && mkdir -p build/pair-checker.tmp/cache
 	@$(FSTAR) --include proof/fstar --include $(FSTAR_CACHE) --cache_dir build/pair-checker.tmp/cache --already_cached PEquiv \

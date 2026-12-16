@@ -9,6 +9,7 @@ module V = PEquiv.Verdict
 module R = PEquiv.Refute
 module E = PEquiv.Equiv
 module S = PEquiv.Sem
+module Fp = PEquiv.Footprint
 
 let pair (ta tb:list nat) : option (func & func) =
   match D.func_of_tokens ta, D.func_of_tokens tb with
@@ -41,6 +42,11 @@ let params (ta:list nat) : list ty =
   match D.func_of_tokens ta with
   | Some f -> f.params
   | None -> []
+
+let footprint_ok (lhs_implied:bool) (win:nat) (ta tb:list nat) : bool =
+  match pair ta tb with
+  | Some (fa, fb) -> Fp.footprint_ok lhs_implied win fa fb
+  | None -> false
 
 (* An accepted proof means the decoded functions are equivalent on buffers of n bytes. *)
 let check_sound (n:nat) (ta tb:list nat) (fuel:nat) (proof:list PEquiv.Lrat.step)

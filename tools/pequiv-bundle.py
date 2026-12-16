@@ -25,6 +25,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = "pequiv-bundle-v1"
 ALLOWED_OUT_INITS = {"poison", "zero", "symbolic"}
+ALLOWED_FOOTPRINTS = {"none", "lhs-implied", "window"}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -217,6 +218,11 @@ sys.exit(res.returncode)
 """
         write_executable(shim_path, shim_code)
 
+        prove_env = dict(os.environ)
+        if args.footprint != "none":
+            prove_env["PEQUIV_FOOTPRINT"] = args.footprint
+        else:
+            prove_env.pop("PEQUIV_FOOTPRINT", None)
         chk_res = subprocess.run(
             [
                 str(checker),
@@ -229,6 +235,7 @@ sys.exit(res.returncode)
             ],
             capture_output=True,
             text=True,
+            env=prove_env,
             check=False,
         )
         combined = (chk_res.stdout + "\n" + chk_res.stderr).strip()
@@ -236,6 +243,9 @@ sys.exit(res.returncode)
             if combined:
                 print(combined)
             return chk_res.returncode if chk_res.returncode != 0 else 2
+        if args.footprint != "none" and f"footprint: {args.footprint} (ok)" not in combined:
+            print(f"verdict: Refused (pair-checker did not confirm footprint mode {args.footprint!r})")
+            return 3
 
         trivial_empty = not meta_path.is_file()
         cnf_sha256: str | None = None
@@ -255,6 +265,7 @@ sys.exit(res.returncode)
             "fn_b": fn_b,
             "bytes": args.bytes,
             "fuel": args.fuel,
+            "footprint": args.footprint,
             "out_param": args.out_param,
             "out_bytes": args.out_bytes,
             "out_init": args.out_init if args.out_param is not None else None,
@@ -383,9 +394,12 @@ def cmd_replay_pair(args: argparse.Namespace) -> int:
         fn_b = manifest["fn_b"]
         bytes_n = manifest["bytes"]
         fuel_n = manifest["fuel"]
+        footprint = manifest.get("footprint", "none")
         if (
             not isinstance(fn_a, str)
             or not isinstance(fn_b, str)
+            or not isinstance(footprint, str)
+            or footprint not in ALLOWED_FOOTPRINTS
             or not isinstance(bytes_n, int)
             or isinstance(bytes_n, bool)
             or bytes_n < 0
@@ -510,6 +524,10 @@ sys.exit(20)
 
         replay_env = dict(os.environ)
         replay_env["PATH"] = "/usr/bin:/bin"
+        if footprint != "none":
+            replay_env["PEQUIV_FOOTPRINT"] = footprint
+        else:
+            replay_env.pop("PEQUIV_FOOTPRINT", None)
         chk_res = subprocess.run(
             [
                 str(checker),
@@ -528,6 +546,9 @@ sys.exit(20)
         combined = (chk_res.stdout + "\n" + chk_res.stderr).strip()
         if chk_res.returncode != 0 or "verdict: Equal (checked)" not in combined:
             print("verdict: Rejected (pair-checker rejected replayed proof)")
+            return 2
+        if footprint != "none" and f"footprint: {footprint} (ok)" not in combined:
+            print(f"verdict: Rejected (pair-checker did not confirm footprint mode {footprint!r})")
             return 2
 
         # Enforce that LRAT bundles actually exercised the replay stub & CNF check.
@@ -555,6 +576,7 @@ def main() -> int:
     p_prove.add_argument("--out-param", type=int, default=None)
     p_prove.add_argument("--out-bytes", type=int, default=None)
     p_prove.add_argument("--out-init", default=None)
+    p_prove.add_argument("--footprint", default="none", choices=sorted(ALLOWED_FOOTPRINTS))
     p_prove.add_argument("--emit-bundle", required=True)
     p_prove.add_argument("--force", action="store_true")
 

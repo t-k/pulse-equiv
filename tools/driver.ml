@@ -91,6 +91,18 @@ let () =
   let (ta, tb) = try (read_tokens Sys.argv.(5), read_tokens Sys.argv.(6))
     with Failure msg -> Printf.printf "verdict: Refused (%s)\n" msg; exit 3 in
   if not (Kern.decodes ta tb) then (print_endline "verdict: Refused (a number list does not decode)"; exit 3);
+  (match Sys.getenv_opt "PEQUIV_FOOTPRINT" with
+   | Some "lhs-implied" ->
+     if not (Kern.footprint_ok true bytes ta tb) then
+       (print_endline "verdict: Refused (footprint contract violated: lhs-implied)"; exit 3)
+     else print_endline "footprint: lhs-implied (ok)"
+   | Some "window" ->
+     if not (Kern.footprint_ok false bytes ta tb) then
+       (print_endline "verdict: Refused (footprint contract violated: window)"; exit 3)
+     else print_endline "footprint: window (ok)"
+   | Some "" | None -> ()
+   | Some other ->
+     Printf.printf "verdict: Refused (unknown PEQUIV_FOOTPRINT mode: %s)\n" other; exit 3);
   let t0 = now () in
   match Kern.problem bytes ta tb fuel with
   | Kern.PEquiv_Verdict_ProbFuelExhausted ->
