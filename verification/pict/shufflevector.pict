@@ -1,0 +1,9 @@
+# Non-uniform and uniform constant-mask shufflevector lowering
+SRC_TY: v16i8, v8i8, v4i32, v8i16, v2i64
+MASK_KIND: uniform, zip_interleave, reverse, concat_or_slice, single_a_poison_b, single_b_poison_a, poison_selected, oob_idx
+SRC_KIND: load, insertelement, const
+PATH: smt, checked
+
+IF [MASK_KIND] = "concat_or_slice" THEN [SRC_TY] IN {"v16i8", "v8i8", "v4i32"};
+IF [MASK_KIND] IN {"poison_selected", "oob_idx"} THEN [SRC_KIND] = "load";
+IF [SRC_KIND] = "insertelement" THEN [SRC_TY] IN {"v16i8", "v8i8", "v4i32"};

@@ -322,20 +322,20 @@ define i32 @f(ptr %_p, i8 %x) {
   ret i32 %r
 }
 """),
-        ("non_uniform_mask", """
+        ("poison_insert_non_uniform_mask", """
 define i32 @f(ptr %_p, i8 %x) {
-  %t = insertelement <4 x i8> zeroinitializer, i8 %x, i64 0
+  %t = insertelement <4 x i8> poison, i8 %x, i64 0
   %s = shufflevector <4 x i8> %t, <4 x i8> poison, <4 x i32> <i32 0, i32 1, i32 0, i32 1>
   %r = bitcast <4 x i8> %s to i32
   ret i32 %r
 }
 """),
-        ("non_uniform_mask_last_lane", """
-define i32 @f(ptr %_p, i8 %x) {
-  %t = insertelement <4 x i8> zeroinitializer, i8 %x, i64 0
-  %s = shufflevector <4 x i8> %t, <4 x i8> poison, <4 x i32> <i32 0, i32 0, i32 0, i32 1>
-  %r = bitcast <4 x i8> %s to i32
-  ret i32 %r
+        ("non_uniform_too_wide", """
+define i8 @f(ptr %p) {
+  %t = load <32 x i8>, ptr %p, align 1
+  %s = shufflevector <32 x i8> %t, <32 x i8> poison, <32 x i32> <i32 1, i32 0, i32 3, i32 2, i32 5, i32 4, i32 7, i32 6, i32 9, i32 8, i32 11, i32 10, i32 13, i32 12, i32 15, i32 14, i32 17, i32 16, i32 19, i32 18, i32 21, i32 20, i32 23, i32 22, i32 25, i32 24, i32 27, i32 26, i32 29, i32 28, i32 31, i32 30>
+  %r = call i8 @llvm.vector.reduce.xor.v32i8(<32 x i8> %s)
+  ret i8 %r
 }
 """),
         ("oob_mask", """

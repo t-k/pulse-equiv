@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-span-synth test-tcb clean
+.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-shufflevector test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -32,6 +32,7 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/pointer-readnone.py
 	PEQUIV=build/pequiv python3 test/param-returned.py
 	PEQUIV=build/pequiv python3 test/pternlog.py
+	PEQUIV=build/pequiv python3 test/shufflevector.py
 	python3 test/span-scaffold.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
@@ -47,6 +48,7 @@ test-asan: build/pequiv-asan
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/pointer-readnone.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/param-returned.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/pternlog.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/shufflevector.py
 
 # Emit fresh consumer IR under build/e2e without running Z3 checks.
 e2e-ir: build/pequiv
@@ -97,6 +99,9 @@ test-param-returned: build/pequiv build/pair-checker
 
 test-pternlog: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/pternlog.py
+
+test-shufflevector: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/shufflevector.py
 
 test-span-synth: build/pequiv build/span-checker
 	python3 test/span-synth.py

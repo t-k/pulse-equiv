@@ -296,6 +296,7 @@ typedef struct {
   int fpred;     /* index into fpred_names for OP_FCMP */
   int ovf_kind;  /* 0=uadd, 1=sadd, 2=usub, 3=ssub, 4=umul, 5=smul for OP_OVF; 0|1 index for OP_EXTRACT */
   uint32_t vec_lane; /* constant lane index for OP_INSERTELEMENT / uniform mask index for OP_SHUFFLEVECTOR */
+  uint32_t *shuf_mask; /* non-uniform constant mask (length ty.lanes) for OP_SHUFFLEVECTOR, or NULL if uniform */
   uint8_t pternlog_imm; /* 8-bit truth table immediate for OP_PTERNLOG */
   bool a_poison;     /* OP_INSERTELEMENT base or OP_SHUFFLEVECTOR v1 is poison/undef */
   bool b_poison;     /* OP_SHUFFLEVECTOR v2 is poison/undef */
@@ -1724,16 +1725,27 @@ static void parse_shufflevector(cur_t *cur, ins_t *ins) {
     unsupported(cur->line, "shufflevector mask must be a constant vector");
   }
   u128 c0 = mask.lane_value[0];
-  for (uint32_t i = 1; i < mask.lane_count; i++) {
+  bool all_same = true;
+  u128 limit = (u128)ins->src_ty.lanes * 2;
+  for (uint32_t i = 0; i < mask.lane_count; i++) {
+    if (mask.lane_value[i] >= limit) {
+      unsupported(cur->line, "shufflevector mask index %s is out of range", u128_text(mask.lane_value[i]));
+    }
     if (mask.lane_value[i] != c0) {
-      unsupported(cur->line, "shufflevector is only supported for uniform splat masks");
+      all_same = false;
     }
   }
-  if (c0 >= (u128)ins->src_ty.lanes * 2) {
-    unsupported(cur->line, "shufflevector mask index %s is out of range", u128_text(c0));
-  }
   ins->ty = (ty_t){TY_VEC, mask_ty.lanes, ins->src_ty.bits, false};
-  ins->vec_lane = (uint32_t)c0;
+  if (all_same) {
+    ins->vec_lane = (uint32_t)c0;
+    ins->shuf_mask = NULL;
+  } else {
+    ins->vec_lane = 0;
+    ins->shuf_mask = arena_alloc(sizeof(uint32_t) * mask.lane_count);
+    for (uint32_t i = 0; i < mask.lane_count; i++) {
+      ins->shuf_mask[i] = (uint32_t)mask.lane_value[i];
+    }
+  }
   ins->op = OP_SHUFFLEVECTOR;
 }
 
@@ -3354,22 +3366,49 @@ static void lower_vec_ops(fn_t *fn) {
       const ins_t *ins = &fn->ins[fn->blocks[b].first + k];
       if (ins->op == OP_SHUFFLEVECTOR) {
         uint32_t N = ins->src_ty.lanes;
-        bool pick_b = ins->vec_lane >= N;
-        uint32_t lane = pick_b ? ins->vec_lane - N : ins->vec_lane;
-        const char *chosen_ref = pick_b ? (ins->b_poison ? NULL : ins->b.ref) : (ins->a_poison ? NULL : ins->a.ref);
-        const char *other_ref = pick_b ? (ins->a_poison ? NULL : ins->a.ref) : (ins->b_poison ? NULL : ins->b.ref);
-        int ci = find_vec_ins(defs, def_count, chosen_ref);
-        if (ci >= 0) {
-          defs[ci].total_uses++;
-          if (vec_def_dominates(&defs[ci], b, k) && ty_eq(defs[ci].ins->ty, ins->src_ty) &&
-              defs[ci].ins->vec_lane == lane) {
-            defs[ci].splat_uses++;
+        if (ins->shuf_mask == NULL) {
+          bool pick_b = ins->vec_lane >= N;
+          uint32_t lane = pick_b ? ins->vec_lane - N : ins->vec_lane;
+          const char *chosen_ref = pick_b ? (ins->b_poison ? NULL : ins->b.ref) : (ins->a_poison ? NULL : ins->a.ref);
+          const char *other_ref = pick_b ? (ins->a_poison ? NULL : ins->a.ref) : (ins->b_poison ? NULL : ins->b.ref);
+          int ci = find_vec_ins(defs, def_count, chosen_ref);
+          if (ci >= 0) {
+            defs[ci].total_uses++;
+            if (vec_def_dominates(&defs[ci], b, k) && ty_eq(defs[ci].ins->ty, ins->src_ty) &&
+                defs[ci].ins->vec_lane == lane) {
+              defs[ci].splat_uses++;
+            }
           }
-        }
-        int oi = find_vec_ins(defs, def_count, other_ref);
-        if (oi >= 0) {
-          defs[oi].total_uses++;
-          defs[oi].unused_shuf_uses++;
+          int oi = find_vec_ins(defs, def_count, other_ref);
+          if (oi >= 0) {
+            defs[oi].total_uses++;
+            defs[oi].unused_shuf_uses++;
+          }
+        } else {
+          bool uses_a = false, uses_b = false;
+          for (uint32_t j = 0; j < ins->ty.lanes; j++) {
+            if (ins->shuf_mask[j] < N) {
+              uses_a = true;
+            } else {
+              uses_b = true;
+            }
+          }
+          const char *a_ref = ins->a_poison ? NULL : ins->a.ref;
+          const char *b_ref = ins->b_poison ? NULL : ins->b.ref;
+          int ai = find_vec_ins(defs, def_count, a_ref);
+          if (ai >= 0) {
+            defs[ai].total_uses++;
+            if (!uses_a) {
+              defs[ai].unused_shuf_uses++;
+            }
+          }
+          int bi = find_vec_ins(defs, def_count, b_ref);
+          if (bi >= 0) {
+            defs[bi].total_uses++;
+            if (!uses_b) {
+              defs[bi].unused_shuf_uses++;
+            }
+          }
         }
       } else if (ins->op == OP_PHI) {
         for (int j = 0; j < ins->incoming_count; j++) {
@@ -3462,6 +3501,172 @@ static void lower_vec_ops(fn_t *fn) {
         b2.line = src->line; b2.op = OP_BITCAST; b2.dst = src->dst; b2.src_ty = wide_ty; b2.ty = src->ty;
         b2.a = make_reg_opnd(mg_reg);
         push_lowered(out, &out_count, &oi);
+        push_lowered(out, &out_count, &b2);
+      } else if (src->op == OP_SHUFFLEVECTOR && src->shuf_mask != NULL) {
+        uint32_t N = src->src_ty.lanes;
+        uint32_t W = src->src_ty.bits;
+        uint32_t M = src->ty.lanes;
+        bool uses_a = false, uses_b = false;
+        for (uint32_t j = 0; j < M; j++) {
+          if (src->shuf_mask[j] < N) {
+            uses_a = true;
+          } else {
+            uses_b = true;
+          }
+        }
+        if ((uses_a && src->a_poison) || (uses_b && src->b_poison)) {
+          unsupported(src->line, "shufflevector selects from a poison/undef operand");
+        }
+        if (W == 8 && N == 16 && (M == 8 || M == 16)) {
+          /* Fast path: lower <16 x i8> shuffles (vzip1q/vzip2q/vuzp/vrev/...) to one NEON TBL. */
+          ins_t ti = {0};
+          ti.line = src->line;
+          ti.op = OP_TBL;
+          ti.dst = src->dst;
+          ti.ty = src->ty;
+          u128 idx_vals[MAX_LANES];
+          if (uses_a && uses_b) {
+            ti.tbl[0] = src->a;
+            ti.tbl[1] = src->b;
+            ti.tbl_count = 2;
+            for (uint32_t j = 0; j < M; j++) {
+              idx_vals[j] = src->shuf_mask[j];
+            }
+          } else if (uses_a) {
+            ti.tbl[0] = src->a;
+            ti.tbl_count = 1;
+            for (uint32_t j = 0; j < M; j++) {
+              idx_vals[j] = src->shuf_mask[j];
+            }
+          } else {
+            ti.tbl[0] = src->b;
+            ti.tbl_count = 1;
+            for (uint32_t j = 0; j < M; j++) {
+              idx_vals[j] = src->shuf_mask[j] - 16u;
+            }
+          }
+          ti.a = make_vec_const_opnd(M, 8, idx_vals);
+          push_lowered(out, &out_count, &ti);
+          continue;
+        }
+        uint32_t ST = N * W;
+        uint32_t DT = M * W;
+        if (ST > MAX_SCALAR_BITS || DT > MAX_SCALAR_BITS) {
+          unsupported(src->line, "shufflevector %s -> %s exceeds %d bits",
+                      ty_name(src->src_ty), ty_name(src->ty), MAX_SCALAR_BITS);
+        }
+        int id = seq++;
+        uint32_t CW = ST > DT ? ST : DT;
+        ty_t st_ty = {TY_INT, 1, ST, false};
+        ty_t dt_ty = {TY_INT, 1, DT, false};
+        ty_t cw_ty = {TY_INT, 1, CW, false};
+        const char *a_wide = NULL;
+        const char *b_wide = NULL;
+        if (uses_a) {
+          const char *raw = fmt_text("%%!sh_a_%d", id);
+          ins_t bc = {0};
+          bc.line = src->line; bc.op = OP_BITCAST; bc.dst = raw;
+          bc.src_ty = src->src_ty; bc.ty = st_ty; bc.a = src->a;
+          push_lowered(out, &out_count, &bc);
+          if (ST < CW) {
+            const char *zx = fmt_text("%%!sh_az_%d", id);
+            ins_t z = {0};
+            z.line = src->line; z.op = OP_ZEXT; z.dst = zx;
+            z.src_ty = st_ty; z.ty = cw_ty; z.a = make_reg_opnd(raw);
+            push_lowered(out, &out_count, &z);
+            a_wide = zx;
+          } else {
+            a_wide = raw;
+          }
+        }
+        if (uses_b) {
+          const char *raw = fmt_text("%%!sh_b_%d", id);
+          ins_t bc = {0};
+          bc.line = src->line; bc.op = OP_BITCAST; bc.dst = raw;
+          bc.src_ty = src->src_ty; bc.ty = st_ty; bc.a = src->b;
+          push_lowered(out, &out_count, &bc);
+          if (ST < CW) {
+            const char *zx = fmt_text("%%!sh_bz_%d", id);
+            ins_t z = {0};
+            z.line = src->line; z.op = OP_ZEXT; z.dst = zx;
+            z.src_ty = st_ty; z.ty = cw_ty; z.a = make_reg_opnd(raw);
+            push_lowered(out, &out_count, &z);
+            b_wide = zx;
+          } else {
+            b_wide = raw;
+          }
+        }
+        bool done[MAX_LANES] = {0};
+        const char *acc = NULL;
+        int grp = 0;
+        u128 full_src_mask = mask_bits(ST);
+        for (uint32_t j = 0; j < M; j++) {
+          if (done[j]) {
+            continue;
+          }
+          bool from_b = src->shuf_mask[j] >= N;
+          uint32_t sl0 = from_b ? src->shuf_mask[j] - N : src->shuf_mask[j];
+          int delta = (int)j - (int)sl0;
+          u128 smask = 0;
+          for (uint32_t j2 = j; j2 < M; j2++) {
+            if (done[j2]) {
+              continue;
+            }
+            bool fb2 = src->shuf_mask[j2] >= N;
+            uint32_t sl2 = fb2 ? src->shuf_mask[j2] - N : src->shuf_mask[j2];
+            if (fb2 == from_b && (int)j2 - (int)sl2 == delta) {
+              done[j2] = true;
+              smask |= mask_bits(W) << (sl2 * W);
+            }
+          }
+          const char *cur = from_b ? b_wide : a_wide;
+          int g = grp++;
+          if (smask != full_src_mask) {
+            const char *mr = fmt_text("%%!sh_m_%d_%d", id, g);
+            ins_t an = {0};
+            an.line = src->line; an.op = OP_AND; an.dst = mr; an.ty = cw_ty;
+            an.a = make_reg_opnd(cur); an.b = make_const_opnd(CW, smask);
+            push_lowered(out, &out_count, &an);
+            cur = mr;
+          }
+          if (delta > 0) {
+            const char *sr = fmt_text("%%!sh_s_%d_%d", id, g);
+            ins_t sh = {0};
+            sh.line = src->line; sh.op = OP_SHL; sh.dst = sr; sh.ty = cw_ty;
+            sh.a = make_reg_opnd(cur); sh.b = make_const_opnd(CW, (u128)(uint32_t)delta * W);
+            push_lowered(out, &out_count, &sh);
+            cur = sr;
+          } else if (delta < 0) {
+            const char *sr = fmt_text("%%!sh_s_%d_%d", id, g);
+            ins_t sh = {0};
+            sh.line = src->line; sh.op = OP_LSHR; sh.dst = sr; sh.ty = cw_ty;
+            sh.a = make_reg_opnd(cur); sh.b = make_const_opnd(CW, (u128)(uint32_t)(-delta) * W);
+            push_lowered(out, &out_count, &sh);
+            cur = sr;
+          }
+          if (acc == NULL) {
+            acc = cur;
+          } else {
+            const char *or_reg = fmt_text("%%!sh_o_%d_%d", id, g);
+            ins_t oi = {0};
+            oi.line = src->line; oi.op = OP_OR; oi.dst = or_reg; oi.ty = cw_ty;
+            oi.a = make_reg_opnd(acc); oi.b = make_reg_opnd(cur);
+            push_lowered(out, &out_count, &oi);
+            acc = or_reg;
+          }
+        }
+        const char *final_scalar = acc;
+        if (DT < CW) {
+          const char *tr_reg = fmt_text("%%!sh_t_%d", id);
+          ins_t tr = {0};
+          tr.line = src->line; tr.op = OP_TRUNC; tr.dst = tr_reg;
+          tr.src_ty = cw_ty; tr.ty = dt_ty; tr.a = make_reg_opnd(acc);
+          push_lowered(out, &out_count, &tr);
+          final_scalar = tr_reg;
+        }
+        ins_t b2 = {0};
+        b2.line = src->line; b2.op = OP_BITCAST; b2.dst = src->dst;
+        b2.src_ty = dt_ty; b2.ty = src->ty; b2.a = make_reg_opnd(final_scalar);
         push_lowered(out, &out_count, &b2);
       } else if (src->op == OP_SHUFFLEVECTOR) {
         uint32_t N = src->src_ty.lanes;
