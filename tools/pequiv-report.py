@@ -62,13 +62,18 @@ def main(argv=None) -> int:
 
     file_a, fn_a = args.a
     file_b, fn_b = args.b
-    build_pequiv = os.path.join(ROOT, "build", "pequiv")
-    bin_pequiv = os.path.join(ROOT, "bin", "pequiv")
-    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
+    def _pick_exe(rel_build, rel_bin):
+        p_build = os.path.join(ROOT, rel_build)
+        p_bin = os.path.join(ROOT, rel_bin)
+        if os.path.isfile(p_build) and os.access(p_build, os.X_OK):
+            return p_build
+        if os.path.isfile(p_bin) and os.access(p_bin, os.X_OK):
+            return p_bin
+        return p_build
+
+    default_pequiv = _pick_exe(os.path.join("build", "pequiv"), os.path.join("bin", "pequiv"))
     pequiv_bin = os.environ.get("PEQUIV", default_pequiv)
-    build_checker = os.path.join(ROOT, "build", "pair-checker")
-    bin_checker = os.path.join(ROOT, "bin", "pair-checker")
-    pair_checker = build_checker if os.path.isfile(build_checker) else (bin_checker if os.path.isfile(bin_checker) else build_checker)
+    pair_checker = _pick_exe(os.path.join("build", "pair-checker"), os.path.join("bin", "pair-checker"))
 
     # Hash inputs and binaries before running the checker so the record matches what ran.
     sha_a = sha256_file(file_a) if os.path.isfile(file_a) else None

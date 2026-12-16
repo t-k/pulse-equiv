@@ -21,11 +21,15 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             fstar_asset: fstar-v2026.11.15-Linux-x86_64.tar.gz
+            fstar_sha256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
             z3_asset: z3-5.4.1-x64-glibc-2.39.zip
+            z3_sha256: b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85
           - os: macos-latest
             target: macos-arm64
             fstar_asset: fstar-v2026.11.15-Darwin-arm64.tar.gz
+            fstar_sha256: 0037a54bc92fdd30e2393392b5b30cc9d1db86be72baa55718f187e4afd576c4
             z3_asset: z3-5.4.1-arm64-osx-13.3.zip
+            z3_sha256: a4a878121e81dfc297d027dd0b51dc4f08feb4296d6ecace42bfbc87a29d6d58
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -45,19 +49,23 @@ jobs:
         run: |
           brew install gmp
 
-      - name: Install Z3 5.4.1 and F* v2026.11.15
+      - name: Install Z3 5.4.1 and F* v2026.11.15 (SHA-256 verified)
         env:
           FSTAR_ASSET: ${{ matrix.fstar_asset }}
+          FSTAR_SHA256: ${{ matrix.fstar_sha256 }}
           Z3_ASSET: ${{ matrix.z3_asset }}
+          Z3_SHA256: ${{ matrix.z3_sha256 }}
         run: |
           mkdir -p "$RUNNER_TEMP/z3" "$RUNNER_TEMP/fstar"
           curl -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/${Z3_ASSET}" -o "$RUNNER_TEMP/z3.zip"
+          printf '%s  %s\n' "$Z3_SHA256" "$RUNNER_TEMP/z3.zip" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
           unzip -q "$RUNNER_TEMP/z3.zip" -d "$RUNNER_TEMP/z3"
           z3_bin="$(dirname "$(find "$RUNNER_TEMP/z3" -type f -name z3 -perm -111 | head -n 1)")"
           echo "$z3_bin" >> "$GITHUB_PATH"
           "$z3_bin/z3" --version
 
           curl -fsSL "https://github.com/FStarLang/FStar/releases/download/v2026.11.15/${FSTAR_ASSET}" -o "$RUNNER_TEMP/fstar.tar.gz"
+          printf '%s  %s\n' "$FSTAR_SHA256" "$RUNNER_TEMP/fstar.tar.gz" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
           tar -C "$RUNNER_TEMP/fstar" -xzf "$RUNNER_TEMP/fstar.tar.gz"
           fstar_exe="$(find "$RUNNER_TEMP/fstar" -type f -name fstar.exe -perm -111 | head -n 1)"
           echo "FSTAR_EXE=$fstar_exe" >> "$GITHUB_ENV"
@@ -87,29 +95,57 @@ jobs:
           fi
 
           jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
-          make -j"$jobs" FSTAR="$FSTAR_EXE" OPAM_EXEC="opam exec --" STATIC_GMP=1 \
+          if [ "$(uname -s)" = "Linux" ]; then
+            bundle_rpath=1
+          else
+            bundle_rpath=0
+          fi
+          make -j"$jobs" FSTAR="$FSTAR_EXE" OPAM_EXEC="opam exec --" BUNDLE_RPATH="$bundle_rpath" \
             verify-fstar build/pair-checker build/span-checker
 
-          # Verify static libgmp linkage (no dynamic libgmp dependency).
+          pkg="pulse-equiv-${TAG}-${TARGET}"
+          mkdir -p "dist/${pkg}/bin" "dist/${pkg}/lib"
+          cp build/pequiv build/pair-checker build/span-checker "dist/${pkg}/bin/"
+          cp -R scripts tools THIRD_PARTY_LICENSES "dist/${pkg}/"
+          cp README.md LICENSE CHANGELOG.md "dist/${pkg}/"
+
+          # Bundle GMP shared library under lib/ with relative lookup (LGPL-3.0 §4(d)(1) compliant).
           if [ "$(uname -s)" = "Darwin" ]; then
-            otool -L build/pair-checker build/span-checker
-            if otool -L build/pair-checker build/span-checker | grep -iq gmp; then
-              echo "error: dynamic libgmp dependency detected on macOS" >&2
+            gmp_src="$(otool -L "dist/${pkg}/bin/pair-checker" | awk '/libgmp/{print $1; exit}')"
+            if [ -z "$gmp_src" ] || [ ! -f "$gmp_src" ]; then
+              echo "error: could not locate libgmp dylib in pair-checker" >&2
+              exit 1
+            fi
+            gmp_base="$(basename "$gmp_src")"
+            cp -L "$gmp_src" "dist/${pkg}/lib/${gmp_base}"
+            chmod 755 "dist/${pkg}/lib/${gmp_base}"
+            install_name_tool -id "@loader_path/../lib/${gmp_base}" "dist/${pkg}/lib/${gmp_base}"
+            codesign --force --sign - "dist/${pkg}/lib/${gmp_base}"
+            for bin in pair-checker span-checker; do
+              install_name_tool -change "$gmp_src" "@loader_path/../lib/${gmp_base}" "dist/${pkg}/bin/${bin}"
+              codesign --force --sign - "dist/${pkg}/bin/${bin}"
+            done
+            otool -L "dist/${pkg}/bin/pair-checker" "dist/${pkg}/bin/span-checker"
+            if otool -L "dist/${pkg}/bin/pair-checker" "dist/${pkg}/bin/span-checker" | grep -E '/opt/homebrew|/usr/local'; then
+              echo "error: host-specific dylib path remains in bundled checkers" >&2
               exit 1
             fi
           else
-            ldd build/pair-checker build/span-checker
-            if ldd build/pair-checker build/span-checker | grep -iq gmp; then
-              echo "error: dynamic libgmp dependency detected on Linux" >&2
+            gmp_src="$(ldd "dist/${pkg}/bin/pair-checker" | awk '/libgmp\.so/{print $3; exit}')"
+            if [ -z "$gmp_src" ] || [ ! -f "$gmp_src" ]; then
+              echo "error: could not locate libgmp.so in pair-checker" >&2
+              exit 1
+            fi
+            gmp_soname="$(ldd "dist/${pkg}/bin/pair-checker" | awk '/libgmp\.so/{print $1; exit}')"
+            cp -L "$gmp_src" "dist/${pkg}/lib/${gmp_soname}"
+            chmod 755 "dist/${pkg}/lib/${gmp_soname}"
+            ldd "dist/${pkg}/bin/pair-checker" "dist/${pkg}/bin/span-checker"
+            if ! ldd "dist/${pkg}/bin/pair-checker" | grep -Fq "dist/${pkg}/bin/../lib/${gmp_soname}"; then
+              echo "error: pair-checker did not resolve libgmp from bundled lib/" >&2
               exit 1
             fi
           fi
 
-          pkg="pulse-equiv-${TAG}-${TARGET}"
-          mkdir -p "dist/${pkg}/bin"
-          cp build/pequiv build/pair-checker build/span-checker "dist/${pkg}/bin/"
-          cp -R scripts tools "dist/${pkg}/"
-          cp README.md LICENSE CHANGELOG.md "dist/${pkg}/"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
 
           # Smoke-test the unpacked release archive outside the source tree (no build/ dir).

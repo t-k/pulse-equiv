@@ -194,15 +194,20 @@ def main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     t0 = time.monotonic()
     pequiv_rev, pequiv_dirty = git_info(PEQUIV_ROOT)
-    build_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
-    bin_pequiv = os.path.join(PEQUIV_ROOT, "bin", "pequiv")
-    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
+    def _pick_exe(rel_build, rel_bin):
+        p_build = os.path.join(PEQUIV_ROOT, rel_build)
+        p_bin = os.path.join(PEQUIV_ROOT, rel_bin)
+        if os.path.isfile(p_build) and os.access(p_build, os.X_OK):
+            return p_build
+        if os.path.isfile(p_bin) and os.access(p_bin, os.X_OK):
+            return p_bin
+        return p_build
+
+    default_pequiv = _pick_exe(os.path.join("build", "pequiv"), os.path.join("bin", "pequiv"))
     env = dict(os.environ)
     if "PEQUIV" not in env:
         env["PEQUIV"] = default_pequiv
-    build_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
-    bin_checker = os.path.join(PEQUIV_ROOT, "bin", "pair-checker")
-    pair_checker = build_checker if os.path.isfile(build_checker) else (bin_checker if os.path.isfile(bin_checker) else build_checker)
+    pair_checker = _pick_exe(os.path.join("build", "pair-checker"), os.path.join("bin", "pair-checker"))
 
     ap = _NonExitingParser(description="Compile (if C) and compare two functions with PulseEquiv.")
     ap.add_argument("--mode", choices=["smt", "checked"], default="checked")

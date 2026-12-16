@@ -171,17 +171,17 @@ def test_pict_rows(td):
         write_ll(b_ll, body_b)
 
         if noundef == "unused_poison":
-            # Unused poison + noundef must trigger UB (not Equal against safe ref).
+            # Unused poison + noundef must trigger UB (not Equal, and not Unsupported/Unknown).
             if path == "smt" or not HAS_CHECKER:
                 r = run([CHECK_SMT, "--a", a_ll, "f", "--b", b_ll, "f", "--bytes", str(nbytes)])
-                assert r.returncode != 0, (
-                    f"row {idx} ({row}) unused poison should not be equal: {r.stdout} {r.stderr}"
+                assert r.returncode == 1 and "verdict: Undefined" in r.stdout, (
+                    f"row {idx} ({row}) unused poison should be Undefined (rc=1): rc={r.returncode} {r.stdout} {r.stderr}"
                 )
             else:
                 checked_count += 1
                 r = run([CHECK_PAIR, a_ll, "f", b_ll, "f", str(nbytes), "8"])
-                assert r.returncode != 0, (
-                    f"row {idx} ({row}) unused poison should not be Equal (checked): {r.stdout} {r.stderr}"
+                assert r.returncode == 1 and "NotEqual (replayed)" in r.stdout, (
+                    f"row {idx} ({row}) unused poison should be NotEqual (replayed) (rc=1): rc={r.returncode} {r.stdout} {r.stderr}"
                 )
             continue
 

@@ -573,18 +573,21 @@ def main(argv=None) -> int:
     manifest_path = os.path.abspath(args.manifest)
     pequiv_rev, pequiv_dirty = git_info(PEQUIV_ROOT)
     env = dict(os.environ)
-    build_pequiv = os.path.join(PEQUIV_ROOT, "build", "pequiv")
-    bin_pequiv = os.path.join(PEQUIV_ROOT, "bin", "pequiv")
-    default_pequiv = build_pequiv if os.path.isfile(build_pequiv) else (bin_pequiv if os.path.isfile(bin_pequiv) else build_pequiv)
+    def _pick_exe(rel_build, rel_bin):
+        p_build = os.path.join(PEQUIV_ROOT, rel_build)
+        p_bin = os.path.join(PEQUIV_ROOT, rel_bin)
+        if os.path.isfile(p_build) and os.access(p_build, os.X_OK):
+            return p_build
+        if os.path.isfile(p_bin) and os.access(p_bin, os.X_OK):
+            return p_bin
+        return p_build
+
+    default_pequiv = _pick_exe(os.path.join("build", "pequiv"), os.path.join("bin", "pequiv"))
     if "PEQUIV" not in env:
         env["PEQUIV"] = default_pequiv
     resolved_pequiv = resolve_exe(env["PEQUIV"])
-    build_checker = os.path.join(PEQUIV_ROOT, "build", "pair-checker")
-    bin_checker = os.path.join(PEQUIV_ROOT, "bin", "pair-checker")
-    pair_checker = build_checker if os.path.isfile(build_checker) else (bin_checker if os.path.isfile(bin_checker) else build_checker)
-    build_span_checker = os.path.join(PEQUIV_ROOT, "build", "span-checker")
-    bin_span_checker = os.path.join(PEQUIV_ROOT, "bin", "span-checker")
-    span_checker = build_span_checker if os.path.isfile(build_span_checker) else (bin_span_checker if os.path.isfile(bin_span_checker) else build_span_checker)
+    pair_checker = _pick_exe(os.path.join("build", "pair-checker"), os.path.join("bin", "pair-checker"))
+    span_checker = _pick_exe(os.path.join("build", "span-checker"), os.path.join("bin", "span-checker"))
 
     suite_name = os.path.basename(manifest_path)
     repo_root = os.path.dirname(manifest_path)

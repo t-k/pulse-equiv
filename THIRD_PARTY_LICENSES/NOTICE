@@ -1,0 +1,21 @@
+Third-Party Software Notices
+============================
+
+PulseEquiv itself is licensed under the MIT License (see LICENSE).
+
+Prebuilt release archives (`pulse-equiv-v*-*.tar.gz`) also bundle the
+precompiled F*-extracted proof checkers (`bin/pair-checker` and
+`bin/span-checker`), which dynamically link against the GNU Multiple
+Precision Arithmetic Library (GMP) via OCaml Zarith:
+
+- Component: GNU MP (GMP)
+- License: GNU Lesser General Public License v3.0 (LGPL-3.0) or GNU General Public License v2.0 (dual-licensed; distributed here under LGPL-3.0)
+- License texts: THIRD_PARTY_LICENSES/LGPL-3.0.txt and THIRD_PARTY_LICENSES/GPL-3.0.txt
+- Upstream source: https://gmplib.org/ (and https://ftp.gnu.org/gnu/gmp/)
+- Bundled shared library: lib/libgmp.so.10 (Linux x86_64) or lib/libgmp.10.dylib (macOS arm64)
+
+In compliance with LGPL-3.0 Section 4(d)(1), `bin/pair-checker` and
+`bin/span-checker` link dynamically against `lib/libgmp.*` using relative
+library search paths (`$ORIGIN/../lib` on Linux, `@loader_path/../lib` on
+macOS). You may replace the bundled `lib/libgmp.*` with a compatible modified
+version of GMP without relinking the checker binaries.

@@ -47,25 +47,40 @@ def compute_bundle_digest(manifest: dict) -> str:
     return sha256_bytes(canonical)
 
 
+def _is_exec(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
 def find_root_and_bins(root_arg: str | None) -> tuple[Path, Path, Path]:
     root = Path(root_arg).resolve() if root_arg else Path(__file__).resolve().parent.parent
     pequiv = root / "build" / "pequiv"
-    if not pequiv.is_file():
+    if not _is_exec(pequiv):
         pequiv = root / "bin" / "pequiv"
     checker = root / "build" / "pair-checker"
-    if not checker.is_file():
+    if not _is_exec(checker):
         checker = root / "bin" / "pair-checker"
-    if not pequiv.is_file() or not os.access(pequiv, os.X_OK):
+    if not _is_exec(pequiv):
         raise RuntimeError(f"pequiv binary not found: {pequiv}")
-    if not checker.is_file() or not os.access(checker, os.X_OK):
+    if not _is_exec(checker):
         raise RuntimeError(f"pair-checker binary not found: {checker}")
     return root, pequiv, checker
 
 
 def snapshot_executable(src: Path, dst: Path) -> str:
-    """Copy executable into private workdir, make executable, and hash the snapshot."""
+    """Copy executable (and bundled sibling lib/libgmp.* if present) into private workdir, and hash it."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
     dst.chmod(0o700)
+    src_lib = src.parent.parent / "lib"
+    if src_lib.is_dir():
+        dst_lib = dst.parent.parent / "lib"
+        dst_lib.mkdir(parents=True, exist_ok=True)
+        for entry in src_lib.iterdir():
+            if entry.is_file() and entry.name.startswith("libgmp."):
+                target = dst_lib / entry.name
+                if not target.exists():
+                    shutil.copyfile(entry, target)
+                    target.chmod(0o700)
     return sha256_file(dst)
 
 
@@ -158,8 +173,8 @@ def cmd_prove_pair(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="pequiv-prove-") as tmp_str:
         work = Path(tmp_str)
         # Snapshot binaries and source IR so recorded digests match executed binaries & inputs.
-        pequiv = work / "pequiv_bin"
-        checker = work / "pair_checker_bin"
+        pequiv = work / "bin" / "pequiv_bin"
+        checker = work / "bin" / "pair_checker_bin"
         pequiv_sha = snapshot_executable(pequiv_src, pequiv)
         checker_sha = snapshot_executable(checker_src, checker)
 
@@ -428,8 +443,8 @@ def cmd_replay_pair(args: argparse.Namespace) -> int:
         if not isinstance(cid, dict):
             print("verdict: Rejected (missing checker_id)")
             return 2
-        pequiv = work / "pequiv_bin"
-        checker = work / "pair_checker_bin"
+        pequiv = work / "bin" / "pequiv_bin"
+        checker = work / "bin" / "pair_checker_bin"
         cur_pequiv_sha = snapshot_executable(pequiv_src, pequiv)
         cur_checker_sha = snapshot_executable(checker_src, checker)
         if cid.get("pequiv_sha256") != cur_pequiv_sha or cid.get("pair_checker_sha256") != cur_checker_sha:
@@ -571,14 +586,14 @@ sys.exit(20)
 def find_span_bins(root_arg: str | None) -> tuple[Path, Path, Path]:
     root = Path(root_arg).resolve() if root_arg else Path(__file__).resolve().parent.parent
     pequiv = root / "build" / "pequiv"
-    if not pequiv.is_file():
+    if not _is_exec(pequiv):
         pequiv = root / "bin" / "pequiv"
     span_checker = root / "build" / "span-checker"
-    if not span_checker.is_file():
+    if not _is_exec(span_checker):
         span_checker = root / "bin" / "span-checker"
-    if not pequiv.is_file() or not os.access(pequiv, os.X_OK):
+    if not _is_exec(pequiv):
         raise RuntimeError(f"pequiv binary not found: {pequiv}")
-    if not span_checker.is_file() or not os.access(span_checker, os.X_OK):
+    if not _is_exec(span_checker):
         raise RuntimeError(f"span-checker binary not found: {span_checker}")
     return root, pequiv, span_checker
 
@@ -609,8 +624,8 @@ def cmd_prove_span(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory(prefix="pequiv-span-prove-") as tmp_str:
         work = Path(tmp_str)
-        pequiv = work / "pequiv_bin"
-        checker = work / "span_checker_bin"
+        pequiv = work / "bin" / "pequiv_bin"
+        checker = work / "bin" / "span_checker_bin"
         pequiv_sha = snapshot_executable(pequiv_src, pequiv)
         checker_sha = snapshot_executable(checker_src, checker)
 
@@ -874,8 +889,8 @@ def cmd_replay_span(args: argparse.Namespace) -> int:
         if not isinstance(cid, dict):
             print("verdict: Rejected (missing checker_id)")
             return 2
-        pequiv = work / "pequiv_bin"
-        checker = work / "span_checker_bin"
+        pequiv = work / "bin" / "pequiv_bin"
+        checker = work / "bin" / "span_checker_bin"
         if cid.get("pequiv_sha256") != snapshot_executable(pequiv_src, pequiv) or cid.get(
             "span_checker_sha256"
         ) != snapshot_executable(checker_src, checker):
