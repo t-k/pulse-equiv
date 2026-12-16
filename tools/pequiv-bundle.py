@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA_VERSION = "pequiv-bundle-v1"
+SPAN_SCHEMA_VERSION = "pequiv-span-bundle-v1"
 ALLOWED_OUT_INITS = {"poison", "zero", "symbolic"}
 ALLOWED_FOOTPRINTS = {"none", "lhs-implied", "window"}
 
@@ -96,7 +97,9 @@ def write_executable(path: Path, content: str) -> None:
 
 
 def read_regular_nofollow(dir_fd: int, name: str) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise OSError("O_NOFOLLOW is not supported on this platform")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(name, flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
@@ -563,6 +566,415 @@ sys.exit(20)
         return 0
 
 
+def find_span_bins(root_arg: str | None) -> tuple[Path, Path, Path]:
+    root = Path(root_arg).resolve() if root_arg else Path(__file__).resolve().parent.parent
+    pequiv = root / "build" / "pequiv"
+    if not pequiv.is_file():
+        pequiv = root / "bin" / "pequiv"
+    span_checker = root / "build" / "span-checker"
+    if not pequiv.is_file() or not os.access(pequiv, os.X_OK):
+        raise RuntimeError(f"pequiv binary not found: {pequiv}")
+    if not span_checker.is_file() or not os.access(span_checker, os.X_OK):
+        raise RuntimeError(f"span-checker binary not found: {span_checker}")
+    return root, pequiv, span_checker
+
+
+def cmd_prove_span(args: argparse.Namespace) -> int:
+    try:
+        root, pequiv_src, checker_src = find_span_bins(args.root)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+
+    bundle_path = Path(args.emit_bundle)
+    if bundle_path.is_symlink():
+        print(f"error: refusing to write to symlink: {bundle_path}", file=sys.stderr)
+        return 4
+    bundle_dir = bundle_path.parent.resolve() / bundle_path.name
+    if bundle_dir.exists() and not args.force:
+        print(f"error: bundle path already exists (use --force to replace): {bundle_dir}", file=sys.stderr)
+        return 4
+
+    a_src = Path(args.a[0]).resolve()
+    fn_a = args.a[1]
+    b_src = Path(args.b[0]).resolve()
+    fn_b = args.b[1]
+    if not a_src.is_file() or not b_src.is_file():
+        print("error: input .ll file not found", file=sys.stderr)
+        return 4
+
+    with tempfile.TemporaryDirectory(prefix="pequiv-span-prove-") as tmp_str:
+        work = Path(tmp_str)
+        pequiv = work / "pequiv_bin"
+        checker = work / "span_checker_bin"
+        pequiv_sha = snapshot_executable(pequiv_src, pequiv)
+        checker_sha = snapshot_executable(checker_src, checker)
+
+        a_bytes = a_src.read_bytes()
+        b_bytes = b_src.read_bytes()
+        a_snap = work / "a.ll"
+        b_snap = work / "b.ll"
+        a_snap.write_bytes(a_bytes)
+        b_snap.write_bytes(b_bytes)
+
+        cert_snap = work / "cert.fst"
+        if args.auto_synth:
+            synth = root / "tools" / "span-synth.py"
+            if not synth.is_file():
+                print(f"error: span-synth.py not found: {synth}", file=sys.stderr)
+                return 4
+            synth_env = dict(os.environ)
+            synth_env["PEQUIV"] = str(pequiv)
+            s_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(synth),
+                    "--dry-run",
+                    "--a",
+                    str(a_snap),
+                    fn_a,
+                    "--b",
+                    str(b_snap),
+                    fn_b,
+                    "--out",
+                    str(cert_snap),
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(root),
+                env=synth_env,
+                check=False,
+            )
+            if s_res.returncode != 0 or not cert_snap.is_file():
+                out = (s_res.stdout + "\n" + s_res.stderr).strip()
+                if out:
+                    print(out)
+                return s_res.returncode if s_res.returncode != 0 else 2
+        elif args.cert:
+            cert_src = Path(args.cert).resolve()
+            if not cert_src.is_file():
+                print(f"error: cert file not found: {cert_src}", file=sys.stderr)
+                return 4
+            shutil.copyfile(cert_src, cert_snap)
+        else:
+            print("error: either --cert or --auto-synth is required", file=sys.stderr)
+            return 4
+
+        cert_bytes = cert_snap.read_bytes()
+        a_tok = work / "a.tokens"
+        b_tok = work / "b.tokens"
+        tok_res = subprocess.run(
+            [
+                str(pequiv),
+                "pair-tokens",
+                "--a",
+                str(a_snap),
+                fn_a,
+                "--b",
+                str(b_snap),
+                fn_b,
+                "--out-a",
+                str(a_tok),
+                "--out-b",
+                str(b_tok),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if tok_res.returncode != 0:
+            msg = (tok_res.stderr or tok_res.stdout).strip().splitlines()
+            print(f"verdict: Refused ({msg[0] if msg else 'pair-tokens failed'})")
+            return 3
+
+        obls_log = work / "obls_meta.jsonl"
+        shim_path = work / "span_solver_shim.py"
+        shim_code = f"""#!{sys.executable}
+import hashlib, json, re, shutil, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) < 4 or args[0] != "-q" or args[1] != "--lrat":
+    sys.exit(99)
+cadical = shutil.which("cadical")
+if not cadical:
+    sys.exit(97)
+cnf_path = Path(args[2])
+proof_path = Path(args[3])
+m = re.fullmatch(r"obl(\\d+)\\.cnf", cnf_path.name)
+if not m:
+    sys.exit(96)
+obl_id = int(m.group(1))
+cnf_sha = hashlib.sha256(cnf_path.read_bytes()).hexdigest()
+help_res = subprocess.run([cadical, "--help"], capture_output=True, text=True, check=False)
+cmd = [cadical, "--unsat", "-q", "--lrat"]
+if "--modelalllits" in (help_res.stdout + help_res.stderr):
+    cmd.append("--modelalllits=true")
+cmd.extend([str(cnf_path), str(proof_path)])
+res = subprocess.run(cmd, check=False)
+if res.returncode == 20 and proof_path.is_file():
+    lrat_sha = hashlib.sha256(proof_path.read_bytes()).hexdigest()
+    with open({str(obls_log)!r}, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"id": obl_id, "cnf_sha256": cnf_sha, "lrat_sha256": lrat_sha}}) + "\\n")
+sys.exit(res.returncode)
+"""
+        write_executable(shim_path, shim_code)
+
+        chk_res = subprocess.run(
+            [str(checker), str(work), shlex.quote(str(shim_path)), str(a_tok), str(b_tok), str(cert_snap)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        combined = (chk_res.stdout + "\n" + chk_res.stderr).strip()
+        if chk_res.returncode != 0 or "verdict: Equal (checked, every length)" not in combined:
+            if combined:
+                print(combined)
+            return chk_res.returncode if chk_res.returncode != 0 else 2
+
+        obligations: list[dict] = []
+        if obls_log.is_file():
+            for line in obls_log.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    obligations.append(json.loads(line))
+        obligations.sort(key=lambda o: o["id"])
+
+        manifest = {
+            "schema": SPAN_SCHEMA_VERSION,
+            "length_contract": "len < 2^63 (initialized buffer)",
+            "fn_a": fn_a,
+            "fn_b": fn_b,
+            "a_ll_sha256": sha256_bytes(a_bytes),
+            "b_ll_sha256": sha256_bytes(b_bytes),
+            "cert_fst_sha256": sha256_bytes(cert_bytes),
+            "a_tokens_sha256": sha256_file(a_tok),
+            "b_tokens_sha256": sha256_file(b_tok),
+            "obligations": obligations,
+            "checker_id": {
+                "pequiv_sha256": pequiv_sha,
+                "span_checker_sha256": checker_sha,
+            },
+        }
+        manifest["bundle_digest"] = compute_bundle_digest(manifest)
+
+        bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".tmp-pequiv-span-", dir=str(bundle_dir.parent)))
+        try:
+            (staging / "a.ll").write_bytes(a_bytes)
+            (staging / "b.ll").write_bytes(b_bytes)
+            (staging / "cert.fst").write_bytes(cert_bytes)
+            for ob in obligations:
+                oid = ob["id"]
+                shutil.copyfile(work / f"obl{oid}.lrat", staging / f"obl{oid}.lrat")
+            (staging / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            if not args.force:
+                if bundle_dir.exists() or bundle_dir.is_symlink():
+                    raise FileExistsError(f"bundle path already exists: {bundle_dir}")
+                os.rename(staging, bundle_dir)
+            else:
+                if bundle_dir.is_symlink():
+                    raise RuntimeError(f"refusing to replace symlink: {bundle_dir}")
+                if bundle_dir.exists():
+                    backup = Path(tempfile.mkdtemp(prefix=".old-pequiv-span-", dir=str(bundle_dir.parent)))
+                    backup.rmdir()
+                    os.rename(bundle_dir, backup)
+                    try:
+                        os.rename(staging, bundle_dir)
+                    except Exception:
+                        os.rename(backup, bundle_dir)
+                        raise
+                    shutil.rmtree(backup, ignore_errors=True)
+                else:
+                    os.rename(staging, bundle_dir)
+        except Exception as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            print(f"error: failed to publish span bundle: {exc}", file=sys.stderr)
+            return 4
+
+    print(f"bundle: {bundle_dir}")
+    print(f"obligations: {len(obligations)}")
+    print("verdict: Equal (checked, len < 2^63)")
+    return 0
+
+
+def cmd_replay_span(args: argparse.Namespace) -> int:
+    try:
+        _, pequiv_src, checker_src = find_span_bins(args.root)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+
+    bundle_path = Path(args.bundle)
+    if bundle_path.is_symlink():
+        print("verdict: Rejected (bundle path is a symlink)")
+        return 2
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(str(bundle_path), dir_flags)
+    except OSError:
+        print(f"verdict: Rejected (bundle directory not accessible: {bundle_path})")
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="pequiv-span-replay-") as tmp_str:
+        work = Path(tmp_str)
+        try:
+            manifest_raw = read_regular_nofollow(dir_fd, "manifest.json")
+            a_raw = read_regular_nofollow(dir_fd, "a.ll")
+            b_raw = read_regular_nofollow(dir_fd, "b.ll")
+            cert_raw = read_regular_nofollow(dir_fd, "cert.fst")
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+            if not isinstance(manifest, dict) or manifest.get("schema") != SPAN_SCHEMA_VERSION:
+                print("verdict: Rejected (invalid span manifest schema)")
+                return 2
+            obls = manifest.get("obligations")
+            if not isinstance(obls, list):
+                print("verdict: Rejected (invalid obligations list)")
+                return 2
+            obl_map: dict[int, dict] = {}
+            for ob in obls:
+                if (
+                    not isinstance(ob, dict)
+                    or not isinstance(ob.get("id"), int)
+                    or isinstance(ob.get("id"), bool)
+                    or ob["id"] < 0
+                    or not isinstance(ob.get("cnf_sha256"), str)
+                    or not isinstance(ob.get("lrat_sha256"), str)
+                ):
+                    print("verdict: Rejected (malformed obligation entry)")
+                    return 2
+                oid = ob["id"]
+                if oid in obl_map:
+                    print(f"verdict: Rejected (duplicate obligation id {oid})")
+                    return 2
+                lrat_bytes = read_regular_nofollow(dir_fd, f"obl{oid}.lrat")
+                if sha256_bytes(lrat_bytes) != ob["lrat_sha256"]:
+                    print(f"verdict: Rejected (obl{oid}.lrat sha256 mismatch)")
+                    return 2
+                snap_lrat = work / f"stored_obl{oid}.lrat"
+                snap_lrat.write_bytes(lrat_bytes)
+                obl_map[oid] = {"cnf_sha256": ob["cnf_sha256"], "lrat_path": str(snap_lrat)}
+        except (OSError, ValueError) as exc:
+            print(f"verdict: Rejected (unsafe or missing span bundle file: {exc})")
+            return 2
+        finally:
+            os.close(dir_fd)
+
+        if not isinstance(manifest.get("bundle_digest"), str) or manifest["bundle_digest"] != compute_bundle_digest(manifest):
+            print("verdict: Rejected (bundle_digest mismatch)")
+            return 2
+
+        cid = manifest.get("checker_id")
+        if not isinstance(cid, dict):
+            print("verdict: Rejected (missing checker_id)")
+            return 2
+        pequiv = work / "pequiv_bin"
+        checker = work / "span_checker_bin"
+        if cid.get("pequiv_sha256") != snapshot_executable(pequiv_src, pequiv) or cid.get(
+            "span_checker_sha256"
+        ) != snapshot_executable(checker_src, checker):
+            print("verdict: Rejected (checker_id mismatch)")
+            return 2
+
+        a_snap = work / "a.ll"
+        b_snap = work / "b.ll"
+        cert_snap = work / "cert.fst"
+        a_snap.write_bytes(a_raw)
+        b_snap.write_bytes(b_raw)
+        cert_snap.write_bytes(cert_raw)
+        if (
+            sha256_bytes(a_raw) != manifest.get("a_ll_sha256")
+            or sha256_bytes(b_raw) != manifest.get("b_ll_sha256")
+            or sha256_bytes(cert_raw) != manifest.get("cert_fst_sha256")
+        ):
+            print("verdict: Rejected (input IR or cert.fst sha256 mismatch)")
+            return 2
+
+        a_tok = work / "a.tokens"
+        b_tok = work / "b.tokens"
+        tok_res = subprocess.run(
+            [
+                str(pequiv),
+                "pair-tokens",
+                "--a",
+                str(a_snap),
+                str(manifest.get("fn_a")),
+                "--b",
+                str(b_snap),
+                str(manifest.get("fn_b")),
+                "--out-a",
+                str(a_tok),
+                "--out-b",
+                str(b_tok),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if tok_res.returncode != 0:
+            print("verdict: Rejected (pair-tokens failed during span replay)")
+            return 2
+        if sha256_file(a_tok) != manifest.get("a_tokens_sha256") or sha256_file(b_tok) != manifest.get("b_tokens_sha256"):
+            print("verdict: Rejected (regenerated tokens digest mismatch)")
+            return 2
+
+        invoked_log = work / "invoked_obls.txt"
+        map_json = work / "obl_map.json"
+        map_json.write_text(json.dumps({str(k): v for k, v in obl_map.items()}), encoding="utf-8")
+        stub_path = work / "span_replay_stub.py"
+        stub_code = f"""#!{sys.executable}
+import hashlib, json, re, shutil, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) < 4 or args[0] != "-q" or args[1] != "--lrat":
+    sys.exit(99)
+cnf_path = Path(args[2])
+proof_out = Path(args[3])
+m = re.fullmatch(r"obl(\\d+)\\.cnf", cnf_path.name)
+if not m:
+    sys.exit(96)
+oid = m.group(1)
+omap = json.loads(Path({str(map_json)!r}).read_text(encoding="utf-8"))
+if oid not in omap:
+    sys.exit(95)
+actual_cnf = hashlib.sha256(cnf_path.read_bytes()).hexdigest()
+if actual_cnf != omap[oid]["cnf_sha256"]:
+    sys.exit(98)
+shutil.copyfile(omap[oid]["lrat_path"], proof_out)
+with open({str(invoked_log)!r}, "a", encoding="utf-8") as f:
+    f.write(oid + "\\n")
+sys.exit(20)
+"""
+        write_executable(stub_path, stub_code)
+
+        replay_env = dict(os.environ)
+        replay_env["PATH"] = "/usr/bin:/bin"
+        chk_res = subprocess.run(
+            [str(checker), str(work), shlex.quote(str(stub_path)), str(a_tok), str(b_tok), str(cert_snap)],
+            capture_output=True,
+            text=True,
+            env=replay_env,
+            check=False,
+        )
+        combined = (chk_res.stdout + "\n" + chk_res.stderr).strip()
+        if chk_res.returncode != 0 or "verdict: Equal (checked, every length)" not in combined:
+            print("verdict: Rejected (span-checker rejected replayed proofs)")
+            return 2
+
+        invoked_ids: list[int] = []
+        if invoked_log.is_file():
+            invoked_ids = [int(x) for x in invoked_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+        if len(invoked_ids) != len(set(invoked_ids)) or set(invoked_ids) != set(obl_map.keys()):
+            print("verdict: Rejected (obligation set mismatch: missing, duplicate, or swapped obligation)")
+            return 2
+
+        print("verdict: Equal (replayed, len < 2^63)")
+        return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="PulseEquiv proof bundle producer & solver-free replayer")
     parser.add_argument("--root", default=None, help="PulseEquiv repository root")
@@ -583,10 +995,25 @@ def main() -> int:
     p_replay = sub.add_parser("replay-pair", help="Replay pequiv-bundle-v1 without any SAT solver")
     p_replay.add_argument("--bundle", required=True)
 
+    p_pspan = sub.add_parser("prove-span", help="Prove arbitrary-length span loop and emit pequiv-span-bundle-v1")
+    p_pspan.add_argument("--a", nargs=2, metavar=("A_LL", "FN_A"), required=True)
+    p_pspan.add_argument("--b", nargs=2, metavar=("B_LL", "FN_B"), required=True)
+    p_pspan.add_argument("--cert", default=None, help="Path to Span .cert.fst")
+    p_pspan.add_argument("--auto-synth", action="store_true", help="Synthesize cut-point cert via span-synth.py")
+    p_pspan.add_argument("--emit-bundle", required=True)
+    p_pspan.add_argument("--force", action="store_true")
+
+    p_rspan = sub.add_parser("replay-span", help="Replay pequiv-span-bundle-v1 without any SAT solver")
+    p_rspan.add_argument("--bundle", required=True)
+
     args = parser.parse_args()
     if args.cmd == "prove-pair":
         return cmd_prove_pair(args)
-    return cmd_replay_pair(args)
+    if args.cmd == "replay-pair":
+        return cmd_replay_pair(args)
+    if args.cmd == "prove-span":
+        return cmd_prove_span(args)
+    return cmd_replay_span(args)
 
 
 if __name__ == "__main__":
