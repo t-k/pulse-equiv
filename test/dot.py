@@ -571,7 +571,9 @@ int32_t dot_q8_0_16(const uint8_t *p) {
     int8x16_t b = vld1q_s8((const int8_t *)(p + 16));
     int32x4_t acc = vdupq_n_s32(0);
     acc = vdotq_s32(acc, a, b);
-    return vaddvq_s32(acc);
+    acc = vpaddq_s32(acc, acc);
+    acc = vpaddq_s32(acc, acc);
+    return vgetq_lane_s32(acc, 0);
 }
 
 int32_t dot_q8_0_32(const uint8_t *p) {
@@ -582,7 +584,9 @@ int32_t dot_q8_0_32(const uint8_t *p) {
     int32x4_t acc = vdupq_n_s32(0);
     acc = vdotq_s32(acc, a0, b0);
     acc = vdotq_s32(acc, a1, b1);
-    return vaddvq_s32(acc);
+    acc = vpaddq_s32(acc, acc);
+    acc = vpaddq_s32(acc, acc);
+    return vgetq_lane_s32(acc, 0);
 }
 
 uint32_t udot_16(const uint8_t *p) {
@@ -590,7 +594,9 @@ uint32_t udot_16(const uint8_t *p) {
     uint8x16_t b = vld1q_u8(p + 16);
     uint32x4_t acc = vdupq_n_u32(0);
     acc = vdotq_u32(acc, a, b);
-    return vaddvq_u32(acc);
+    acc = vpaddq_u32(acc, acc);
+    acc = vpaddq_u32(acc, acc);
+    return vgetq_lane_u32(acc, 0);
 }
 
 int32_t sdot_8(const uint8_t *p) {
@@ -598,7 +604,7 @@ int32_t sdot_8(const uint8_t *p) {
     int8x8_t b = vld1_s8((const int8_t *)(p + 8));
     int32x2_t acc = vdup_n_s32(0);
     acc = vdot_s32(acc, a, b);
-    return vaddv_s32(acc);
+    return vget_lane_s32(vpadd_s32(acc, acc), 0);
 }
 
 uint32_t udot_8(const uint8_t *p) {
@@ -606,7 +612,7 @@ uint32_t udot_8(const uint8_t *p) {
     uint8x8_t b = vld1_u8(p + 8);
     uint32x2_t acc = vdup_n_u32(0);
     acc = vdot_u32(acc, a, b);
-    return vaddv_u32(acc);
+    return vget_lane_u32(vpadd_u32(acc, acc), 0);
 }
 """
         )

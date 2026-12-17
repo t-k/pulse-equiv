@@ -3,6 +3,11 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.1] - 2026-12-17
+
+### Fixed
+- **macOS runner NEON E2E portability in `test/dot.py`**: replaced `vaddvq_{s,u}32` / `vaddv_{s,u}32` with `vpaddq_{s,u}32` / `vpadd_{s,u}32` + `vget{q}_lane_{s,u}32` in the Clang ARM64 NEON E2E test so older Apple Clang toolchains on GitHub Actions `macos-latest` runners do not emit legacy `@llvm.aarch64.neon.saddv` intrinsics.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
