@@ -54,8 +54,9 @@ case_ second-wins 20 b "a started b started " 1 "$F a 30 20" "$F b 0 20"
 case_ second-sat 10 b "a started b started " 1 "$F a 30 20" "$F b 0 10"
 # The first fails at once: the second starts without waiting for the delay.
 case_ first-fails 20 b "a started b started " 30 "$F a 0 1" "$F b 0 20"
-# Both fail: the status of the last one, which the checker reports as a failed solver.
-case_ both-fail 3 "" "a started b started " 0 "$F a 0 2" "$F b 0 3"
+# Both fail: the first fails at once, the second starts immediately and also fails;
+# the status is that of the last one to fail, which the checker reports as a failed solver.
+case_ both-fail 3 "" "a started b started " 30 "$F a 0 2" "$F b 0 3"
 # One configuration only.
 case_ single 20 a "a started " 0 "$F a 0 20"
 # The first answers after the second has started: the first still wins.
