@@ -225,7 +225,8 @@ static bool ascii16_neon(const uint8_t *p, size_t n) {
   size_t lim = n & ~(size_t)15;
   for (; i < lim; i += 16) {
     uint8x16_t v = vld1q_u8(p + i);
-    if (vmaxvq_u8(v) >= 0x80) return false;
+    uint64x2_t u = vreinterpretq_u64_u8(v);
+    if (((vgetq_lane_u64(u, 0) | vgetq_lane_u64(u, 1)) & 0x8080808080808080ULL) != 0) return false;
   }
   for (; i < n; i++) {
     if (p[i] >= 0x80) return false;
