@@ -232,7 +232,20 @@ jobs:
       - name: Install minimal runtime tools in clean Debian 13 container
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends python3 perl clang cadical z3
+          apt-get install -y --no-install-recommends python3 perl clang z3 curl ca-certificates g++ make
+
+      - name: Build CaDiCaL rel-3.1.1 in Debian 13 container (SHA-256 verified)
+        env:
+          CADICAL_COMMIT: 601d873c26b9061c6f35a5a39d59a18ed175010e
+          CADICAL_SHA256: 95fbc5c59a87914504135a99d6268381d5738df3a1688d7a651450d33d581325
+        run: |
+          mkdir -p "$RUNNER_TEMP/cadical"
+          curl -fsSL "https://github.com/arminbiere/cadical/archive/${CADICAL_COMMIT}.tar.gz" -o "$RUNNER_TEMP/cadical.tar.gz"
+          printf '%s  %s\n' "$CADICAL_SHA256" "$RUNNER_TEMP/cadical.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP/cadical" --strip-components=1 -xzf "$RUNNER_TEMP/cadical.tar.gz"
+          (cd "$RUNNER_TEMP/cadical" && ./configure && make -j"$(nproc)")
+          echo "$RUNNER_TEMP/cadical/build" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cadical/build/cadical" --version
 
       - name: Verify unpacked release tarball on Debian 13
         env:

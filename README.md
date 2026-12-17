@@ -22,8 +22,8 @@ Unlike hand-written SMT-LIB models that can drift from shipped C code, PulseEqui
 Download the tarball for your platform from [GitHub Releases](https://github.com/t-k/pulse-equiv/releases) (`linux-x86_64` or `macos-arm64`), verify `SHA256SUMS`, and extract. Each archive bundles `bin/pequiv`, `bin/pair-checker`, `bin/span-checker` (with a bundled LGPL-3.0 `lib/libgmp.*` shared library), `scripts/`, and `tools/` so both SMT checking and solver-free LRAT proof bundle replay work out of the box:
 
 ```sh
-tar -xzf pulse-equiv-v0.6.4-macos-arm64.tar.gz
-./pulse-equiv-v0.6.4-macos-arm64/bin/pequiv --version
+tar -xzf pulse-equiv-v0.6.5-macos-arm64.tar.gz
+./pulse-equiv-v0.6.5-macos-arm64/bin/pequiv --version
 ```
 
 ### Build from Source

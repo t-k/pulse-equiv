@@ -3,7 +3,7 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.6.4] - 2026-12-17
+## [0.6.5] - 2026-12-17
 
 ### Fixed
 - **Linux release tarball glibc portability (`<= GLIBC_2.39`)**: `.github/workflows/release.yml` now builds `linux-x86_64` releases on `ubuntu-24.04` (glibc 2.39) instead of `ubuntu-latest` (Ubuntu 26.04 / glibc 2.42), asserts `readelf --version-info` requires `<= GLIBC_2.39` across `pequiv`, `pair-checker`, `span-checker`, and bundled `libgmp.so`, verifies both checkers resolve bundled `lib/libgmp.so`, and re-verifies the unpacked tarball inside a clean `debian:13-slim` (glibc 2.41) container before publishing.
