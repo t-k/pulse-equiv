@@ -3,6 +3,12 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] - 2026-12-17
+
+### Added
+- **Pointer parameter `nofree` attribute support**: accepts the `nofree` parameter attribute emitted by `rustc --emit=llvm-ir` (for both read-only input pointers and writable output pointers) on both SMT and F\* checked paths, while refusing `nofree` on non-pointer parameters (`i32`/`i64`/`double`, etc.). Sound because the accepted IR subset has no deallocation instructions or external calls.
+- **Trailing `!guid !N` function metadata support**: accepts ThinLTO `!guid !<digits>` metadata attachments placed after all function attributes immediately before `{` on `define` headers, while refusing misplaced attributes after `!guid !N`, malformed metadata nodes, and `!guid` inside attribute groups.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added
