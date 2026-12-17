@@ -1,0 +1,11 @@
+# ARM64 NEON @llvm.aarch64.neon.{sdot,udot}.* dot-product lowering matrix (test/dot.py).
+# OP:       sdot, udot
+# WIDTH:    v4i32_v16i8 (128-bit, 4 lanes), v2i32_v8i8 (64-bit, 2 lanes)
+# ARG_KIND: all_param, zero_acc, same_ab, const_b, poison_acc, poison_a, poison_b
+# NOUNDEF:  none, acc, a, b, all
+# PATH:     smt, checked
+OP:       sdot, udot
+WIDTH:    v4i32_v16i8, v2i32_v8i8
+ARG_KIND: all_param, zero_acc, same_ab, const_b, poison_acc, poison_a, poison_b
+NOUNDEF:  none, acc, a, b, all
+PATH:     smt, checked

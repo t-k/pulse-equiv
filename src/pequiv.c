@@ -271,6 +271,7 @@ typedef enum {
   OP_PTESTZ,  /* call i32 @llvm.x86.avx.ptestz.256(<4 x i64>, <4 x i64>) (lowered before emit) */
   OP_PTERNLOG, /* call <L x iW> @llvm.x86.avx512.pternlog.{d,q}.{128,256,512} (lowered before emit) */
   OP_ADDP, /* call <L x iW> @llvm.aarch64.neon.addp.vLiW(<L x iW>, <L x iW>) (lowered before emit) */
+  OP_DOT,  /* call <L x i32> @llvm.aarch64.neon.{sdot,udot}.vLi32.v4Li8 (lowered before emit) */
   OP_MEMSET,  /* call void @llvm.memset.p0.{i64,i32}(ptr, i8, len, i1 false) (lowered before emit) */
   OP_BR,
   OP_CONDBR,
@@ -300,6 +301,7 @@ typedef struct {
   uint32_t vec_lane; /* constant lane index for OP_INSERTELEMENT / uniform mask index for OP_SHUFFLEVECTOR */
   uint32_t *shuf_mask; /* non-uniform constant mask (length ty.lanes) for OP_SHUFFLEVECTOR, or NULL if uniform */
   uint8_t pternlog_imm; /* 8-bit truth table immediate for OP_PTERNLOG */
+  bool dot_signed;   /* true for sdot, false for udot (OP_DOT) */
   bool a_poison;     /* OP_INSERTELEMENT base or OP_SHUFFLEVECTOR v1 is poison/undef */
   bool b_poison;     /* OP_SHUFFLEVECTOR v2 is poison/undef */
   const char *global_name; /* @name for constant global array GEP or direct load (lowered before emit) */
@@ -1724,6 +1726,65 @@ static bool parse_intrinsic_addp(cur_t *cur, ins_t *ins, const char *callee) {
   return true;
 }
 
+static bool parse_intrinsic_dot(cur_t *cur, ins_t *ins, const char *callee) {
+  static const struct {
+    const char *name;
+    uint32_t out_lanes;
+    bool is_signed;
+  } table[] = {
+      {"@llvm.aarch64.neon.sdot.v4i32.v16i8", 4, true},
+      {"@llvm.aarch64.neon.udot.v4i32.v16i8", 4, false},
+      {"@llvm.aarch64.neon.sdot.v2i32.v8i8", 2, true},
+      {"@llvm.aarch64.neon.udot.v2i32.v8i8", 2, false},
+  };
+  ty_t acc_ty = {0};
+  ty_t in_ty = {0};
+  bool is_signed = false;
+  bool matched = false;
+  for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+    if (strcmp(callee, table[i].name) == 0) {
+      acc_ty = (ty_t){TY_VEC, table[i].out_lanes, 32, false};
+      in_ty = (ty_t){TY_VEC, table[i].out_lanes * 4u, 8, false};
+      is_signed = table[i].is_signed;
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    return false;
+  }
+  if (!ty_eq(ins->ty, acc_ty)) {
+    unsupported(cur->line, "call to '%s' must return %s", callee, ty_name(acc_ty));
+  }
+  check_call_range(cur, ins, callee);
+  expect(cur, "(");
+  for (int k = 0; k < 3; k++) {
+    if (k > 0) {
+      expect(cur, ",");
+    }
+    ty_t want_ty = k == 0 ? acc_ty : in_ty;
+    if (!ty_eq(parse_type(cur), want_ty)) {
+      unsupported(cur->line, "argument %d of '%s' must have type %s", k, callee, ty_name(want_ty));
+    }
+    while (accept(cur, "noundef")) {
+      ins->arg_noundef[k] = true;
+    }
+    opnd_t arg = parse_operand(cur, want_ty);
+    if (k == 0) {
+      ins->a = arg;
+    } else if (k == 1) {
+      ins->b = arg;
+    } else {
+      ins->c = arg;
+    }
+  }
+  expect(cur, ")");
+  ins->src_ty = in_ty;
+  ins->dot_signed = is_signed;
+  ins->op = OP_DOT;
+  return true;
+}
+
 static opnd_t parse_vec_or_poison(cur_t *cur, ty_t ty, bool *is_poison) {
   if (accept(cur, "poison") || accept(cur, "undef")) {
     *is_poison = true;
@@ -1874,7 +1935,7 @@ static void parse_call(cur_t *cur, ins_t *ins) {
       parse_intrinsic_fsh(cur, ins, callee) || parse_intrinsic_cmp3(cur, ins, callee) ||
       parse_intrinsic_crc(cur, ins, callee) || parse_intrinsic_tbl(cur, ins, callee) ||
       parse_intrinsic_ptestz(cur, ins, callee) || parse_intrinsic_pternlog(cur, ins, callee) ||
-      parse_intrinsic_addp(cur, ins, callee)) {
+      parse_intrinsic_addp(cur, ins, callee) || parse_intrinsic_dot(cur, ins, callee)) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
@@ -2351,6 +2412,7 @@ static void lower_ovf(fn_t *fn);
 static void lower_ptestz(fn_t *fn);
 static void lower_pternlog(fn_t *fn);
 static void lower_addp(fn_t *fn);
+static void lower_dot(fn_t *fn);
 static void lower_vec_ops(fn_t *fn);
 static void lower_const_globals(fn_t *fn);
 static void lower_memset(fn_t *fn);
@@ -2823,6 +2885,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   lower_ptestz(fn);
   lower_pternlog(fn);
   lower_addp(fn);
+  lower_dot(fn);
   lower_vec_ops(fn);
   lower_const_globals(fn);
   lower_memset(fn);
@@ -3514,6 +3577,198 @@ static void lower_addp(fn_t *fn) {
       push_lowered(out, &out_count, &ev);
       push_lowered(out, &out_count, &od);
       push_lowered(out, &out_count, &ad);
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
+static void lower_dot(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_DOT) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op != OP_DOT) {
+        push_lowered(out, &out_count, src);
+        continue;
+      }
+      int id = seq++;
+      ty_t acc_ty = src->ty;      /* <L x i32> */
+      ty_t in_ty = src->src_ty;   /* <4L x i8> */
+      uint32_t lanes = acc_ty.lanes;
+      ty_t v8_ty = {TY_VEC, lanes, 8, false};
+      op_t ext_op = src->dot_signed ? OP_SEXT : OP_ZEXT;
+
+      opnd_t acc = src->a;
+      opnd_t a_in = src->b;
+      opnd_t b_in = src->c;
+      if (src->arg_noundef[0]) {
+        const char *nd_reg = fmt_text("%%!dot_nd0_%d", id);
+        ins_t ni = {0};
+        ni.line = src->line;
+        ni.op = OP_XOR;
+        ni.dst = nd_reg;
+        ni.ty = acc_ty;
+        ni.a = acc;
+        ni.b = make_vec_splat_opnd(acc_ty, 0);
+        ni.arg_noundef[0] = true;
+        push_lowered(out, &out_count, &ni);
+        acc = make_reg_opnd(nd_reg);
+      }
+      if (src->arg_noundef[1]) {
+        const char *nd_reg = fmt_text("%%!dot_nd1_%d", id);
+        ins_t ni = {0};
+        ni.line = src->line;
+        ni.op = OP_XOR;
+        ni.dst = nd_reg;
+        ni.ty = in_ty;
+        ni.a = a_in;
+        ni.b = make_vec_splat_opnd(in_ty, 0);
+        ni.arg_noundef[0] = true;
+        push_lowered(out, &out_count, &ni);
+        a_in = make_reg_opnd(nd_reg);
+      }
+      if (src->arg_noundef[2]) {
+        const char *nd_reg = fmt_text("%%!dot_nd2_%d", id);
+        ins_t ni = {0};
+        ni.line = src->line;
+        ni.op = OP_XOR;
+        ni.dst = nd_reg;
+        ni.ty = in_ty;
+        ni.a = b_in;
+        ni.b = make_vec_splat_opnd(in_ty, 0);
+        ni.arg_noundef[0] = true;
+        push_lowered(out, &out_count, &ni);
+        b_in = make_reg_opnd(nd_reg);
+      }
+
+      /* Little-endian bitcast <4L x i8> -> <L x i32> groups bytes 4k..4k+3 into lane k
+         and keeps poison lane-independent across output lanes. */
+      const char *aw_reg = fmt_text("%%!dot_aw_%d", id);
+      const char *bw_reg = fmt_text("%%!dot_bw_%d", id);
+      ins_t bca = {0};
+      bca.line = src->line;
+      bca.op = OP_BITCAST;
+      bca.dst = aw_reg;
+      bca.src_ty = in_ty;
+      bca.ty = acc_ty;
+      bca.a = a_in;
+      push_lowered(out, &out_count, &bca);
+      ins_t bcb = {0};
+      bcb.line = src->line;
+      bcb.op = OP_BITCAST;
+      bcb.dst = bw_reg;
+      bcb.src_ty = in_ty;
+      bcb.ty = acc_ty;
+      bcb.a = b_in;
+      push_lowered(out, &out_count, &bcb);
+
+      opnd_t cur_acc = acc;
+      for (uint32_t j = 0; j < 4; j++) {
+        const char *as_src = aw_reg;
+        const char *bs_src = bw_reg;
+        if (j > 0) {
+          const char *ash_reg = fmt_text("%%!dot_ash_%d_%u", id, j);
+          const char *bsh_reg = fmt_text("%%!dot_bsh_%d_%u", id, j);
+          opnd_t sh_amt = make_vec_splat_opnd(acc_ty, (u128)(8u * j));
+          ins_t ash = {0};
+          ash.line = src->line;
+          ash.op = OP_LSHR;
+          ash.dst = ash_reg;
+          ash.ty = acc_ty;
+          ash.a = make_reg_opnd(aw_reg);
+          ash.b = sh_amt;
+          push_lowered(out, &out_count, &ash);
+          ins_t bsh = {0};
+          bsh.line = src->line;
+          bsh.op = OP_LSHR;
+          bsh.dst = bsh_reg;
+          bsh.ty = acc_ty;
+          bsh.a = make_reg_opnd(bw_reg);
+          bsh.b = sh_amt;
+          push_lowered(out, &out_count, &bsh);
+          as_src = ash_reg;
+          bs_src = bsh_reg;
+        }
+        const char *a8_reg = fmt_text("%%!dot_a8_%d_%u", id, j);
+        const char *b8_reg = fmt_text("%%!dot_b8_%d_%u", id, j);
+        ins_t ta = {0};
+        ta.line = src->line;
+        ta.op = OP_TRUNC;
+        ta.dst = a8_reg;
+        ta.src_ty = acc_ty;
+        ta.ty = v8_ty;
+        ta.a = make_reg_opnd(as_src);
+        push_lowered(out, &out_count, &ta);
+        ins_t tb = {0};
+        tb.line = src->line;
+        tb.op = OP_TRUNC;
+        tb.dst = b8_reg;
+        tb.src_ty = acc_ty;
+        tb.ty = v8_ty;
+        tb.a = make_reg_opnd(bs_src);
+        push_lowered(out, &out_count, &tb);
+
+        const char *a32_reg = fmt_text("%%!dot_a32_%d_%u", id, j);
+        const char *b32_reg = fmt_text("%%!dot_b32_%d_%u", id, j);
+        ins_t ea = {0};
+        ea.line = src->line;
+        ea.op = ext_op;
+        ea.dst = a32_reg;
+        ea.src_ty = v8_ty;
+        ea.ty = acc_ty;
+        ea.a = make_reg_opnd(a8_reg);
+        push_lowered(out, &out_count, &ea);
+        ins_t eb = {0};
+        eb.line = src->line;
+        eb.op = ext_op;
+        eb.dst = b32_reg;
+        eb.src_ty = v8_ty;
+        eb.ty = acc_ty;
+        eb.a = make_reg_opnd(b8_reg);
+        push_lowered(out, &out_count, &eb);
+
+        const char *p32_reg = fmt_text("%%!dot_p32_%d_%u", id, j);
+        ins_t pm = {0};
+        pm.line = src->line;
+        pm.op = OP_MUL;
+        pm.dst = p32_reg;
+        pm.ty = acc_ty;
+        pm.a = make_reg_opnd(a32_reg);
+        pm.b = make_reg_opnd(b32_reg);
+        push_lowered(out, &out_count, &pm);
+
+        const char *sum_reg = (j == 3) ? src->dst : fmt_text("%%!dot_sum_%d_%u", id, j);
+        ins_t ad = {0};
+        ad.line = src->line;
+        ad.op = OP_ADD;
+        ad.dst = sum_reg;
+        ad.ty = acc_ty;
+        ad.a = cur_acc;
+        ad.b = make_reg_opnd(p32_reg);
+        if (j == 3) {
+          ad.result_noundef = src->result_noundef;
+        }
+        push_lowered(out, &out_count, &ad);
+        cur_acc = make_reg_opnd(sum_reg);
+      }
     }
     fn->blocks[b].first = new_first;
     fn->blocks[b].count = out_count - new_first;

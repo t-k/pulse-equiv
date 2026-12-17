@@ -126,7 +126,7 @@ PulseEquiv refuses unmodelled constructs rather than silently dropping semantics
 - **Types**: `i1`..`i128`, IEEE 754 `double` (little-endian, unpadded), fixed integer vectors up to 64 lanes, `ptr`.
 - **Scalar & Vector Ops**: `add sub mul and or xor shl lshr ashr`, `udiv sdiv urem srem` (with zero-divisor and `INT_MIN / -1` UB), `icmp`, `fcmp` (all 16 IEEE 754 predicates; fast-math flags refused), `zext sext trunc bitcast`, `insertelement` (constant lane / splat idioms up to 128 bits), `extractelement` (constant lane up to 128 bits), `shufflevector` (uniform splat and non-uniform constant masks up to 128 bits, including `<16 x i8>` NEON `vzip1q`/`vzip2q` lowering via `tbl1`/`tbl2`), `select`, `phi`, `freeze`, `br`, `switch`, `ret`.
 - **Memory & Objects**: `load`, `getelementptr` (constant and variable indices with `inbounds`/`nusw`/`nuw`, plus `private`/`internal` `constant [N x i8]` lookup tables up to 256 bytes), entry-block `alloca` up to 1024 bytes, `store`, `llvm.memset.p0.{i64,i32}` (non-volatile constant length), `llvm.lifetime.{start,end}` (checked path), and writable output buffers (`--out-param`/`--out-bytes`/`--out-init`).
-- **Intrinsics**: `llvm.cttz`, `llvm.{umax,umin,smax,smin}`, `llvm.{uadd,usub,sadd,ssub}.sat`, `llvm.vector.reduce.*`, `llvm.{bswap,ctpop,abs,fshl,fshr,ucmp,scmp}`, `llvm.{u,s}{add,sub,mul}.with.overflow` + `extractvalue`, ARMv8/x86 CRC32/CRC32C, NEON `tbl1`..`tbl4` and `addp.{v8i8,v16i8,v4i16,v8i16,v2i32,v4i32,v2i64}`, AVX2 `llvm.x86.avx.ptestz.256`, and AVX-512 `llvm.x86.avx512.pternlog.{d,q}.{128,256,512}`.
+- **Intrinsics**: `llvm.cttz`, `llvm.{umax,umin,smax,smin}`, `llvm.{uadd,usub,sadd,ssub}.sat`, `llvm.vector.reduce.*`, `llvm.{bswap,ctpop,abs,fshl,fshr,ucmp,scmp}`, `llvm.{u,s}{add,sub,mul}.with.overflow` + `extractvalue`, ARMv8/x86 CRC32/CRC32C, NEON `tbl1`..`tbl4`, `addp.{v8i8,v16i8,v4i16,v8i16,v2i32,v4i32,v2i64}`, and ARMv8.2-A `{sdot,udot}.{v4i32.v16i8,v2i32.v8i8}`, AVX2 `llvm.x86.avx.ptestz.256`, and AVX-512 `llvm.x86.avx512.pternlog.{d,q}.{128,256,512}`.
 - **UB, Poison & Attributes**: tracks `nuw`, `nsw`, `exact`, `disjoint`, `nneg`, `samesign`, `range(...)`, `noundef` (`PEquiv.IR.INoundef`), refuses unmodelled `!tbaa` metadata (compile C with `-fno-strict-aliasing`; `scripts/emit-*.sh` do this automatically), and validates function/parameter/call-site attributes (`src/attributes.h`) including `memory(...)`, `readonly`, `readnone`, `nofree` (pointer parameters), `returned` (accepted only when every `ret` directly returns that parameter), `writeonly`, `initializes(...)`, and trailing `!guid !N` function metadata.
 
 ## Architecture & Trusted Computing Base (TCB)
@@ -141,7 +141,7 @@ PulseEquiv refuses unmodelled constructs rather than silently dropping semantics
 ```sh
 make test             # Core translator, attributes, report, explain, oracle, suite, compare, span-scaffold
 make test-asan        # Core + attributes under ASan + UBSan
-make test-checked     # Full Checked + Span + TCB gate (f64, outbuf, ovf, fuel, readnone, returned, nofree, pternlog, shufflevector, addp, span-synth, tcb, compare, suite)
+make test-checked     # Full Checked + Span + TCB gate (f64, outbuf, ovf, fuel, readnone, returned, nofree, pternlog, shufflevector, addp, dot, span-synth, tcb, compare, suite)
 make test-f64         # IEEE 754 binary64 & fcmp (SMT + checked)
 make test-outbuf      # Writable output buffers: poison / zero / symbolic (checked)
 make test-ovf         # llvm.{u,s}{add,sub,mul}.with.overflow + extractvalue (SMT + checked)
@@ -152,6 +152,7 @@ make test-param-nofree      # Parameter `nofree` attribute & trailing `!guid !N`
 make test-pternlog          # AVX-512 pternlog.{d,q}.{128,256,512} lowering & 256-imm8 verification (SMT + checked)
 make test-shufflevector     # Non-uniform constant-mask shufflevector lowering & NEON hex encode (SMT + checked)
 make test-addp              # ARM64 NEON @llvm.aarch64.neon.addp.* (vpaddq_u8 / simdjson to_bitmask, SMT + checked)
+make test-dot               # ARMv8.2-A NEON @llvm.aarch64.neon.{sdot,udot}.* (vdotq_s32 / llama.cpp Q8_0, SMT + checked)
 make test-span-synth  # Automatic 1-cut and 16-byte NEON SIMD 2-cut Span certificate synthesis
 make test-tcb         # TCB soundness hygiene + F* NBE fstar/tokens round-trip audit
 make test-oracle      # Independent llvm-as + native clang cross-check across test/cases.tsv
