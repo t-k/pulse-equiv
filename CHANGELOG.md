@@ -3,6 +3,14 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.2] - 2026-12-17
+
+### Changed
+- **16-bit widening multiply narrowing & canonical operand ordering (`lower_dot` + `lower_narrow_mul`)**: narrows `OP_DOT` (`@llvm.aarch64.neon.{sdot,udot}.*`) and general widening 8-bit multiplies (`mul [nsw] iN (sext i8 -> iN), (sext i8 -> iN)` when `!nuw`, and `mul [nsw][nuw] iN (zext [nneg] i8 -> iN), (zext [nneg] i8 -> iN)` for `N > 16`) to bit-exact `i16` multiplies followed by `sext`/`zext`, and canonically orders commutative `OP_MUL` operands by input-buffer offset. Eliminates 60s SAT bit-blasting timeouts when proving Clang `-O2` scalar C loops (`mul nsw i32 %b, %a`) against ARM64 NEON `vdot_s32` / `vdotq_s32` (`dot4`: 1.1s checked, `dot8`: 12.2s checked, `dot16`: 51.6s checked) without changing the F\* TCB.
+
+### Fixed
+- **Deterministic `solver-portfolio.sh` `both-fail` test**: uses `delay=30` so the second solver starts strictly after the first fails, eliminating a scheduling race between concurrent zero-delay failing solvers.
+
 ## [0.9.1] - 2026-12-17
 
 ### Fixed
