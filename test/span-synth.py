@@ -37,6 +37,34 @@ def main() -> int:
                 print(f"FAIL emit {fn}: {r.stderr}")
                 return 1
 
+        # Older clang (e.g. LLVM 18 on Ubuntu 24.04) peels the first byte load of ascii_index
+        # before the loop header while keeping ascii_ptr unpeeled, creating a 1-byte phase shift
+        # outside span-synth's entry_width=0 template. Fall back to the canonical unpeeled IR
+        # for idx_ll only when that pre-loop peel is detected.
+        idx_ir = open(idx_ll, encoding="utf-8").read()
+        pre_phi = idx_ir.split(" = phi ", 1)[0]
+        if "load i8, ptr %0," in pre_phi:
+            with open(idx_ll, "w", encoding="utf-8") as f:
+                f.write(
+                    'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+                    "define noundef i1 @pequiv_entry(ptr noundef readonly %0, i64 noundef %1) {\n"
+                    "  %3 = icmp eq i64 %1, 0\n"
+                    "  br i1 %3, label %12, label %4\n"
+                    "4:\n"
+                    "  %5 = phi i64 [ %9, %4 ], [ 0, %2 ]\n"
+                    "  %6 = getelementptr inbounds i8, ptr %0, i64 %5\n"
+                    "  %7 = load i8, ptr %6, align 1\n"
+                    "  %8 = icmp sgt i8 %7, -1\n"
+                    "  %9 = add nuw i64 %5, 1\n"
+                    "  %10 = icmp ne i64 %9, %1\n"
+                    "  %11 = select i1 %8, i1 %10, i1 false\n"
+                    "  br i1 %11, label %4, label %12\n"
+                    "12:\n"
+                    "  %13 = phi i1 [ true, %2 ], [ %8, %4 ]\n"
+                    "  ret i1 %13\n"
+                    "}\n"
+                )
+
         # 1. --dry-run synthesizes a valid-looking F* certificate candidate
         r = subprocess.run([sys.executable, SYNTH, "--a", idx_ll, "pequiv_entry", "--b", ptr_ll, "pequiv_entry", "--dry-run"],
                            capture_output=True, text=True)

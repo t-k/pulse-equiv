@@ -15,7 +15,7 @@ concurrency:
 jobs:
   c-and-python:
     name: C / Python / SMT / Oracle / Fuzz
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -45,7 +45,7 @@ jobs:
 
   checked-and-span:
     name: F* / Checked / Span / TCB
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - name: Checkout

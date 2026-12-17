@@ -212,30 +212,79 @@ echo "$rep"
 printf '%s\n' "$rep" | grep -q "verdict: Equal (replayed)"
 echo "PASS Bundle prove-pair + solver-free replay-pair (assoc_lhs vs assoc_rhs, non-empty LRAT)"
 
-# 7. Real Span verification (automatic synthesis + F*-extracted span-checker)
-cat > "$smoke/span.c" <<'EOF'
+# 7. Real Span verification (automatic 2-cut 16-byte SIMD synthesis + F*-extracted span-checker)
+if [ "$(uname -m)" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then
+  simd_fn="ascii16_neon"
+  cat > "$smoke/span.c" <<'EOF'
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-static bool ascii_index(const uint8_t *s, size_t n) {
-  for (size_t i = 0; i < n; i++) {
-    if (s[i] & 0x80) return false;
+#include <arm_neon.h>
+static bool ascii16_neon(const uint8_t *p, size_t n) {
+  size_t i = 0;
+  size_t lim = n & ~(size_t)15;
+  for (; i < lim; i += 16) {
+    uint8x16_t v = vld1q_u8(p + i);
+    if (vmaxvq_u8(v) >= 0x80) return false;
+  }
+  for (; i < n; i++) {
+    if (p[i] >= 0x80) return false;
   }
   return true;
 }
-static bool ascii_ptr(const uint8_t *s, size_t n) {
-  const uint8_t *e = s + n;
-  for (const uint8_t *p = s; p != e; p++) {
-    if (*p & 0x80) return false;
+static bool ascii16_scalar(const uint8_t *p, size_t n) {
+  size_t i = 0;
+  size_t lim = n & ~(size_t)15;
+  for (; i < lim; i += 16) {
+    uint8_t acc = 0;
+    for (size_t k = 0; k < 16; k++) acc |= p[i + k];
+    if (acc >= 0x80) return false;
+  }
+  for (; i < n; i++) {
+    if (p[i] >= 0x80) return false;
   }
   return true;
 }
 EOF
-"$pkg_dir/scripts/emit-span-ir.sh" --source "$smoke/span.c" --fn ascii_index --target "$target_triple" -o "$smoke/idx.ll"
-"$pkg_dir/scripts/emit-span-ir.sh" --source "$smoke/span.c" --fn ascii_ptr --target "$target_triple" -o "$smoke/ptr.ll"
+else
+  simd_fn="ascii16_sse2"
+  cat > "$smoke/span.c" <<'EOF'
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <emmintrin.h>
+static bool ascii16_sse2(const uint8_t *p, size_t n) {
+  size_t i = 0;
+  size_t lim = n & ~(size_t)15;
+  for (; i < lim; i += 16) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+    if (_mm_movemask_epi8(v) != 0) return false;
+  }
+  for (; i < n; i++) {
+    if (p[i] >= 0x80) return false;
+  }
+  return true;
+}
+static bool ascii16_scalar(const uint8_t *p, size_t n) {
+  size_t i = 0;
+  size_t lim = n & ~(size_t)15;
+  for (; i < lim; i += 16) {
+    uint8_t acc = 0;
+    for (size_t k = 0; k < 16; k++) acc |= p[i + k];
+    if (acc >= 0x80) return false;
+  }
+  for (; i < n; i++) {
+    if (p[i] >= 0x80) return false;
+  }
+  return true;
+}
+EOF
+fi
+"$pkg_dir/scripts/emit-span-ir.sh" --source "$smoke/span.c" --fn "$simd_fn" --target "$target_triple" -o "$smoke/simd.ll"
+"$pkg_dir/scripts/emit-span-ir.sh" --source "$smoke/span.c" --fn ascii16_scalar --target "$target_triple" -o "$smoke/scal.ll"
 span_out="$(python3 "$pkg_dir/tools/span-synth.py" \
-  --a "$smoke/idx.ll" pequiv_entry --b "$smoke/ptr.ll" pequiv_entry \
+  --a "$smoke/simd.ll" pequiv_entry --b "$smoke/scal.ll" pequiv_entry \
   --out "$smoke/verified.cert.fst")"
 echo "$span_out"
 printf '%s\n' "$span_out" | grep -q "verdict: Equal (checked, every length)"
-echo "PASS Span synthesis + verification (ascii_index vs ascii_ptr)"
+echo "PASS Span synthesis + verification ($simd_fn vs ascii16_scalar)"
