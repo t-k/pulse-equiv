@@ -2253,6 +2253,12 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       }
       if (known) {
         cur->pos++;
+      } else if (accept(cur, "nofree")) {
+        /* The accepted IR subset has no deallocation or external calls, so a pointer parameter
+           can never be freed by any accepted function body. */
+        if (arg->ty.kind != TY_PTR) {
+          unsupported(cur->line, "nofree parameter attribute is only supported on pointer parameters");
+        }
       } else if (accept(cur, "readonly")) {
         p_readonly = true;
         if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param) {

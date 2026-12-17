@@ -211,12 +211,25 @@ static void parse_attr_item(cur_t *cur, bool *forbids_argmem_read, bool *forbids
 }
 
 static void parse_fn_trailing_attrs(cur_t *cur, fn_t *fn) {
-  while (cur->pos < cur->count && strcmp(peek(cur), "{") != 0) {
+  while (cur->pos < cur->count && strcmp(peek(cur), "{") != 0 && peek(cur)[0] != '!') {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
       record_attr_group_ref(fn, id, cur->line, false, false);
     } else {
       parse_attr_item(cur, &fn->forbids_argmem_read, &fn->forbids_argmem_write, fn->out_bytes > 0, false);
+    }
+  }
+  /* Function metadata attachments (LLVM grammar: after all attributes, right before '{').
+     Like instruction trailers (!dbg/!prof/!llvm.loop), only the attachment syntax (!guid !<digits>)
+     is validated here because top-level metadata definitions are skipped; valid LLVM IR is assumed. */
+  while (cur->pos < cur->count && strcmp(peek(cur), "{") != 0) {
+    if (accept(cur, "!guid")) {
+      const char *node = next_tok(cur);
+      if (node[0] != '!' || !all_digits(node + 1)) {
+        unsupported(cur->line, "expected a metadata node after !guid but found '%s'", node);
+      }
+    } else {
+      unsupported(cur->line, "unsupported function attribute '%s'", peek(cur));
     }
   }
   if (!accept(cur, "{")) {

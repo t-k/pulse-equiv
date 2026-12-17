@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-checked test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-shufflevector test-addp test-span-synth test-tcb clean
+.PHONY: all test test-asan test-checked test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -31,6 +31,7 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/memset.py
 	PEQUIV=build/pequiv python3 test/pointer-readnone.py
 	PEQUIV=build/pequiv python3 test/param-returned.py
+	PEQUIV=build/pequiv python3 test/param-nofree.py
 	PEQUIV=build/pequiv python3 test/pternlog.py
 	PEQUIV=build/pequiv python3 test/shufflevector.py
 	PEQUIV=build/pequiv python3 test/addp.py
@@ -48,6 +49,7 @@ test-asan: build/pequiv-asan
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/memset.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/pointer-readnone.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/param-returned.py
+	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/param-nofree.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/pternlog.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/shufflevector.py
 	PEQUIV=build/pequiv-asan ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 python3 test/addp.py
@@ -99,6 +101,9 @@ test-pointer-readnone: build/pequiv build/pair-checker
 test-param-returned: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/param-returned.py
 
+test-param-nofree: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/param-nofree.py
+
 test-pternlog: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/pternlog.py
 
@@ -116,7 +121,7 @@ test-tcb: build/pequiv build/pair-checker build/span-checker
 	FSTAR="$(FSTAR)" python3 tools/tcb-audit.py
 
 # Full Checked + Span + TCB verification gate (requires F*-extracted pair-checker, span-checker, and cadical).
-test-checked: build/pequiv build/pair-checker build/span-checker test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-shufflevector test-addp test-span-synth test-tcb
+test-checked: build/pequiv build/pair-checker build/span-checker test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-span-synth test-tcb
 	PEQUIV=build/pequiv python3 test/compare.py
 	PEQUIV=build/pequiv python3 test/suite.py
 

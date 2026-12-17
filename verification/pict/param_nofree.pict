@@ -1,0 +1,14 @@
+# Parameter-level nofree attribute and trailing !guid function metadata matrix (test/param-nofree.py).
+# PARAM_KIND: pointer/scalar parameter shape and nofree presence.
+# ATTR_ORDER: placement of nofree relative to other parameter attributes.
+# FN_META:    trailing metadata attachment on the define header.
+# PATH:       smt or checked.
+PARAM_KIND: in_ptr_readonly, in_ptr_readnone, out_ptr_writeonly, int_param, no_nofree
+ATTR_ORDER: before_other, after_other, alone
+FN_META:    none, guid_valid, guid_bad_node, unknown_meta
+PATH:       smt, checked
+
+IF [PARAM_KIND] = "out_ptr_writeonly" THEN [PATH] = "checked";
+IF [PARAM_KIND] = "no_nofree" THEN [ATTR_ORDER] = "alone";
+IF [PARAM_KIND] = "int_param" THEN [FN_META] = "none";
+IF [FN_META] IN {"guid_bad_node", "unknown_meta"} THEN [PARAM_KIND] = "in_ptr_readonly" AND [ATTR_ORDER] = "before_other";
