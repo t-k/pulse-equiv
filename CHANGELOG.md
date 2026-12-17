@@ -3,6 +3,17 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.3] - 2026-12-17
+
+### Fixed
+- **Linux release tarball glibc portability (`<= GLIBC_2.39`)**: `.github/workflows/release.yml` now builds `linux-x86_64` releases on `ubuntu-24.04` (glibc 2.39) instead of `ubuntu-latest` (Ubuntu 26.04 / glibc 2.42), asserts `readelf --version-info` requires `<= GLIBC_2.39` across `pequiv`, `pair-checker`, `span-checker`, and bundled `libgmp.so`, verifies both checkers resolve bundled `lib/libgmp.so`, and re-verifies the unpacked tarball inside a clean `debian:13-slim` (glibc 2.41) container before publishing.
+- **`pequiv-compare.py` exit code on launcher/verdict failure**: when the underlying checker emits 0 or multiple `verdict:` lines (for example, dynamic-loader failure on startup), `tools/pequiv-compare.py` now always exits with code `4` (`verdict: Error`) instead of forwarding the child exit code and colliding with `1` (`NotEqual (replayed)`).
+- **`pequiv-compare.py` output-buffer contract JSON recording**: `--out-param`, `--out-bytes`, and `--out-init` (defaulting to `"poison"`) are now validated before IR emission and recorded in the `contract` object of `--json` / `--report` output using the same schema as `tools/pequiv-suite.py`.
+- **Minimal Linux `sha256sum` fallback**: `scripts/emit-ir.sh`, `scripts/emit-fn-ir.sh`, and `scripts/emit-span-ir.sh` now fall back to `sha256sum` via stdin redirection when `shasum` is absent.
+
+### Changed
+- **CI and Release Checked/Span/TCB verification gates**: `.github/workflows/ci.yml` now runs a dedicated `F* / Checked / Span / TCB` job (`make test-checked`) alongside the fast `C / Python / SMT / Oracle / Fuzz` job, and `.github/workflows/release.yml` gates publication on `make test-checked` plus non-trivial unpacked tarball smoke tests (`test/smoke-release-tarball.sh`, covering SMT/Checked distinct pairs, counterexample replay, output-buffer contract JSON, non-empty LRAT bundle prove/replay, and 2-cut 16-byte SIMD Span verification).
+
 ## [0.6.2] - 2026-12-16
 
 ### Fixed
