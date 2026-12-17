@@ -237,6 +237,10 @@ def main(argv=None) -> int:
     timeout = 300
     nbytes = None
     fuel = 64
+    out_param = None
+    out_bytes = None
+    out_init = None
+    out_flags: list[str] = []
     translator_bin = resolve_exe(default_pequiv)
     report_safe_to_write = True
 
@@ -283,6 +287,18 @@ def main(argv=None) -> int:
                     report_safe_to_write = False
                     raise RuntimeError(f"--report path collides with input file: {inp}")
 
+        if args.out_param is not None or args.out_bytes is not None or args.out_init is not None:
+            if mode != "checked":
+                raise RuntimeError("--out-param/--out-bytes/--out-init are only supported in 'checked' mode")
+            if args.out_param is None or args.out_bytes is None:
+                raise RuntimeError("--out-param and --out-bytes must be given together")
+            out_param = int(args.out_param)
+            out_bytes = int(args.out_bytes)
+            out_init = args.out_init
+            out_flags = ["--out-param", str(out_param), "--out-bytes", str(out_bytes)]
+            if out_init is not None:
+                out_flags += ["--out-init", out_init]
+
         with tempfile.TemporaryDirectory(prefix="pequiv-compare-") as tmp:
             if using_header:
                 ir_a = os.path.join(tmp, "side_a.ll")
@@ -323,16 +339,6 @@ def main(argv=None) -> int:
                 side_a_meta = {"source": src_a, "function": fn_a, "ir_sha256": sha256_file(ir_a)}
                 side_b_meta = {"source": src_b, "function": fn_b, "ir_sha256": sha256_file(ir_b)}
 
-            out_flags: list[str] = []
-            if args.out_param is not None or args.out_bytes is not None or args.out_init is not None:
-                if mode != "checked":
-                    raise RuntimeError("--out-param/--out-bytes/--out-init are only supported in 'checked' mode")
-                if args.out_param is None or args.out_bytes is None:
-                    raise RuntimeError("--out-param and --out-bytes must be given together")
-                out_flags = ["--out-param", str(args.out_param), "--out-bytes", str(args.out_bytes)]
-                if args.out_init is not None:
-                    out_flags += ["--out-init", args.out_init]
-
             run_env = dict(env)
             if mode == "smt":
                 cmd = [
@@ -358,7 +364,7 @@ def main(argv=None) -> int:
             if parsed_verdict is None:
                 error_msg = f"checker emitted {vcount} verdict lines (rc={proc.returncode})"
                 verdict = "Error"
-                exit_code = proc.returncode if proc.returncode != 0 else 4
+                exit_code = 4
             elif not exit_code_matches_verdict(mode, parsed_verdict, proc.returncode):
                 error_msg = f"checker verdict {parsed_verdict!r} disagreed with exit code {proc.returncode}"
                 verdict = "Error"
@@ -429,6 +435,11 @@ def main(argv=None) -> int:
             "shared_input_buffer": True,
             "timeout_s": timeout,
             **({"fuel": fuel} if mode == "checked" else {}),
+            **(
+                {"out_param": out_param, "out_bytes": out_bytes, "out_init": out_init or "poison"}
+                if out_flags
+                else {}
+            ),
         },
         "side_a": side_a_meta,
         "side_b": side_b_meta,

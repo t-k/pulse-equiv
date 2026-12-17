@@ -30,10 +30,17 @@ done
 
 "$cc" -x c -std=c11 -target "$target" -O2 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize \
   -I"$(dirname "$source")" ${flags[@]+"${flags[@]}"} -S -emit-llvm -o "$out" "$source"
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum < "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 < "$1" | cut -d' ' -f1
+  fi
+}
 {
   echo "; pequiv provenance"
   echo "; compiler: $("$cc" --version | head -n 1)"
   echo "; target: $target"
-  echo "; source: $source sha256=$(shasum -a 256 "$source" | cut -d' ' -f1)"
+  echo "; source: $source sha256=$(sha256_file "$source")"
   echo "; flags: ${flags[*]+"${flags[*]}"}"
 } >> "$out"

@@ -33,10 +33,17 @@ case "$fn" in *[!A-Za-z0-9_]*) echo "emit-ir.sh: bad function name" >&2; exit 2 
 printf '#include <stdint.h>\n#include "%s"\nuint32_t pequiv_entry(const uint8_t *p) { return %s(p); }\n' "$(basename "$header")" "$fn" |
   "$cc" -x c -std=c11 -target "$target" -O2 -fno-strict-aliasing -fno-vectorize -fno-slp-vectorize \
     -I"$(dirname "$header")" ${flags[@]+"${flags[@]}"} -S -emit-llvm -o "$out" -
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum < "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 < "$1" | cut -d' ' -f1
+  fi
+}
 {
   echo "; pequiv provenance"
   echo "; compiler: $("$cc" --version | head -n 1)"
   echo "; target: $target"
-  echo "; header: $header sha256=$(shasum -a 256 "$header" | cut -d' ' -f1)"
+  echo "; header: $header sha256=$(sha256_file "$header")"
   echo "; function: $fn flags: ${flags[*]+"${flags[*]}"}"
 } >> "$out"

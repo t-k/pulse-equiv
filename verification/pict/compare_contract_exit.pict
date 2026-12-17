@@ -1,0 +1,11 @@
+# Compare CLI exit-code normalization and output-buffer contract JSON recording.
+# MODE:         checked, smt
+# OUT_CONTRACT: none, default_init (--out-param/--out-bytes only -> poison), poison, zero, symbolic
+# OUTCOME:      equal, diff, missing_verdict_rc1, missing_verdict_rc127, missing_verdict_rc0
+# OUTPUT:       json, report, text
+MODE:         checked, smt
+OUT_CONTRACT: none, default_init, poison, zero, symbolic
+OUTCOME:      equal, diff, missing_verdict_rc1, missing_verdict_rc127, missing_verdict_rc0
+OUTPUT:       json, report, text
+
+IF [MODE] = "smt" THEN [OUT_CONTRACT] = "none";

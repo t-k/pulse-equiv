@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   c-and-python:
-    runs-on: ubuntu-latest
+    name: C / Python / SMT / Oracle / Fuzz
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -41,3 +42,76 @@ jobs:
           make test-asan
           make test-oracle
           make FUZZ_CC="$RUNNER_TEMP/targeted-fuzzing/bin/tf-cc" test-fuzz-smoke
+
+  checked-and-span:
+    name: F* / Checked / Span / TCB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies (clang, llvm, gmp, build tools)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libgmp-dev pkg-config m4 unzip g++
+
+      - name: Build CaDiCaL rel-3.1.1 (SHA-256 verified)
+        env:
+          CADICAL_COMMIT: 601d873c26b9061c6f35a5a39d59a18ed175010e
+          CADICAL_SHA256: 95fbc5c59a87914504135a99d6268381d5738df3a1688d7a651450d33d581325
+        run: |
+          mkdir -p "$RUNNER_TEMP/cadical"
+          curl -fsSL "https://github.com/arminbiere/cadical/archive/${CADICAL_COMMIT}.tar.gz" -o "$RUNNER_TEMP/cadical.tar.gz"
+          printf '%s  %s\n' "$CADICAL_SHA256" "$RUNNER_TEMP/cadical.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP/cadical" --strip-components=1 -xzf "$RUNNER_TEMP/cadical.tar.gz"
+          (cd "$RUNNER_TEMP/cadical" && ./configure && make -j"$(nproc)")
+          echo "$RUNNER_TEMP/cadical/build" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cadical/build/cadical" --version
+
+      - name: Install Z3 5.4.1 and F* v2026.11.15 (SHA-256 verified)
+        env:
+          FSTAR_ASSET: fstar-v2026.11.15-Linux-x86_64.tar.gz
+          FSTAR_SHA256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
+          FSTAR_SRC_SHA256: b38590e3740b63000222c551de4836c7f4363ac45b53bff3b0c687a874b7743d
+          Z3_ASSET: z3-5.4.1-x64-glibc-2.39.zip
+          Z3_SHA256: b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85
+        run: |
+          mkdir -p "$RUNNER_TEMP/z3" "$RUNNER_TEMP/fstar" "$RUNNER_TEMP/fstar-src"
+          curl -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/${Z3_ASSET}" -o "$RUNNER_TEMP/z3.zip"
+          printf '%s  %s\n' "$Z3_SHA256" "$RUNNER_TEMP/z3.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/z3.zip" -d "$RUNNER_TEMP/z3"
+          z3_bin="$(dirname "$(find "$RUNNER_TEMP/z3" -type f -name z3 -perm -111 | head -n 1)")"
+          echo "$z3_bin" >> "$GITHUB_PATH"
+          "$z3_bin/z3" --version
+
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/v2026.11.15/${FSTAR_ASSET}" -o "$RUNNER_TEMP/fstar.tar.gz"
+          printf '%s  %s\n' "$FSTAR_SHA256" "$RUNNER_TEMP/fstar.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP/fstar" -xzf "$RUNNER_TEMP/fstar.tar.gz"
+          fstar_exe="$(find "$RUNNER_TEMP/fstar" -type f -name fstar.exe -perm -111 | head -n 1)"
+          echo "FSTAR_EXE=$fstar_exe" >> "$GITHUB_ENV"
+          "$fstar_exe" --version
+
+          curl -fsSL "https://github.com/FStarLang/FStar/releases/download/v2026.11.15/fstar-v2026.11.15-src.tar.gz" -o "$RUNNER_TEMP/fstar-src.tar.gz"
+          printf '%s  %s\n' "$FSTAR_SRC_SHA256" "$RUNNER_TEMP/fstar-src.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP/fstar-src" -xzf "$RUNNER_TEMP/fstar-src.tar.gz"
+          fstar_ml_src="$(dirname "$(find "$RUNNER_TEMP/fstar-src" -type f -path '*/ulib/ml/app/Prims.ml' | head -n 1)")"
+          echo "FSTAR_ML_SRC=$fstar_ml_src" >> "$GITHUB_ENV"
+
+      - name: Set up OCaml 5.3.0
+        uses: ocaml/setup-ocaml@v3.9.1
+        with:
+          ocaml-compiler: 5.3.0
+
+      - name: Install OCaml libraries for fstar.lib
+        run: |
+          opam install -y ocamlfind batteries pprint ppx_deriving ppx_deriving_yojson stdint yojson zarith
+
+      - name: Verify F*, build checkers, and run Checked + Span + TCB tests
+        run: |
+          make CC=/usr/bin/clang build/pequiv
+          make -j"$(nproc)" FSTAR="$FSTAR_EXE" FSTAR_ML_SRC="$FSTAR_ML_SRC" OPAM_EXEC="opam exec --" \
+            verify-fstar build/pair-checker build/span-checker
+          make FSTAR="$FSTAR_EXE" test-checked

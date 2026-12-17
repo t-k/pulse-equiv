@@ -10,6 +10,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMPARE = os.path.join(ROOT, "tools", "pequiv-compare.py")
 PICT_TSV = os.path.join(ROOT, "verification", "pict", "compare.tsv")
+CONTRACT_EXIT_PICT_TSV = os.path.join(ROOT, "verification", "pict", "compare_contract_exit.tsv")
 PEQUIV = os.environ.get("PEQUIV", os.path.join(ROOT, "build", "pequiv"))
 PAIR_CHECKER = os.path.join(ROOT, "build", "pair-checker")
 
@@ -167,6 +168,163 @@ def main() -> int:
             passed += 1
         else:
             print(f"FAIL release archive layout: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+            fails += 1
+
+        # 7. PICT matrix: exit-code normalization on missing verdict + output-buffer contract JSON
+        out_ll = os.path.join(tmp, "outbuf.ll")
+        with open(out_ll, "w") as f:
+            f.write(
+                'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+                "define void @out_eq_a(ptr %p, ptr %out) {\n"
+                "  %x = load i8, ptr %p, align 1\n"
+                "  store i8 %x, ptr %out, align 1\n"
+                "  ret void\n"
+                "}\n"
+                "define void @out_eq_b(ptr %p, ptr %out) {\n"
+                "  %x = load i8, ptr %p, align 1\n"
+                "  %y = xor i8 %x, 0\n"
+                "  store i8 %y, ptr %out, align 1\n"
+                "  ret void\n"
+                "}\n"
+                "define void @out_diff(ptr %p, ptr %out) {\n"
+                "  %x = load i8, ptr %p, align 1\n"
+                "  %y = xor i8 %x, 1\n"
+                "  store i8 %y, ptr %out, align 1\n"
+                "  ret void\n"
+                "}\n"
+            )
+
+        stub_pkgs = {}
+        for stub_rc in (0, 1, 127):
+            spkg = os.path.join(tmp, f"stub-pkg-{stub_rc}")
+            os.makedirs(os.path.join(spkg, "bin"), exist_ok=True)
+            os.makedirs(os.path.join(spkg, "scripts"), exist_ok=True)
+            os.makedirs(os.path.join(spkg, "tools"), exist_ok=True)
+            shutil.copy2(PEQUIV, os.path.join(spkg, "bin", "pequiv"))
+            shutil.copy2(COMPARE, os.path.join(spkg, "tools", "pequiv-compare.py"))
+            for rel_stub in (os.path.join("tools", "check-pair.sh"), os.path.join("scripts", "pequiv-check")):
+                p = os.path.join(spkg, rel_stub)
+                with open(p, "w") as sf:
+                    sf.write(f"#!/bin/sh\necho 'simulated launcher failure rc={stub_rc}' >&2\nexit {stub_rc}\n")
+                os.chmod(p, 0o755)
+            stub_pkgs[stub_rc] = os.path.join(spkg, "tools", "pequiv-compare.py")
+
+        with open(CONTRACT_EXIT_PICT_TSV) as f:
+            ce_rows = list(csv.DictReader(f, delimiter="\t"))
+
+        for idx, row in enumerate(ce_rows, 1):
+            mode = row["MODE"]
+            out_contract = row["OUT_CONTRACT"]
+            outcome = row["OUTCOME"]
+            output_fmt = row["OUTPUT"]
+
+            is_stub = outcome.startswith("missing_verdict_rc")
+            if not is_stub and mode == "checked" and not has_checked:
+                skipped += 1
+                continue
+
+            if out_contract == "none":
+                fn_a = "id"
+                fn_b = "id2" if outcome != "diff" else "flip"
+                src_ll = ll
+            else:
+                fn_a = "out_eq_a"
+                fn_b = "out_eq_b" if outcome != "diff" else "out_diff"
+                src_ll = out_ll
+
+            args = ["--mode", mode, "--a", src_ll, fn_a, "--b", src_ll, fn_b, "--bytes", "1", "--fuel", "8"]
+            if out_contract != "none":
+                args += ["--out-param", "1", "--out-bytes", "1"]
+                if out_contract != "default_init":
+                    args += ["--out-init", out_contract]
+
+            rep_path = os.path.join(tmp, f"ce_rep_{idx}.json")
+            if output_fmt == "json":
+                args += ["--json"]
+            elif output_fmt == "report":
+                args += ["--report", rep_path]
+
+            if is_stub:
+                stub_rc = int(outcome.removeprefix("missing_verdict_rc"))
+                r = subprocess.run([sys.executable, stub_pkgs[stub_rc]] + args, capture_output=True, text=True, env=clean_env)
+                want_rc = 4
+                want_v = "Error"
+            else:
+                r = run_compare(args)
+                want_rc = 0 if outcome == "equal" else 1
+                want_v = ("OracleEqual" if mode == "smt" else "Equal (checked)") if outcome == "equal" else (
+                    "NotEqual" if mode == "smt" else "NotEqual (replayed)"
+                )
+
+            ok = r.returncode == want_rc
+            rec = None
+            if output_fmt == "json":
+                try:
+                    rec = json.loads(r.stdout)
+                except json.JSONDecodeError:
+                    ok = False
+            elif output_fmt == "report":
+                ok = ok and f"verdict: {want_v}" in r.stdout
+                if os.path.isfile(rep_path):
+                    rec = json.loads(open(rep_path).read())
+                else:
+                    ok = False
+            else:
+                ok = ok and f"verdict: {want_v}" in r.stdout
+
+            if rec is not None:
+                c = rec.get("contract", {})
+                ok = (
+                    ok
+                    and rec.get("verdict") == want_v
+                    and rec.get("exit_code") == want_rc
+                    and rec.get("checked") == (not is_stub and mode == "checked" and outcome == "equal")
+                )
+                if out_contract == "none":
+                    ok = ok and "out_param" not in c and "out_bytes" not in c and "out_init" not in c
+                else:
+                    want_init = "poison" if out_contract == "default_init" else out_contract
+                    ok = (
+                        ok
+                        and c.get("out_param") == 1
+                        and c.get("out_bytes") == 1
+                        and c.get("out_init") == want_init
+                    )
+
+            if ok:
+                passed += 1
+            else:
+                print(
+                    f"FAIL ce_pict[{idx}] ({mode},{out_contract},{outcome},{output_fmt}): "
+                    f"rc={r.returncode} want_rc={want_rc} out={r.stdout!r} err={r.stderr!r}"
+                )
+                fails += 1
+
+        # 8. C compile failure still preserves validated output-buffer contract in JSON and --report
+        bad_c = os.path.join(tmp, "broken.c")
+        with open(bad_c, "w") as f:
+            f.write("this is not valid C syntax {{{;\n")
+        bad_rep = os.path.join(tmp, "broken_rep.json")
+        r = run_compare([
+            "--mode", "checked", "--a", bad_c, "f", "--b", bad_c, "f",
+            "--bytes", "4", "--out-param", "1", "--out-bytes", "8", "--out-init", "zero",
+            "--json", "--report", bad_rep,
+        ])
+        d_stdout = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+        d_file = json.loads(open(bad_rep).read()) if os.path.isfile(bad_rep) else {}
+        c_ok = (
+            r.returncode == 4
+            and d_stdout.get("verdict") == "Error"
+            and d_stdout.get("exit_code") == 4
+            and d_stdout.get("contract", {}).get("out_param") == 1
+            and d_stdout.get("contract", {}).get("out_bytes") == 8
+            and d_stdout.get("contract", {}).get("out_init") == "zero"
+            and d_file.get("contract") == d_stdout.get("contract")
+        )
+        if c_ok:
+            passed += 1
+        else:
+            print(f"FAIL compile-error contract preservation: rc={r.returncode} d={d_stdout}")
             fails += 1
 
     print(f"compare: passed={passed}, failed={fails}, skipped={skipped}")

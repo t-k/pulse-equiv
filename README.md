@@ -117,6 +117,7 @@ python3 tools/pequiv-explain.py --a a.ll f --b b.ll f --profile-only
 | Checked | `Refused (...)` | 3 | Outside the checked fragment, IR translation error, or signature mismatch (during symbolic execution, reports the first refusal encountered while exploring side A then side B) |
 | Span | `Equal (checked, every length)` | 0 | All cut-point obligations proved for every length `< 2^63` |
 | Span | `Unknown` / `Refused` | 2 / 3 | Invariant too weak, functions differ, or obligation refused |
+| Any (`pequiv-compare.py`) | `Error` | 4 | Tool execution failure (invalid arguments, missing/unrunnable binary, missing/mismatched verdict, or oracle error) |
 
 ## Accepted LLVM IR Subset
 
@@ -140,6 +141,7 @@ PulseEquiv refuses unmodelled constructs rather than silently dropping semantics
 ```sh
 make test             # Core translator, attributes, report, explain, oracle, suite, compare, span-scaffold
 make test-asan        # Core + attributes under ASan + UBSan
+make test-checked     # Full Checked + Span + TCB gate (f64, outbuf, ovf, fuel, readnone, returned, pternlog, shufflevector, span-synth, tcb, compare, suite)
 make test-f64         # IEEE 754 binary64 & fcmp (SMT + checked)
 make test-outbuf      # Writable output buffers: poison / zero / symbolic (checked)
 make test-ovf         # llvm.{u,s}{add,sub,mul}.with.overflow + extractvalue (SMT + checked)

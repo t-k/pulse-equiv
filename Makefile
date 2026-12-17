@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-shufflevector test-span-synth test-tcb clean
+.PHONY: all test test-asan test-checked test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-shufflevector test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -108,7 +108,12 @@ test-span-synth: build/pequiv build/span-checker
 
 # Trusted Computing Base (TCB) audit: F* soundness hygiene, driver audit, fstar/tokens round-trip, freshness.
 test-tcb: build/pequiv build/pair-checker build/span-checker
-	python3 tools/tcb-audit.py
+	FSTAR="$(FSTAR)" python3 tools/tcb-audit.py
+
+# Full Checked + Span + TCB verification gate (requires F*-extracted pair-checker, span-checker, and cadical).
+test-checked: build/pequiv build/pair-checker build/span-checker test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-pternlog test-shufflevector test-span-synth test-tcb
+	PEQUIV=build/pequiv python3 test/compare.py
+	PEQUIV=build/pequiv python3 test/suite.py
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).
 test-consumers: build/pequiv

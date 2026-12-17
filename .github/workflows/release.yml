@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: linux-x86_64
             fstar_asset: fstar-v2026.11.15-Linux-x86_64.tar.gz
             fstar_sha256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
@@ -31,7 +31,7 @@ jobs:
             z3_asset: z3-5.4.1-arm64-osx-13.3.zip
             z3_sha256: a4a878121e81dfc297d027dd0b51dc4f08feb4296d6ecace42bfbc87a29d6d58
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4.4.0
@@ -42,12 +42,26 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libgmp-dev pkg-config m4 unzip
+          sudo apt-get install -y --no-install-recommends clang llvm libgmp-dev pkg-config m4 unzip g++ binutils
+
+      - name: Build CaDiCaL rel-3.1.1 (Linux, SHA-256 verified)
+        if: runner.os == 'Linux'
+        env:
+          CADICAL_COMMIT: 601d873c26b9061c6f35a5a39d59a18ed175010e
+          CADICAL_SHA256: 95fbc5c59a87914504135a99d6268381d5738df3a1688d7a651450d33d581325
+        run: |
+          mkdir -p "$RUNNER_TEMP/cadical"
+          curl -fsSL "https://github.com/arminbiere/cadical/archive/${CADICAL_COMMIT}.tar.gz" -o "$RUNNER_TEMP/cadical.tar.gz"
+          printf '%s  %s\n' "$CADICAL_SHA256" "$RUNNER_TEMP/cadical.tar.gz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP/cadical" --strip-components=1 -xzf "$RUNNER_TEMP/cadical.tar.gz"
+          (cd "$RUNNER_TEMP/cadical" && ./configure && make -j"$(nproc)")
+          echo "$RUNNER_TEMP/cadical/build" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cadical/build/cadical" --version
 
       - name: Install system build dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install gmp
+          brew install gmp cadical
 
       - name: Install Z3 5.4.1 and F* v2026.11.15 (SHA-256 verified)
         env:
@@ -87,7 +101,7 @@ jobs:
         run: |
           opam install -y ocamlfind batteries pprint ppx_deriving ppx_deriving_yojson stdint yojson zarith
 
-      - name: Build pequiv, pair-checker, span-checker, package, and smoke-test
+      - name: Build, verify Checked/Span/TCB, package, and smoke-test
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -109,6 +123,24 @@ jobs:
           fi
           make -j"$jobs" FSTAR="$FSTAR_EXE" FSTAR_ML_SRC="$FSTAR_ML_SRC" OPAM_EXEC="opam exec --" BUNDLE_RPATH="$bundle_rpath" \
             verify-fstar build/pair-checker build/span-checker
+
+          # Enforce Linux glibc portability floor (<= GLIBC_2.39, compatible with Ubuntu 24.04 & Debian 13).
+          if [ "$(uname -s)" = "Linux" ]; then
+            python3 -c '
+          import re, subprocess, sys
+          max_allowed = (2, 39)
+          for path in sys.argv[1:]:
+              out = subprocess.check_output(["readelf", "--version-info", path], text=True)
+              vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)]
+              hi = max(vers) if vers else (0, 0)
+              print(f"{path}: max GLIBC requirement = {hi}")
+              if hi[:2] > max_allowed:
+                  raise SystemExit(f"error: {path} requires GLIBC_{hi}, exceeding max allowed {max_allowed}")
+          ' build/pequiv build/pair-checker build/span-checker
+          fi
+
+          # Release verification gate: run full Checked + Span + TCB test suite.
+          make FSTAR="$FSTAR_EXE" test-checked
 
           pkg="pulse-equiv-${TAG}-${TARGET}"
           mkdir -p "dist/${pkg}/bin" "dist/${pkg}/lib"
@@ -147,50 +179,29 @@ jobs:
             cp -L "$gmp_src" "dist/${pkg}/lib/${gmp_soname}"
             chmod 755 "dist/${pkg}/lib/${gmp_soname}"
             ldd "dist/${pkg}/bin/pair-checker" "dist/${pkg}/bin/span-checker"
-            if ! ldd "dist/${pkg}/bin/pair-checker" | grep -Fq "dist/${pkg}/bin/../lib/${gmp_soname}"; then
-              echo "error: pair-checker did not resolve libgmp from bundled lib/" >&2
-              exit 1
-            fi
+            for bin in pair-checker span-checker; do
+              if ! ldd "dist/${pkg}/bin/${bin}" | grep -Fq "dist/${pkg}/bin/../lib/${gmp_soname}"; then
+                echo "error: ${bin} did not resolve libgmp from bundled lib/" >&2
+                exit 1
+              fi
+            done
+            python3 -c '
+          import re, subprocess, sys
+          max_allowed = (2, 39)
+          for path in sys.argv[1:]:
+              out = subprocess.check_output(["readelf", "--version-info", path], text=True)
+              vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)]
+              hi = max(vers) if vers else (0, 0)
+              print(f"{path}: max GLIBC requirement = {hi}")
+              if hi[:2] > max_allowed:
+                  raise SystemExit(f"error: {path} requires GLIBC_{hi}, exceeding max allowed {max_allowed}")
+          ' "dist/${pkg}/lib/${gmp_soname}"
           fi
 
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
 
           # Smoke-test the unpacked release archive outside the source tree (no build/ dir).
-          smoke="$(mktemp -d)"
-          tar -C "$smoke" -xzf "dist/${pkg}.tar.gz"
-          "$smoke/${pkg}/bin/pequiv" --version | grep -qx "$expected"
-          cat > "$smoke/demo.c" <<'EOF'
-          #include <stdint.h>
-          uint32_t ref_fn(const uint8_t *p) { return (uint32_t)p[0] * 2u; }
-          uint32_t opt_fn(const uint8_t *p) { return (uint32_t)p[0] << 1; }
-          EOF
-          out="$(python3 "$smoke/${pkg}/tools/pequiv-compare.py" --mode smt \
-            --a "$smoke/demo.c" ref_fn --b "$smoke/demo.c" opt_fn --bytes 1)"
-          echo "$out"
-          printf '%s\n' "$out" | grep -q "verdict: OracleEqual"
-
-          # Smoke-test bundled pair-checker (solver-free trivial bundle prove + replay) and span-checker.
-          if [ "$(uname -s)" = "Darwin" ]; then
-            target_triple="arm64-apple-macos14"
-          else
-            target_triple="x86_64-unknown-linux-gnu"
-          fi
-          "$smoke/${pkg}/scripts/emit-fn-ir.sh" --source "$smoke/demo.c" --target "$target_triple" -o "$smoke/demo.ll"
-          python3 "$smoke/${pkg}/tools/pequiv-bundle.py" prove-pair \
-            --a "$smoke/demo.ll" ref_fn --b "$smoke/demo.ll" ref_fn --bytes 1 --fuel 8 \
-            --emit-bundle "$smoke/bundle"
-          rep="$(python3 "$smoke/${pkg}/tools/pequiv-bundle.py" replay-pair --bundle "$smoke/bundle")"
-          echo "$rep"
-          printf '%s\n' "$rep" | grep -q "verdict: Equal (replayed)"
-          set +e
-          "$smoke/${pkg}/bin/span-checker" >/dev/null 2>&1
-          sc_rc=$?
-          set -e
-          if [ "$sc_rc" -ne 4 ]; then
-            echo "error: expected span-checker usage exit 4, got $sc_rc" >&2
-            exit 1
-          fi
-          rm -rf "$smoke"
+          test/smoke-release-tarball.sh "dist/${pkg}.tar.gz" "$expected"
 
       - name: Upload release tarball
         uses: actions/upload-artifact@v4.6.2
@@ -199,9 +210,41 @@ jobs:
           path: dist/*.tar.gz
           retention-days: 1
 
-  publish:
+  verify-linux-portable:
+    name: Verify Linux tarball on clean Debian 13 (glibc 2.41)
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13-slim
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download Linux release tarball
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: release-linux-x86_64
+          path: artifacts
+
+      - name: Install minimal runtime tools in clean Debian 13 container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 perl clang cadical z3
+
+      - name: Verify unpacked release tarball on Debian 13
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ldd --version | head -n 1
+          tarball="artifacts/pulse-equiv-${TAG}-linux-x86_64.tar.gz"
+          test/smoke-release-tarball.sh "$tarball" "pequiv ${TAG#v}"
+
+  publish:
+    needs: [build, verify-linux-portable]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
