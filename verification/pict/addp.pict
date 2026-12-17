@@ -1,0 +1,9 @@
+# ARM64 NEON @llvm.aarch64.neon.addp.* pairwise addition lowering matrix (test/addp.py).
+# VEC_TY:   v8i8, v16i8, v4i16, v8i16, v2i32, v4i32, v2i64
+# ARG_KIND: both_param (a, b from input), same_vec (addp(a, a)), const_vec (a, const), poison_lane (poison in one lane of a)
+# NOUNDEF:  none, a, b, both
+# PATH:     smt, checked
+VEC_TY:   v8i8, v16i8, v4i16, v8i16, v2i32, v4i32, v2i64
+ARG_KIND: both_param, same_vec, const_vec, poison_lane
+NOUNDEF:  none, a, b, both
+PATH:     smt, checked
