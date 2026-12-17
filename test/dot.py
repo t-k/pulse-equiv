@@ -663,6 +663,162 @@ uint32_t udot_8(const uint8_t *p) {
     print(f"  clang ARM64 NEON E2E ({len(cases)} kernels, SMT + checked): OK")
 
 
+def test_clang_scalar_vs_neon_repro(td):
+    # Regression for 2026-12-17-op-dot-sat-bitblast-timeout.md:
+    # Real Clang -O2 scalar C loop (`(int16_t)a[i] * (int16_t)b[i]`, which Clang widens to
+    # `mul nsw i32 %b, %a` with reversed operands) vs Clang -O2 NEON `vdot_s32`.
+    if not os.path.isfile(CLANG):
+        print("  clang scalar-vs-NEON repro: skipped (no /usr/bin/clang)")
+        return
+    if platform.system() == "Darwin":
+        arm_flags = ["-arch", "arm64", "-march=armv8.2-a+dotprod"]
+    elif platform.machine() in ("aarch64", "arm64"):
+        arm_flags = ["-march=armv8.2-a+dotprod"]
+    else:
+        print("  clang scalar-vs-NEON repro: skipped (non-arm64 host)")
+        return
+
+    scalar_c = os.path.join(td, "repro_scalar.c")
+    neon_c = os.path.join(td, "repro_neon.c")
+    with open(scalar_c, "w") as f:
+        f.write(
+            """#include <stdint.h>
+int32_t dot4(const uint8_t *p) {
+    const int8_t *a = (const int8_t *)p, *b = (const int8_t *)(p + 8);
+    int32_t s = 0;
+    for (int i = 0; i < 4; i++) s += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+    return s;
+}
+int32_t dot8(const uint8_t *p) {
+    const int8_t *a = (const int8_t *)p, *b = (const int8_t *)(p + 8);
+    int32_t s = 0;
+    for (int i = 0; i < 8; i++) s += (int32_t)((int16_t)a[i] * (int16_t)b[i]);
+    return s;
+}
+"""
+        )
+    with open(neon_c, "w") as f:
+        f.write(
+            """#include <stdint.h>
+#include <arm_neon.h>
+int32_t dot4(const uint8_t *p) {
+    int8x8_t va = vld1_s8((const int8_t *)p);
+    int8x8_t vb = vld1_s8((const int8_t *)(p + 8));
+    int32x2_t acc = vdot_s32(vdup_n_s32(0), va, vb);
+    return vget_lane_s32(acc, 0);
+}
+int32_t dot8(const uint8_t *p) {
+    int8x8_t va = vld1_s8((const int8_t *)p);
+    int8x8_t vb = vld1_s8((const int8_t *)(p + 8));
+    int32x2_t acc = vdot_s32(vdup_n_s32(0), va, vb);
+    return vget_lane_s32(vpadd_s32(acc, acc), 0);
+}
+"""
+        )
+    s_ll = os.path.join(td, "repro_scalar.ll")
+    n_ll = os.path.join(td, "repro_neon.ll")
+    r1 = run([CLANG] + arm_flags + ["-O2", "-fno-strict-aliasing", "-fno-vectorize", "-fno-slp-vectorize", "-S", "-emit-llvm", scalar_c, "-o", s_ll])
+    assert r1.returncode == 0, f"clang scalar repro failed:\n{r1.stderr}"
+    r2 = run([CLANG] + arm_flags + ["-O2", "-fno-strict-aliasing", "-S", "-emit-llvm", neon_c, "-o", n_ll])
+    assert r2.returncode == 0, f"clang neon repro failed:\n{r2.stderr}"
+    for fn_name in ("dot4", "dot8"):
+        r = run([CHECK_SMT, "--a", s_ll, fn_name, "--b", n_ll, fn_name, "--bytes", "16"])
+        assert r.returncode == 0 and "OracleEqual" in r.stdout, (
+            f"repro {fn_name} (smt) failed: rc={r.returncode}\n{r.stdout}\n{r.stderr}"
+        )
+        if HAS_CHECKER or REQUIRE_CHECKER:
+            r = run([CHECK_PAIR, s_ll, fn_name, n_ll, fn_name, "16", "16"])
+            assert "Equal (checked)" in r.stdout, (
+                f"repro {fn_name} (checked) failed: rc={r.returncode}\n{r.stdout}\n{r.stderr}"
+            )
+    print("  clang scalar-vs-NEON repro (dot4 + dot8, SMT + checked): OK")
+
+
+def test_narrow_mul_contracts(td):
+    # 1. `sext + mul nuw` must NOT be narrowed (negative * positive overflows unsigned -> UB).
+    lhs_sext_nuw = DL + """
+define i32 @lhs(ptr %p) {
+  %a = load i8, ptr %p, align 1
+  %pb = getelementptr inbounds i8, ptr %p, i64 1
+  %b = load i8, ptr %pb, align 1
+  %ea = sext i8 %a to i32
+  %eb = sext i8 %b to i32
+  %r = mul nuw i32 %eb, %ea
+  ret i32 %r
+}
+"""
+    rhs_sext_plain = lhs_sext_nuw.replace("mul nuw i32 %eb, %ea", "mul i32 %ea, %eb").replace("@lhs", "@rhs")
+    verify_pair(td, "nm_sext_nuw_smt", lhs_sext_nuw, rhs_sext_plain, 2, "smt", False, smt_expected="UndefinedA")
+    if HAS_CHECKER or REQUIRE_CHECKER:
+        verify_pair(td, "nm_sext_nuw_chk", lhs_sext_nuw, rhs_sext_plain, 2, "checked", False)
+
+    # 2. `zext nneg` poison must be preserved through narrowing.
+    lhs_zext_nneg = DL + """
+define i32 @lhs(ptr %p) {
+  %a = load i8, ptr %p, align 1
+  %pb = getelementptr inbounds i8, ptr %p, i64 1
+  %b = load i8, ptr %pb, align 1
+  %ea = zext nneg i8 %a to i32
+  %eb = zext i8 %b to i32
+  %r = mul nuw nsw i32 %eb, %ea
+  ret i32 %r
+}
+"""
+    rhs_zext_plain = lhs_zext_nneg.replace("zext nneg i8", "zext i8").replace("mul nuw nsw i32 %eb, %ea", "mul i32 %ea, %eb").replace("@lhs", "@rhs")
+    verify_pair(td, "nm_zext_nneg_smt", lhs_zext_nneg, rhs_zext_plain, 2, "smt", False, smt_expected="UndefinedA")
+    if HAS_CHECKER or REQUIRE_CHECKER:
+        verify_pair(td, "nm_zext_nneg_chk", lhs_zext_nneg, rhs_zext_plain, 2, "checked", False)
+
+    # 3. `zext + mul nuw nsw` (no nneg) never overflows i32 -> Equal to explicit i16 multiply (not narrowed).
+    lhs_zext_flags = lhs_zext_nneg.replace("zext nneg i8", "zext i8")
+    rhs_zext_i16 = DL + """
+define i32 @rhs(ptr %p) {
+  %a = load i8, ptr %p, align 1
+  %pb = getelementptr inbounds i8, ptr %p, i64 1
+  %b = load i8, ptr %pb, align 1
+  %ea = zext i8 %a to i16
+  %eb = zext i8 %b to i16
+  %p16 = mul i16 %ea, %eb
+  %r = zext i16 %p16 to i32
+  ret i32 %r
+}
+"""
+    verify_pair(td, "nm_zext_flags_smt", lhs_zext_flags, rhs_zext_i16, 2, "smt", True)
+    if HAS_CHECKER or REQUIRE_CHECKER:
+        verify_pair(td, "nm_zext_flags_chk", lhs_zext_flags, rhs_zext_i16, 2, "checked", True)
+
+    # 4. Ill-typed IR (`sext i8 to i64` fed into `mul nsw i32`) and use-before-def must be refused,
+    #    never silently accepted by narrowing.
+    dummy_ll = os.path.join(td, "nm_dummy.ll")
+    with open(dummy_ll, "w") as f:
+        f.write(DL + "define i32 @rhs(ptr %p) {\n  ret i32 0\n}\n")
+    for name, body in [
+        ("nm_bad_ty", """
+define i32 @lhs(ptr %p) {
+  %a = load i8, ptr %p, align 1
+  %ea = sext i8 %a to i64
+  %r = mul nsw i32 %ea, %ea
+  ret i32 %r
+}
+"""),
+        ("nm_use_before_def", """
+define i32 @lhs(ptr %p) {
+  %a = load i8, ptr %p, align 1
+  %r = mul nsw i32 %ea, %ea
+  %ea = sext i8 %a to i32
+  ret i32 %r
+}
+"""),
+    ]:
+        ll = os.path.join(td, f"{name}.ll")
+        with open(ll, "w") as f:
+            f.write(DL + body)
+        r = run([PEQUIV, "emit", "--a", ll, "lhs", "--b", dummy_ll, "rhs", "--bytes", "2"])
+        if r.returncode != 2:
+            raise AssertionError(f"{name}: expected refusal rc=2, got rc={r.returncode}\nstderr:\n{r.stderr}")
+    print("  narrow_mul UB/flag contracts: OK")
+
+
 def test_refusals(td):
     refusal_cases = [
         ("bad_ret_ty", "call to '@llvm.aarch64.neon.sdot.v4i32.v16i8' must return <4 x i32>", """
@@ -782,6 +938,8 @@ def main():
         test_lane_independent_poison(td)
         test_result_noundef(td)
         test_clang_neon_e2e(td)
+        test_clang_scalar_vs_neon_repro(td)
+        test_narrow_mul_contracts(td)
         test_refusals(td)
     print("test/dot.py: ALL PASS")
 

@@ -2413,6 +2413,7 @@ static void lower_ptestz(fn_t *fn);
 static void lower_pternlog(fn_t *fn);
 static void lower_addp(fn_t *fn);
 static void lower_dot(fn_t *fn);
+static void lower_narrow_mul(fn_t *fn);
 static void lower_vec_ops(fn_t *fn);
 static void lower_const_globals(fn_t *fn);
 static void lower_memset(fn_t *fn);
@@ -2887,6 +2888,7 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   lower_addp(fn);
   lower_dot(fn);
   lower_vec_ops(fn);
+  lower_narrow_mul(fn);
   lower_const_globals(fn);
   lower_memset(fn);
   resolve_slots(fn);
@@ -3614,6 +3616,7 @@ static void lower_dot(fn_t *fn) {
       ty_t in_ty = src->src_ty;   /* <4L x i8> */
       uint32_t lanes = acc_ty.lanes;
       ty_t v8_ty = {TY_VEC, lanes, 8, false};
+      ty_t v16_ty = {TY_VEC, lanes, 16, false};
       op_t ext_op = src->dot_signed ? OP_SEXT : OP_ZEXT;
 
       opnd_t acc = src->a;
@@ -3726,34 +3729,47 @@ static void lower_dot(fn_t *fn) {
         tb.a = make_reg_opnd(bs_src);
         push_lowered(out, &out_count, &tb);
 
-        const char *a32_reg = fmt_text("%%!dot_a32_%d_%u", id, j);
-        const char *b32_reg = fmt_text("%%!dot_b32_%d_%u", id, j);
+        /* Multiply in i16: signed [-16256, 16384] and unsigned [0, 65025] never overflow i16,
+           matching lower_narrow_mul() so scalar widening multiplies and NEON dot products share
+           identical 16-bit multiplier circuits in SAT/SMT. */
+        const char *a16_reg = fmt_text("%%!dot_a16_%d_%u", id, j);
+        const char *b16_reg = fmt_text("%%!dot_b16_%d_%u", id, j);
         ins_t ea = {0};
         ea.line = src->line;
         ea.op = ext_op;
-        ea.dst = a32_reg;
+        ea.dst = a16_reg;
         ea.src_ty = v8_ty;
-        ea.ty = acc_ty;
+        ea.ty = v16_ty;
         ea.a = make_reg_opnd(a8_reg);
         push_lowered(out, &out_count, &ea);
         ins_t eb = {0};
         eb.line = src->line;
         eb.op = ext_op;
-        eb.dst = b32_reg;
+        eb.dst = b16_reg;
         eb.src_ty = v8_ty;
-        eb.ty = acc_ty;
+        eb.ty = v16_ty;
         eb.a = make_reg_opnd(b8_reg);
         push_lowered(out, &out_count, &eb);
 
-        const char *p32_reg = fmt_text("%%!dot_p32_%d_%u", id, j);
+        const char *p16_reg = fmt_text("%%!dot_p16_%d_%u", id, j);
         ins_t pm = {0};
         pm.line = src->line;
         pm.op = OP_MUL;
-        pm.dst = p32_reg;
-        pm.ty = acc_ty;
-        pm.a = make_reg_opnd(a32_reg);
-        pm.b = make_reg_opnd(b32_reg);
+        pm.dst = p16_reg;
+        pm.ty = v16_ty;
+        pm.a = make_reg_opnd(a16_reg);
+        pm.b = make_reg_opnd(b16_reg);
         push_lowered(out, &out_count, &pm);
+
+        const char *p32_reg = fmt_text("%%!dot_p32_%d_%u", id, j);
+        ins_t ep = {0};
+        ep.line = src->line;
+        ep.op = ext_op;
+        ep.dst = p32_reg;
+        ep.src_ty = v16_ty;
+        ep.ty = acc_ty;
+        ep.a = make_reg_opnd(p16_reg);
+        push_lowered(out, &out_count, &ep);
 
         const char *sum_reg = (j == 3) ? src->dst : fmt_text("%%!dot_sum_%d_%u", id, j);
         ins_t ad = {0};
@@ -3769,6 +3785,202 @@ static void lower_dot(fn_t *fn) {
         push_lowered(out, &out_count, &ad);
         cur_acc = make_reg_opnd(sum_reg);
       }
+    }
+    fn->blocks[b].first = new_first;
+    fn->blocks[b].count = out_count - new_first;
+  }
+  fn->ins = out;
+  fn->ins_count = out_count;
+}
+
+static const ins_t *find_def_ins(const fn_t *fn, const char *ref, int *out_block, int *out_pos) {
+  if (ref == NULL) {
+    return NULL;
+  }
+  for (int b = 0; b < fn->block_count; b++) {
+    int first = fn->blocks[b].first;
+    int count = fn->blocks[b].count;
+    for (int k = 0; k < count; k++) {
+      const ins_t *ins = &fn->ins[first + k];
+      if (ins->dst != NULL && strcmp(ins->dst, ref) == 0) {
+        *out_block = b;
+        *out_pos = k;
+        return ins;
+      }
+    }
+  }
+  return NULL;
+}
+
+static bool def_dominates_use(int def_block, int def_pos, int use_block, int use_pos) {
+  return (def_block == use_block && def_pos < use_pos) || (def_block == 0 && use_block != 0);
+}
+
+/* Compute a heuristic canonical key (pointer-param index << 32 | byte offset, or -1 if unknown)
+   for each SSA instruction, used only to canonically order the commutative operands of OP_MUL
+   so equivalent scalar and SIMD dot-product multipliers emit identical bit-blasted circuits. */
+static int64_t *compute_input_offsets(const fn_t *fn) {
+  int64_t *off = arena_alloc(sizeof(int64_t) * (size_t)(fn->ins_count + 1));
+  for (int i = 0; i < fn->ins_count; i++) {
+    off[i] = -1;
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    const ins_t *ins = &fn->ins[i];
+    if (ins->dst == NULL) {
+      continue;
+    }
+    int64_t base = -1;
+    if (ins->a.ref != NULL) {
+      for (int p = 0; p < fn->arg_count; p++) {
+        if (fn->args[p].ty.kind == TY_PTR && strcmp(ins->a.ref, fn->args[p].name) == 0) {
+          base = ((int64_t)p) << 32;
+          break;
+        }
+      }
+      if (base < 0) {
+        for (int j = i - 1; j >= 0; j--) {
+          if (fn->ins[j].dst != NULL && strcmp(fn->ins[j].dst, ins->a.ref) == 0) {
+            base = off[j];
+            break;
+          }
+        }
+      }
+    }
+    if (ins->op == OP_GEP && !ins->gep_var && ins->slot1 == 0 && base >= 0) {
+      off[i] = base + (int64_t)ins->gep_offset;
+    } else if (ins->op == OP_LOAD && ins->slot1 == 0 && base >= 0) {
+      off[i] = base;
+    } else if ((ins->op == OP_BITCAST || ins->op == OP_SEXT || ins->op == OP_ZEXT ||
+                ins->op == OP_TRUNC || ins->op == OP_LSHR || ins->op == OP_XOR) &&
+               base >= 0) {
+      off[i] = base;
+    }
+  }
+  return off;
+}
+
+static int64_t lookup_input_offset(const fn_t *fn, const int64_t *off, const char *ref) {
+  if (ref == NULL) {
+    return -1;
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].dst != NULL && strcmp(fn->ins[i].dst, ref) == 0) {
+      return off[i];
+    }
+  }
+  return -1;
+}
+
+/* Narrow widening 8-bit multiplies (`mul [nsw] iN (sext i8..iN), (sext i8..iN)` when !nuw, and
+   `mul [nsw][nuw] iN (zext i8..iN), (zext i8..iN)` for N > 16) to i16 multiply + sext/zext to iN,
+   and canonically order commutative OP_MUL operands by input-buffer offset.
+   Because [-128,127]^2 = [-16256,16384] fits in signed i16 and [0,255]^2 = [0,65025] fits in
+   unsigned i16 (and both fit without overflow in signed/unsigned iN for N > 16, except sext+nuw),
+   and integer multiplication (including nsw/nuw and poison) is strictly commutative, this is
+   bit-exact while cutting SAT multiplier size by ~4x and aligning scalar and NEON multipliers. */
+static void lower_narrow_mul(fn_t *fn) {
+  bool any = false;
+  for (int i = 0; i < fn->ins_count; i++) {
+    const ins_t *ins = &fn->ins[i];
+    if (ins->op == OP_MUL && ins->a.ref != NULL && ins->b.ref != NULL) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  int64_t *in_off = compute_input_offsets(fn);
+  ins_t *out = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
+  int out_count = 0;
+  int seq = 0;
+  for (int b = 0; b < fn->block_count; b++) {
+    int old_first = fn->blocks[b].first;
+    int old_count = fn->blocks[b].count;
+    int new_first = out_count;
+    for (int k = 0; k < old_count; k++) {
+      const ins_t *src = &fn->ins[old_first + k];
+      if (src->op == OP_MUL && src->a.ref != NULL && src->b.ref != NULL &&
+          !src->arg_noundef[0] && !src->arg_noundef[1]) {
+        int64_t oa = lookup_input_offset(fn, in_off, src->a.ref);
+        int64_t ob = lookup_input_offset(fn, in_off, src->b.ref);
+        bool swap = oa >= 0 && ob >= 0 && oa > ob;
+        int remaining = fn->ins_count - (old_first + k);
+        if (src->ty.bits > 16 && out_count + 3 + remaining <= MAX_INSTRUCTIONS) {
+          int da_b = -1, da_k = -1, db_b = -1, db_k = -1;
+          const ins_t *da = find_def_ins(fn, src->a.ref, &da_b, &da_k);
+          const ins_t *db = find_def_ins(fn, src->b.ref, &db_b, &db_k);
+          bool dom_ok = da != NULL && db != NULL &&
+                        def_dominates_use(da_b, da_k, b, k) &&
+                        def_dominates_use(db_b, db_k, b, k);
+          bool ty_ok = dom_ok && ty_eq(da->ty, src->ty) && ty_eq(db->ty, src->ty);
+          bool is_sext = ty_ok && da->op == OP_SEXT && db->op == OP_SEXT && !src->nuw;
+          bool is_zext = ty_ok && da->op == OP_ZEXT && db->op == OP_ZEXT;
+          if ((is_sext || is_zext) &&
+              da->src_ty.kind == src->ty.kind && db->src_ty.kind == src->ty.kind &&
+              da->src_ty.lanes == src->ty.lanes && db->src_ty.lanes == src->ty.lanes &&
+              da->src_ty.bits <= 8 && db->src_ty.bits <= 8 &&
+              !da->result_range.present && !db->result_range.present &&
+              !da->result_noundef && !db->result_noundef) {
+            if (swap) {
+              const ins_t *tmp = da;
+              da = db;
+              db = tmp;
+            }
+            int id = seq++;
+            op_t ext_op = is_sext ? OP_SEXT : OP_ZEXT;
+            ty_t ty16 = {src->ty.kind, src->ty.lanes, 16, false};
+            const char *a16 = fmt_text("%%!nm_a_%d", id);
+            const char *b16 = fmt_text("%%!nm_b_%d", id);
+            const char *p16 = fmt_text("%%!nm_p_%d", id);
+            ins_t ea = {0};
+            ea.line = src->line;
+            ea.op = ext_op;
+            ea.nneg = is_zext && da->nneg;
+            ea.dst = a16;
+            ea.src_ty = da->src_ty;
+            ea.ty = ty16;
+            ea.a = da->a;
+            push_lowered(out, &out_count, &ea);
+            ins_t eb = {0};
+            eb.line = src->line;
+            eb.op = ext_op;
+            eb.nneg = is_zext && db->nneg;
+            eb.dst = b16;
+            eb.src_ty = db->src_ty;
+            eb.ty = ty16;
+            eb.a = db->a;
+            push_lowered(out, &out_count, &eb);
+            ins_t pm = {0};
+            pm.line = src->line;
+            pm.op = OP_MUL;
+            pm.dst = p16;
+            pm.ty = ty16;
+            pm.a = make_reg_opnd(a16);
+            pm.b = make_reg_opnd(b16);
+            push_lowered(out, &out_count, &pm);
+            ins_t ex = {0};
+            ex.line = src->line;
+            ex.op = ext_op;
+            ex.dst = src->dst;
+            ex.src_ty = ty16;
+            ex.ty = src->ty;
+            ex.a = make_reg_opnd(p16);
+            ex.result_range = src->result_range;
+            ex.result_noundef = src->result_noundef;
+            push_lowered(out, &out_count, &ex);
+            continue;
+          }
+        }
+        if (swap) {
+          ins_t sw = *src;
+          sw.a = src->b;
+          sw.b = src->a;
+          push_lowered(out, &out_count, &sw);
+          continue;
+        }
+      }
+      push_lowered(out, &out_count, src);
     }
     fn->blocks[b].first = new_first;
     fn->blocks[b].count = out_count - new_first;
