@@ -3,6 +3,12 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] - 2026-12-17
+
+### Added
+- **ARM64 NEON `@llvm.aarch64.neon.addp.*` pairwise addition lowering**: supports `@llvm.aarch64.neon.addp.{v8i8,v16i8,v4i16,v8i16,v2i32,v4i32,v2i64}` (`vpaddq_u8` / `vpadd_u8` / `vpaddq_u16` / `vpaddq_u32` / `vpaddq_u64`) on both SMT and F\* checked paths via even/odd `shufflevector` + wrap-around `add` lowering (using `tbl2` for `<16 x i8>`), preserving argument and return `noundef` UB contracts. Enables F\* LRAT verification of `simdjson` ARM64 NEON `to_bitmask()` idioms (16-byte 3-stage and 64-byte 4-stage `vpaddq_u8` chains) without changing the F\* TCB.
+- **Constant-lane `extractelement` lowering (`<= 128` bits)**: supports `extractelement <N x iW> <vec>, iK <const_idx>` up to 128 bits on both SMT and F\* checked paths (used by NEON `vgetq_lane_u16` / `vgetq_lane_u64` in `to_bitmask()`), refusing non-constant or out-of-range indices and vectors wider than 128 bits.
+
 ## [0.6.5] - 2026-12-17
 
 ### Fixed
