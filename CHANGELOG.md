@@ -3,6 +3,11 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0] - 2026-12-17
+
+### Added
+- **ARMv8.2-A NEON `@llvm.aarch64.neon.{sdot,udot}.*` dot-product lowering**: supports `@llvm.aarch64.neon.sdot.v4i32.v16i8`, `@llvm.aarch64.neon.udot.v4i32.v16i8`, `@llvm.aarch64.neon.sdot.v2i32.v8i8`, and `@llvm.aarch64.neon.udot.v2i32.v8i8` (`vdotq_s32` / `vdotq_u32` / `vdot_s32` / `vdot_u32`) on both SMT and F\* checked paths via little-endian `<4L x i8>` -> `<L x i32>` bitcast, byte-lane shift/trunc, `sext`/`zext` to `i32`, and wrap-around multiply-accumulate lowering, preserving all 3 argument and return `noundef` UB contracts and lane-independent poison propagation in the F\* semantics. Enables sub-second F\* LRAT verification of `llama.cpp` Q8_0 16-byte and 32-byte `vdotq_s32` dot-product kernels without changing the F\* TCB.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added
