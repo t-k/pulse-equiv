@@ -47,8 +47,12 @@ enum {
   MAX_OUT_BYTES = 64,
   MAX_ATTR_REFS = 64,
   MAX_CONST_GLOBALS = 64,
-  MAX_CONST_GLOBAL_BYTES = 256
+  MAX_CONST_GLOBAL_BYTES = 256,
+  MAX_INLINE_DEPTH = 8,
+  MAX_INLINE_CALLS = 64
 };
+
+typedef enum { CC_CCC = 0, CC_FASTCC = 1, CC_COLDCC = 2 } cconv_t;
 
 /* ---------- arena: every allocation is released at exit, on success and on error ---------- */
 
@@ -273,6 +277,7 @@ typedef enum {
   OP_ADDP, /* call <L x iW> @llvm.aarch64.neon.addp.vLiW(<L x iW>, <L x iW>) (lowered before emit) */
   OP_DOT,  /* call <L x i32> @llvm.aarch64.neon.{sdot,udot}.vLi32.v4Li8 (lowered before emit) */
   OP_MEMSET,  /* call void @llvm.memset.p0.{i64,i32}(ptr, i8, len, i1 false) (lowered before emit) */
+  OP_USER_CALL, /* call <int_ty> @internal_helper(...) (inlined before lowering) */
   OP_BR,
   OP_CONDBR,
   OP_SWITCH,
@@ -340,6 +345,17 @@ typedef struct {
   int incoming_count;
   opnd_t *incoming;
   const char **incoming_label;
+  const char *callee_name; /* callee name without leading '@' for OP_USER_CALL */
+  cconv_t call_cconv;
+  int call_attr_group_count;
+  uint32_t *call_attr_groups;
+  int call_arg_count;
+  ty_t *call_arg_ty;       /* array of call_arg_count types for OP_USER_CALL */
+  opnd_t *call_args;       /* array of call_arg_count operands for OP_USER_CALL */
+  bool *call_arg_noundef;  /* array of call_arg_count noundef flags for OP_USER_CALL */
+  bool *call_arg_readonly; /* array of call_arg_count readonly flags for OP_USER_CALL */
+  bool *call_arg_readnone; /* array of call_arg_count readnone flags for OP_USER_CALL */
+  bool *call_arg_noalias;  /* array of call_arg_count noalias flags for OP_USER_CALL */
   const char *target_true; /* br target, condbr true target, switch default */
   const char *target_false;
   int case_count;
@@ -358,6 +374,10 @@ typedef struct {
 typedef struct {
   ty_t ty;
   const char *name;
+  bool is_noundef;
+  bool is_readonly;
+  bool is_readnone;
+  bool is_noalias;
 } arg_t;
 
 typedef enum { OUT_INIT_POISON = 0, OUT_INIT_ZERO = 1, OUT_INIT_SYMBOLIC = 2 } out_init_t;
@@ -378,6 +398,9 @@ typedef struct {
 typedef struct {
   const char *name;
   int line;
+  cconv_t cconv;
+  bool is_local_linkage; /* true if defined with `internal` or `private` linkage */
+  bool ret_noundef;      /* true if return attributes include `noundef` */
   ty_t ret_ty;
   bool ret_void;
   range_t ret_range;
@@ -794,12 +817,21 @@ static const char *parse_label_ref(cur_t *cur) {
 /* After an instruction only harmless metadata may follow.
    !tbaa is NOT harmless: conflicting TBAA tags on overlapping accesses are UB in LLVM,
    so !tbaa is refused unless the C code is compiled with -fno-strict-aliasing. */
-static void parse_trailer_ex(cur_t *cur, fn_t *fn, bool is_memset) {
+static void parse_trailer_ex(cur_t *cur, fn_t *fn, bool is_memset, ins_t *call_ins) {
   static const char *const harmless[] = {"!llvm.loop", "!prof", "!dbg"};
   while (cur->pos < cur->count) {
     if (accept(cur, "#")) {
       uint32_t id = parse_small(cur, "an attribute group number");
       record_attr_group_ref(fn, id, cur->line, true, is_memset);
+      if (call_ins != NULL) {
+        if (call_ins->call_attr_groups == NULL) {
+          call_ins->call_attr_groups = arena_alloc(sizeof(uint32_t) * MAX_ATTR_REFS);
+        }
+        if (call_ins->call_attr_group_count >= MAX_ATTR_REFS) {
+          unsupported(cur->line, "call has more than %d attribute group references", MAX_ATTR_REFS);
+        }
+        call_ins->call_attr_groups[call_ins->call_attr_group_count++] = id;
+      }
       continue;
     }
     expect(cur, ",");
@@ -821,7 +853,7 @@ static void parse_trailer_ex(cur_t *cur, fn_t *fn, bool is_memset) {
   }
 }
 
-static void parse_trailer(cur_t *cur, fn_t *fn) { parse_trailer_ex(cur, fn, false); }
+static void parse_trailer(cur_t *cur, fn_t *fn) { parse_trailer_ex(cur, fn, false, NULL); }
 
 static bool binop_from_name(const char *name, op_t *op) {
   static const struct {
@@ -1908,17 +1940,109 @@ static void parse_extractvalue(cur_t *cur, ins_t *ins) {
   ins->ty = idx == 0 ? elem : (ty_t){TY_INT, 1, 1, false};
 }
 
+static void parse_user_call(cur_t *cur, ins_t *ins, const char *callee) {
+  static const char *const harmless_call_arg[] = {"nonnull", "nocapture", "zeroext", "signext", "nofree"};
+  if (ins->result_range.present && ins->result_range.bits != ins->ty.bits) {
+    unsupported(cur->line, "range attribute width does not match the call type");
+  }
+  expect(cur, "(");
+  ins->callee_name = callee + 1; /* strip leading '@' */
+  ins->call_arg_count = 0;
+  ins->call_arg_ty = arena_alloc(sizeof(ty_t) * MAX_ARGS);
+  ins->call_args = arena_alloc(sizeof(opnd_t) * MAX_ARGS);
+  ins->call_arg_noundef = arena_alloc(sizeof(bool) * MAX_ARGS);
+  ins->call_arg_readonly = arena_alloc(sizeof(bool) * MAX_ARGS);
+  ins->call_arg_readnone = arena_alloc(sizeof(bool) * MAX_ARGS);
+  ins->call_arg_noalias = arena_alloc(sizeof(bool) * MAX_ARGS);
+  while (!accept(cur, ")")) {
+    if (ins->call_arg_count > 0) {
+      expect(cur, ",");
+    }
+    if (ins->call_arg_count == MAX_ARGS) {
+      unsupported(cur->line, "call to '%s' has more than %d arguments", callee, MAX_ARGS);
+    }
+    int idx = ins->call_arg_count++;
+    ty_t aty = parse_type(cur);
+    if ((aty.kind != TY_INT && aty.kind != TY_PTR) || aty.is_float) {
+      unsupported(cur->line, "unsupported argument type in call to '%s'", callee);
+    }
+    ins->call_arg_ty[idx] = aty;
+    ins->call_arg_noundef[idx] = false;
+    ins->call_arg_readonly[idx] = false;
+    ins->call_arg_readnone[idx] = false;
+    ins->call_arg_noalias[idx] = false;
+    for (;;) {
+      bool known = false;
+      for (size_t i = 0; i < sizeof(harmless_call_arg) / sizeof(harmless_call_arg[0]); i++) {
+        known = known || strcmp(peek(cur), harmless_call_arg[i]) == 0;
+      }
+      if (known) {
+        cur->pos++;
+      } else if (accept(cur, "noundef")) {
+        ins->call_arg_noundef[idx] = true;
+      } else if (accept(cur, "readonly")) {
+        if (aty.kind != TY_PTR) {
+          unsupported(cur->line, "readonly argument attribute is only supported on pointer arguments");
+        }
+        ins->call_arg_readonly[idx] = true;
+      } else if (accept(cur, "readnone")) {
+        if (aty.kind != TY_PTR) {
+          unsupported(cur->line, "readnone argument attribute is only supported on pointer arguments");
+        }
+        ins->call_arg_readnone[idx] = true;
+      } else if (accept(cur, "noalias")) {
+        if (aty.kind != TY_PTR) {
+          unsupported(cur->line, "noalias argument attribute is only supported on pointer arguments");
+        }
+        ins->call_arg_noalias[idx] = true;
+      } else if (accept(cur, "captures")) {
+        expect(cur, "(");
+        if (!accept(cur, "none") && !accept(cur, "address") && !accept(cur, "address_is_null")) {
+          unsupported(cur->line, "unsupported captures component '%s'", peek(cur));
+        }
+        expect(cur, ")");
+      } else {
+        break;
+      }
+    }
+    if (aty.kind == TY_PTR) {
+      const char *ref = next_tok(cur);
+      if (ref[0] != '%') {
+        unsupported(cur->line, "pointer argument in call to '%s' must be a local register, found '%s'", callee, ref);
+      }
+      ins->call_args[idx] = (opnd_t){ref, NULL, NULL, 0};
+    } else {
+      ins->call_args[idx] = parse_operand(cur, aty);
+    }
+  }
+  ins->op = OP_USER_CALL;
+}
+
 static void parse_call(cur_t *cur, ins_t *ins) {
+  /* Optional calling convention before return attributes / return type (default is ccc). */
+  ins->call_cconv = CC_CCC;
+  if (accept(cur, "ccc")) {
+    ins->call_cconv = CC_CCC;
+  } else if (accept(cur, "fastcc")) {
+    ins->call_cconv = CC_FASTCC;
+  } else if (accept(cur, "coldcc")) {
+    ins->call_cconv = CC_COLDCC;
+  }
   for (;;) {
     if (accept(cur, "range")) {
       ins->result_range = parse_range(cur);
     } else if (accept(cur, "noundef")) {
       ins->result_noundef = true;
+    } else if (accept(cur, "zeroext") || accept(cur, "signext")) {
+      /* ABI extension attribute does not change IR-level value semantics. */
     } else {
       break;
     }
   }
   if (accept(cur, "{")) {
+    if (ins->call_cconv != CC_CCC) {
+      unsupported(cur->line, "non-default calling convention on overflow intrinsic is not supported");
+    }
     (void)parse_ovf_call(cur, ins);
     return;
   }
@@ -1926,6 +2050,9 @@ static void parse_call(cur_t *cur, ins_t *ins) {
   const char *callee = next_tok(cur);
   if (ins->ty.is_float) {
     unsupported(cur->line, "call to '%s' returning floating-point type is not supported", callee);
+  }
+  if (strncmp(callee, "@llvm.", 6) == 0 && ins->call_cconv != CC_CCC) {
+    unsupported(cur->line, "non-default calling convention on intrinsic '%s' is not supported", callee);
   }
   if (strncmp(callee, "@llvm.vector.reduce.", 20) == 0) {
     parse_reduce(cur, ins, callee + 20);
@@ -1939,35 +2066,40 @@ static void parse_call(cur_t *cur, ins_t *ins) {
     return;
   }
   const char *expected = fmt_text("@llvm.cttz.i%u", ins->ty.bits);
-  if (ins->ty.kind != TY_INT || strcmp(callee, expected) != 0) {
-    unsupported(cur->line, "call to '%s' is not supported", callee);
-  }
-  expect(cur, "(");
-  if (!ty_eq(parse_type(cur), ins->ty)) {
-    unsupported(cur->line, "cttz argument type mismatch");
-  }
-  for (;;) {
-    if (accept(cur, "range")) {
-      ins->arg_range = parse_range(cur);
-    } else if (accept(cur, "noundef")) {
-      ins->arg_noundef[0] = true;
-    } else {
-      break;
+  if (ins->ty.kind == TY_INT && strcmp(callee, expected) == 0) {
+    expect(cur, "(");
+    if (!ty_eq(parse_type(cur), ins->ty)) {
+      unsupported(cur->line, "cttz argument type mismatch");
     }
+    for (;;) {
+      if (accept(cur, "range")) {
+        ins->arg_range = parse_range(cur);
+      } else if (accept(cur, "noundef")) {
+        ins->arg_noundef[0] = true;
+      } else {
+        break;
+      }
+    }
+    ins->a = parse_operand(cur, ins->ty);
+    expect(cur, ",");
+    expect(cur, "i1");
+    ins->zero_is_poison = parse_int_const(cur, 1) == 1;
+    expect(cur, ")");
+    if ((ins->result_range.present && ins->result_range.bits != ins->ty.bits) ||
+        (ins->arg_range.present && ins->arg_range.bits != ins->ty.bits)) {
+      unsupported(cur->line, "range attribute width does not match the call type");
+    }
+    if (ins->arg_noundef[0] && ins->arg_range.present) {
+      unsupported(cur->line, "combining noundef and range on a cttz argument is not supported");
+    }
+    ins->op = OP_CTTZ;
+    return;
   }
-  ins->a = parse_operand(cur, ins->ty);
-  expect(cur, ",");
-  expect(cur, "i1");
-  ins->zero_is_poison = parse_int_const(cur, 1) == 1;
-  expect(cur, ")");
-  if ((ins->result_range.present && ins->result_range.bits != ins->ty.bits) ||
-      (ins->arg_range.present && ins->arg_range.bits != ins->ty.bits)) {
-    unsupported(cur->line, "range attribute width does not match the call type");
+  if (ins->ty.kind == TY_INT && callee[0] == '@' && strncmp(callee, "@llvm.", 6) != 0) {
+    parse_user_call(cur, ins, callee);
+    return;
   }
-  if (ins->arg_noundef[0] && ins->arg_range.present) {
-    unsupported(cur->line, "combining noundef and range on a cttz argument is not supported");
-  }
-  ins->op = OP_CTTZ;
+  unsupported(cur->line, "call to '%s' is not supported", callee);
 }
 
 static void parse_terminator(cur_t *cur, ins_t *ins, const char *opcode, ty_t ret_ty, bool ret_void) {
@@ -2186,7 +2318,7 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
                                      accept(cur, "call"))) {
     ins->is_tail_call = (strcmp(first, "tail") == 0);
     parse_void_call(cur, ins);
-    parse_trailer_ex(cur, fn, ins->op == OP_MEMSET && ins->memset_len > 0);
+    parse_trailer_ex(cur, fn, ins->op == OP_MEMSET && ins->memset_len > 0, NULL);
     return;
   }
   if (first[0] != '%' || first[1] == '\0' || strcmp(peek(cur), "=") != 0) {
@@ -2196,6 +2328,7 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
   expect(cur, "=");
   const char *opcode = next_tok(cur);
   if (strcmp(opcode, "tail") == 0 || strcmp(opcode, "notail") == 0) {
+    ins->is_tail_call = (strcmp(opcode, "tail") == 0);
     opcode = next_tok(cur);
     if (strcmp(opcode, "call") != 0) {
       unsupported(cur->line, "expected 'call' after tail marker");
@@ -2250,17 +2383,20 @@ static void parse_instruction(cur_t *cur, ins_t *ins, fn_t *fn) {
   } else {
     unsupported(cur->line, "unsupported instruction '%s'", opcode);
   }
-  parse_trailer(cur, fn);
+  if (ins->op == OP_USER_CALL) {
+    parse_trailer_ex(cur, fn, false, ins);
+  } else {
+    parse_trailer(cur, fn);
+  }
 }
 
 /* define [linkage and return attributes] <type> @name(<params>) ... { */
 static void parse_define(cur_t *cur, fn_t *fn) {
-  static const char *const harmless[] = {"noundef",   "zeroext", "signext", "dso_local",
-                                         "internal",  "hidden",  "private", "local_unnamed_addr",
-                                         "unnamed_addr", "fastcc"};
-  static const char *const harmless_param[] = {"noundef", "nonnull", "noalias",
-                                               "nocapture", "zeroext", "signext"};
+  static const char *const harmless[] = {"zeroext", "signext", "dso_local", "hidden",
+                                         "local_unnamed_addr", "unnamed_addr"};
+  static const char *const harmless_param[] = {"nonnull", "nocapture", "zeroext", "signext"};
   expect(cur, "define");
+  fn->cconv = CC_CCC;
   bool have_type = false;
   while (peek(cur)[0] != '@') {
     bool known = false;
@@ -2269,6 +2405,16 @@ static void parse_define(cur_t *cur, fn_t *fn) {
     }
     if (known) {
       cur->pos++;
+    } else if (accept(cur, "ccc")) {
+      fn->cconv = CC_CCC;
+    } else if (accept(cur, "fastcc")) {
+      fn->cconv = CC_FASTCC;
+    } else if (accept(cur, "coldcc")) {
+      fn->cconv = CC_COLDCC;
+    } else if (accept(cur, "internal") || accept(cur, "private")) {
+      fn->is_local_linkage = true;
+    } else if (accept(cur, "noundef")) {
+      fn->ret_noundef = true;
     } else if (accept(cur, "range")) {
       fn->ret_range = parse_range(cur);
     } else if (!have_type) {
@@ -2314,6 +2460,10 @@ static void parse_define(cur_t *cur, fn_t *fn) {
       }
       if (known) {
         cur->pos++;
+      } else if (accept(cur, "noundef")) {
+        arg->is_noundef = true;
+      } else if (accept(cur, "noalias")) {
+        arg->is_noalias = true;
       } else if (accept(cur, "nofree")) {
         /* The accepted IR subset has no deallocation or external calls, so a pointer parameter
            can never be freed by any accepted function body. */
@@ -2322,6 +2472,7 @@ static void parse_define(cur_t *cur, fn_t *fn) {
         }
       } else if (accept(cur, "readonly")) {
         p_readonly = true;
+        arg->is_readonly = true;
         if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param) {
           fn->out_readonly = true;
         }
@@ -2330,6 +2481,7 @@ static void parse_define(cur_t *cur, fn_t *fn) {
           unsupported(cur->line, "readnone parameter attribute is only supported on pointer parameters");
         }
         p_readnone = true;
+        arg->is_readnone = true;
         if (fn->out_bytes > 0 && fn->arg_count - 1 == fn->out_param) {
           fn->out_readnone = true;
         } else {
@@ -2438,8 +2590,140 @@ static void cg_skip_ws(const char *s, size_t len, size_t *p) {
   }
 }
 
+static bool cg_parse_i8_val(const char *s, size_t len, size_t *p, uint8_t *out) {
+  cg_skip_ws(s, len, p);
+  bool neg = false;
+  if (*p < len && s[*p] == '-') {
+    neg = true;
+    (*p)++;
+  }
+  size_t vstart = *p;
+  uint32_t val = 0;
+  while (*p < len && s[*p] >= '0' && s[*p] <= '9') {
+    val = val * 10 + (uint32_t)(s[*p] - '0');
+    if (val > 256) {
+      return false;
+    }
+    (*p)++;
+  }
+  if (*p == vstart || (neg ? val > 128 : val > 255)) {
+    return false;
+  }
+  *out = neg ? (uint8_t)(0U - val) : (uint8_t)val;
+  return true;
+}
+
+static bool cg_parse_byte_array_type(const char *s, size_t len, size_t *p, uint32_t max_len, uint32_t *out_len) {
+  cg_skip_ws(s, len, p);
+  if (*p >= len || s[*p] != '[') {
+    return false;
+  }
+  (*p)++;
+  cg_skip_ws(s, len, p);
+  uint32_t arr_len = 0;
+  size_t dstart = *p;
+  while (*p < len && s[*p] >= '0' && s[*p] <= '9') {
+    uint32_t d = (uint32_t)(s[*p] - '0');
+    if (arr_len > max_len) {
+      return false;
+    }
+    arr_len = arr_len * 10 + d;
+    (*p)++;
+  }
+  if (*p == dstart || arr_len < 1 || arr_len > max_len) {
+    return false;
+  }
+  cg_skip_ws(s, len, p);
+  if (*p >= len || s[*p] != 'x') {
+    return false;
+  }
+  (*p)++;
+  cg_skip_ws(s, len, p);
+  if (*p + 2 > len || s[*p] != 'i' || s[*p + 1] != '8') {
+    return false;
+  }
+  *p += 2;
+  cg_skip_ws(s, len, p);
+  if (*p >= len || s[*p] != ']') {
+    return false;
+  }
+  (*p)++;
+  *out_len = arr_len;
+  return true;
+}
+
+static bool cg_parse_byte_array_init(const char *s, size_t len, size_t *p, uint32_t arr_len, uint8_t *dst) {
+  cg_skip_ws(s, len, p);
+  if (*p + 15 <= len && memcmp(s + *p, "zeroinitializer", 15) == 0 &&
+      (*p + 15 == len || !is_word_char(s[*p + 15]))) {
+    memset(dst, 0, arr_len);
+    *p += 15;
+    return true;
+  }
+  if (*p + 2 <= len && s[*p] == 'c' && s[*p + 1] == '"') {
+    *p += 2;
+    uint32_t count = 0;
+    while (*p < len && s[*p] != '"') {
+      uint8_t b = 0;
+      if (s[*p] == '\\') {
+        if (*p + 2 >= len) {
+          return false;
+        }
+        int hi = cg_hex_nibble(s[*p + 1]);
+        int lo = cg_hex_nibble(s[*p + 2]);
+        if (hi < 0 || lo < 0) {
+          return false;
+        }
+        b = (uint8_t)((hi << 4) | lo);
+        *p += 3;
+      } else {
+        b = (uint8_t)(unsigned char)s[(*p)++];
+      }
+      if (count >= arr_len) {
+        return false;
+      }
+      dst[count++] = b;
+    }
+    if (*p >= len || s[*p] != '"' || count != arr_len) {
+      return false;
+    }
+    (*p)++;
+    return true;
+  }
+  if (*p < len && s[*p] == '[') {
+    (*p)++;
+    for (uint32_t i = 0; i < arr_len; i++) {
+      if (i > 0) {
+        cg_skip_ws(s, len, p);
+        if (*p >= len || s[*p] != ',') {
+          return false;
+        }
+        (*p)++;
+      }
+      cg_skip_ws(s, len, p);
+      if (*p + 2 > len || s[*p] != 'i' || s[*p + 1] != '8' ||
+          (*p + 2 < len && is_word_char(s[*p + 2]))) {
+        return false;
+      }
+      *p += 2;
+      if (!cg_parse_i8_val(s, len, p, &dst[i])) {
+        return false;
+      }
+    }
+    cg_skip_ws(s, len, p);
+    if (*p >= len || s[*p] != ']') {
+      return false;
+    }
+    (*p)++;
+    return true;
+  }
+  return false;
+}
+
 /* Best-effort parser for top-level non-interposable constant byte arrays:
    @name = (private|internal) [unnamed_addr|local_unnamed_addr|dso_local|hidden]... constant [N x i8] <init>[, align ...]
+   Also supports packed structs of byte arrays / i8 fields emitted by clang for zero-tailed LUTs:
+   @name = (private|internal) [mods...] constant <{ F1, F2, ... }> (<{ F1 init1, ... }> | zeroinitializer)[, align ...]
    Only `private` and `internal` linkage are accepted so link-time interposition (weak/linkonce/external)
    can never silently alter runtime values. Unrecognized or oversized globals are silently ignored so
    unrelated module tables do not break parsing; if the target function references one, lowering refuses it. */
@@ -2513,114 +2797,109 @@ static void try_parse_const_global(const char *s, size_t len, fn_t *fn) {
     return;
   }
   cg_skip_ws(s, len, &p);
-  if (p >= len || s[p] != '[') {
-    return;
-  }
-  p++;
-  cg_skip_ws(s, len, &p);
   uint32_t arr_len = 0;
-  size_t dstart = p;
-  while (p < len && s[p] >= '0' && s[p] <= '9') {
-    uint32_t d = (uint32_t)(s[p] - '0');
-    if (arr_len > MAX_CONST_GLOBAL_BYTES) {
-      return;
-    }
-    arr_len = arr_len * 10 + d;
-    p++;
-  }
-  if (p == dstart || arr_len < 1 || arr_len > MAX_CONST_GLOBAL_BYTES) {
-    return;
-  }
-  cg_skip_ws(s, len, &p);
-  if (p >= len || s[p] != 'x') {
-    return;
-  }
-  p++;
-  cg_skip_ws(s, len, &p);
-  if (p + 2 > len || s[p] != 'i' || s[p + 1] != '8') {
-    return;
-  }
-  p += 2;
-  cg_skip_ws(s, len, &p);
-  if (p >= len || s[p] != ']') {
-    return;
-  }
-  p++;
-  cg_skip_ws(s, len, &p);
   uint8_t tmp[MAX_CONST_GLOBAL_BYTES];
-  if (p + 15 <= len && memcmp(s + p, "zeroinitializer", 15) == 0 &&
-      (p + 15 == len || !is_word_char(s[p + 15]))) {
-    memset(tmp, 0, arr_len);
-    p += 15;
-  } else if (p + 2 <= len && s[p] == 'c' && s[p + 1] == '"') {
-    p += 2;
-    uint32_t count = 0;
-    while (p < len && s[p] != '"') {
-      uint8_t b = 0;
-      if (s[p] == '\\') {
-        if (p + 2 >= len) {
-          return;
-        }
-        int hi = cg_hex_nibble(s[p + 1]);
-        int lo = cg_hex_nibble(s[p + 2]);
-        if (hi < 0 || lo < 0) {
-          return;
-        }
-        b = (uint8_t)((hi << 4) | lo);
-        p += 3;
-      } else {
-        b = (uint8_t)(unsigned char)s[p++];
-      }
-      if (count >= arr_len) {
-        return;
-      }
-      tmp[count++] = b;
-    }
-    if (p >= len || s[p] != '"' || count != arr_len) {
+  if (p < len && s[p] == '[') {
+    if (!cg_parse_byte_array_type(s, len, &p, MAX_CONST_GLOBAL_BYTES, &arr_len)) {
       return;
     }
-    p++;
-  } else if (p < len && s[p] == '[') {
-    p++;
-    for (uint32_t i = 0; i < arr_len; i++) {
-      if (i > 0) {
-        cg_skip_ws(s, len, &p);
+    if (!cg_parse_byte_array_init(s, len, &p, arr_len, tmp)) {
+      return;
+    }
+  } else if (p + 2 <= len && s[p] == '<' && s[p + 1] == '{') {
+    /* Packed struct of [Ni x i8] and/or i8 fields (no padding). */
+    p += 2;
+    bool field_is_array[MAX_CONST_GLOBAL_BYTES];
+    uint32_t field_len[MAX_CONST_GLOBAL_BYTES];
+    uint32_t field_count = 0;
+    uint32_t total_len = 0;
+    for (;;) {
+      cg_skip_ws(s, len, &p);
+      if (field_count > 0) {
+        if (p + 2 <= len && s[p] == '}' && s[p + 1] == '>') {
+          p += 2;
+          break;
+        }
         if (p >= len || s[p] != ',') {
           return;
         }
         p++;
+        cg_skip_ws(s, len, &p);
+      }
+      if (field_count >= MAX_CONST_GLOBAL_BYTES || total_len >= MAX_CONST_GLOBAL_BYTES) {
+        return;
+      }
+      uint32_t rem = MAX_CONST_GLOBAL_BYTES - total_len;
+      if (p < len && s[p] == '[') {
+        uint32_t flen = 0;
+        if (!cg_parse_byte_array_type(s, len, &p, rem, &flen)) {
+          return;
+        }
+        field_is_array[field_count] = true;
+        field_len[field_count] = flen;
+        total_len += flen;
+        field_count++;
+      } else if (p + 2 <= len && s[p] == 'i' && s[p + 1] == '8' &&
+                 (p + 2 == len || !is_word_char(s[p + 2]))) {
+        p += 2;
+        field_is_array[field_count] = false;
+        field_len[field_count] = 1;
+        total_len += 1;
+        field_count++;
+      } else {
+        return;
+      }
+    }
+    if (field_count == 0 || total_len < 1 || total_len > MAX_CONST_GLOBAL_BYTES) {
+      return;
+    }
+    arr_len = total_len;
+    cg_skip_ws(s, len, &p);
+    if (p + 15 <= len && memcmp(s + p, "zeroinitializer", 15) == 0 &&
+        (p + 15 == len || !is_word_char(s[p + 15]))) {
+      memset(tmp, 0, arr_len);
+      p += 15;
+    } else if (p + 2 <= len && s[p] == '<' && s[p + 1] == '{') {
+      p += 2;
+      uint32_t off = 0;
+      for (uint32_t fi = 0; fi < field_count; fi++) {
+        if (fi > 0) {
+          cg_skip_ws(s, len, &p);
+          if (p >= len || s[p] != ',') {
+            return;
+          }
+          p++;
+        }
+        cg_skip_ws(s, len, &p);
+        if (field_is_array[fi]) {
+          uint32_t vlen = 0;
+          if (!cg_parse_byte_array_type(s, len, &p, MAX_CONST_GLOBAL_BYTES, &vlen) ||
+              vlen != field_len[fi]) {
+            return;
+          }
+          if (!cg_parse_byte_array_init(s, len, &p, vlen, tmp + off)) {
+            return;
+          }
+        } else {
+          if (p + 2 > len || s[p] != 'i' || s[p + 1] != '8' ||
+              (p + 2 < len && is_word_char(s[p + 2]))) {
+            return;
+          }
+          p += 2;
+          if (!cg_parse_i8_val(s, len, &p, &tmp[off])) {
+            return;
+          }
+        }
+        off += field_len[fi];
       }
       cg_skip_ws(s, len, &p);
-      if (p + 2 > len || s[p] != 'i' || s[p + 1] != '8' ||
-          (p + 2 < len && is_word_char(s[p + 2]))) {
+      if (p + 2 > len || s[p] != '}' || s[p + 1] != '>') {
         return;
       }
       p += 2;
-      cg_skip_ws(s, len, &p);
-      bool neg = false;
-      if (p < len && s[p] == '-') {
-        neg = true;
-        p++;
-      }
-      size_t vstart = p;
-      uint32_t val = 0;
-      while (p < len && s[p] >= '0' && s[p] <= '9') {
-        val = val * 10 + (uint32_t)(s[p] - '0');
-        if (val > 256) {
-          return;
-        }
-        p++;
-      }
-      if (p == vstart || (neg ? val > 128 : val > 255)) {
-        return;
-      }
-      tmp[i] = neg ? (uint8_t)(0U - val) : (uint8_t)val;
-    }
-    cg_skip_ws(s, len, &p);
-    if (p >= len || s[p] != ']') {
+    } else {
       return;
     }
-    p++;
   } else {
     return;
   }
@@ -2721,13 +3000,477 @@ static void validate_returned_param(const fn_t *fn) {
   }
 }
 
-static fn_t *parse_module_text(const char *path, const char *text, size_t len, const char *fn_name) {
+static opnd_t make_const_opnd(uint32_t bits, u128 val);
+
+static fn_t *parse_module_fn(const char *path, const char *text, size_t len, const char *fn_name,
+                             out_cfg_t out_cfg, bool require_local_linkage, int call_line,
+                             const char **call_stack, int depth, int *inline_seq, int *inline_count);
+
+static opnd_t inline_opnd(opnd_t o, const fn_t *callee, const ins_t *call, int seq) {
+  if (o.ref == NULL) {
+    return o;
+  }
+  for (int j = 0; j < callee->arg_count; j++) {
+    if (same_local_name(o.ref + 1, callee->args[j].name + 1)) {
+      return call->call_args[j];
+    }
+  }
+  opnd_t res = o;
+  res.ref = fmt_text("%%__inl_r_%d_%s", seq, o.ref + 1);
+  return res;
+}
+
+static const char *inline_label(const char *lbl, int seq) {
+  return fmt_text("__inl_b_%d_%s", seq, lbl);
+}
+
+static bool inline_seq_in_use(const fn_t *fn, int seq) {
+  const char *pb = fmt_text("__inl_b_%d_", seq);
+  const char *pc = fmt_text("__inl_c_%d", seq);
+  const char *pr = fmt_text("%%__inl_r_%d_", seq);
+  const char *pt = fmt_text("%%__inl_t_%d_", seq);
+  size_t lb = strlen(pb), lr = strlen(pr), lt = strlen(pt);
+  for (int b = 0; b < fn->block_count; b++) {
+    const char *lbl = fn->blocks[b].label;
+    if (strcmp(lbl, pc) == 0 || strncmp(lbl, pb, lb) == 0) {
+      return true;
+    }
+  }
+  for (int i = 0; i < fn->arg_count; i++) {
+    const char *nm = fn->args[i].name;
+    if (strncmp(nm, pr, lr) == 0 || strncmp(nm, pt, lt) == 0) {
+      return true;
+    }
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    const char *dst = fn->ins[i].dst;
+    if (dst != NULL && (strncmp(dst, pr, lr) == 0 || strncmp(dst, pt, lt) == 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ptr_is_guaranteed_defined(fn_t *fn, const char *ref, int depth) {
+  if (ref == NULL || ref[0] != '%') {
+    return false;
+  }
+  for (int i = 0; i < fn->arg_count; i++) {
+    if (fn->args[i].ty.kind == TY_PTR && same_local_name(fn->args[i].name + 1, ref + 1)) {
+      /* Inside a nested callee, propagate the inner noundef requirement onto this callee's
+         parameter so the outer caller boundary checks it before substituting any derived pointer. */
+      if (depth > 0) {
+        fn->args[i].is_noundef = true;
+      }
+      return true;
+    }
+  }
+  for (int i = 0; i < fn->ins_count; i++) {
+    if (fn->ins[i].op == OP_ALLOCA && fn->ins[i].dst != NULL &&
+        same_local_name(fn->ins[i].dst + 1, ref + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool ptr_may_derive_from_alloca(const fn_t *fn, const char *ref) {
+  const char *cur = ref;
+  for (int step = 0; step <= fn->ins_count && cur != NULL && cur[0] == '%'; step++) {
+    for (int i = 0; i < fn->arg_count; i++) {
+      if (fn->args[i].ty.kind == TY_PTR && same_local_name(fn->args[i].name + 1, cur + 1)) {
+        return false;
+      }
+    }
+    const ins_t *def = NULL;
+    for (int i = 0; i < fn->ins_count; i++) {
+      if (fn->ins[i].dst != NULL && same_local_name(fn->ins[i].dst + 1, cur + 1)) {
+        def = &fn->ins[i];
+        break;
+      }
+    }
+    if (def == NULL) {
+      return true;
+    }
+    if (def->op == OP_ALLOCA) {
+      return true;
+    }
+    if (def->op == OP_GEP) {
+      if (def->global_name != NULL) {
+        return false;
+      }
+      cur = def->a.ref;
+      continue;
+    }
+    return true;
+  }
+  return true;
+}
+
+static void inl_push_ins(ins_t *out, int *out_count, int cap, const ins_t *ins) {
+  if (*out_count >= cap) {
+    unsupported(ins->line, "more than %d instructions after inlining", MAX_INSTRUCTIONS);
+  }
+  out[(*out_count)++] = *ins;
+}
+
+static void rewrite_phi_incoming(ins_t *ins, const char *old_lbl, const char *new_lbl) {
+  if (ins->op != OP_PHI) {
+    return;
+  }
+  bool changed = false;
+  for (int j = 0; j < ins->incoming_count; j++) {
+    if (same_local_name(ins->incoming_label[j], old_lbl)) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  const char **labels = arena_alloc(sizeof(char *) * (size_t)ins->incoming_count);
+  for (int j = 0; j < ins->incoming_count; j++) {
+    labels[j] = same_local_name(ins->incoming_label[j], old_lbl) ? new_lbl : ins->incoming_label[j];
+  }
+  ins->incoming_label = labels;
+}
+
+/* Inline calls to same-module `internal`/`private` helper functions (non-recursive, bounded depth). */
+static void lower_inline_calls(fn_t *fn, const char *path, const char *text, size_t len,
+                               const attr_table_t *attr_table, const char **call_stack, int depth,
+                               int *inline_seq, int *inline_count) {
+  for (;;) {
+    int call_block = -1;
+    int call_pos = -1;
+    for (int b = 0; b < fn->block_count && call_block < 0; b++) {
+      for (int k = 0; k < fn->blocks[b].count; k++) {
+        if (fn->ins[fn->blocks[b].first + k].op == OP_USER_CALL) {
+          call_block = b;
+          call_pos = k;
+          break;
+        }
+      }
+    }
+    if (call_block < 0) {
+      return;
+    }
+    const ins_t *call = &fn->ins[fn->blocks[call_block].first + call_pos];
+    if (*inline_count >= MAX_INLINE_CALLS) {
+      unsupported(call->line, "more than %d inlined calls", MAX_INLINE_CALLS);
+    }
+    (*inline_count)++;
+    for (int d = 0; d <= depth; d++) {
+      if (strcmp(call_stack[d], call->callee_name) == 0) {
+        unsupported(call->line, "recursive call to '@%s' is not supported", call->callee_name);
+      }
+    }
+    if (depth + 1 > MAX_INLINE_DEPTH) {
+      unsupported(call->line, "inlining depth exceeds %d at call to '@%s'", MAX_INLINE_DEPTH, call->callee_name);
+    }
+    call_stack[depth + 1] = call->callee_name;
+    out_cfg_t no_out = {-1, 0, OUT_INIT_POISON};
+    fn_t *callee = parse_module_fn(path, text, len, call->callee_name, no_out, true, call->line,
+                                   call_stack, depth + 1, inline_seq, inline_count);
+    if (callee->cconv != call->call_cconv) {
+      unsupported(call->line, "calling convention mismatch in call to '@%s'", call->callee_name);
+    }
+    if (callee->ret_void || !ty_eq(callee->ret_ty, call->ty)) {
+      unsupported(call->line, "return type mismatch in call to '@%s'", call->callee_name);
+    }
+    if (callee->arg_count != call->call_arg_count) {
+      unsupported(call->line, "argument count mismatch in call to '@%s' (expected %d, got %d)",
+                  call->callee_name, callee->arg_count, call->call_arg_count);
+    }
+    int ptr_arg_count = 0;
+    bool any_ptr_readonly = false;
+    bool any_ptr_readnone = false;
+    bool any_ptr_noalias = false;
+    for (int j = 0; j < callee->arg_count; j++) {
+      if (!ty_eq(callee->args[j].ty, call->call_arg_ty[j])) {
+        unsupported(call->line, "argument type mismatch for parameter %d in call to '@%s'", j, call->callee_name);
+      }
+      if (call->call_arg_ty[j].kind == TY_PTR) {
+        ptr_arg_count++;
+        if ((call->call_arg_noundef[j] || callee->args[j].is_noundef) &&
+            !ptr_is_guaranteed_defined(fn, call->call_args[j].ref, depth)) {
+          unsupported(call->line, "potentially poison pointer passed to noundef parameter %d of '@%s'", j,
+                      call->callee_name);
+        }
+        if (call->is_tail_call && ptr_may_derive_from_alloca(fn, call->call_args[j].ref)) {
+          unsupported(call->line, "tail call passing caller alloca to '@%s' is undefined behaviour (not supported)",
+                      call->callee_name);
+        }
+        if (call->call_arg_readonly[j] || callee->args[j].is_readonly) {
+          any_ptr_readonly = true;
+        }
+        if (call->call_arg_readnone[j] || callee->args[j].is_readnone) {
+          any_ptr_readnone = true;
+        }
+        if (call->call_arg_noalias[j] || callee->args[j].is_noalias) {
+          any_ptr_noalias = true;
+        }
+      }
+    }
+
+    bool call_forbids_read = false;
+    bool call_forbids_write = false;
+    for (int g = 0; g < call->call_attr_group_count; g++) {
+      inspect_attr_group(attr_table, call->call_attr_groups[g], call->line, true, &call_forbids_read,
+                         &call_forbids_write);
+    }
+    bool callee_reads = false;
+    bool callee_writes = false;
+    for (int i = 0; i < callee->ins_count; i++) {
+      const ins_t *ci = &callee->ins[i];
+      if (ci->op == OP_ALLOCA) {
+        unsupported(call->line, "inlining a callee with alloca ('@%s') is not supported", call->callee_name);
+      }
+      if (ci->op == OP_LOAD && ci->global_name == NULL) {
+        callee_reads = true;
+      }
+      if (ci->op == OP_STORE || (ci->op == OP_MEMSET && ci->memset_len > 0)) {
+        callee_writes = true;
+      }
+    }
+    if (callee_reads && (callee->forbids_argmem_read || call_forbids_read)) {
+      unsupported(call->line, "call-site or callee attribute forbids memory reads in '@%s'", call->callee_name);
+    }
+    if (callee_writes && (callee->forbids_argmem_write || call_forbids_write)) {
+      unsupported(call->line, "call-site or callee attribute forbids memory writes in '@%s'", call->callee_name);
+    }
+    if (callee_reads && any_ptr_readnone) {
+      unsupported(call->line, "memory read in '@%s' with readnone pointer parameter is not supported",
+                  call->callee_name);
+    }
+    if (callee_writes && (any_ptr_readonly || any_ptr_readnone)) {
+      unsupported(call->line, "memory write in '@%s' with readonly/readnone pointer parameter is not supported",
+                  call->callee_name);
+    }
+    if (callee_writes && ptr_arg_count >= 2 && any_ptr_noalias) {
+      unsupported(call->line, "noalias pointer argument with memory write in '@%s' is not supported",
+                  call->callee_name);
+    }
+
+    while (inline_seq_in_use(fn, *inline_seq)) {
+      (*inline_seq)++;
+    }
+    int seq = (*inline_seq)++;
+    const char *orig_lbl = fn->blocks[call_block].label;
+    const char *cont_lbl = fmt_text("__inl_c_%d", seq);
+    const char *callee_entry_lbl = inline_label(callee->blocks[0].label, seq);
+
+    int need_ins = fn->ins_count + callee->ins_count + callee->arg_count + 8;
+    int need_blocks = fn->block_count + callee->block_count + 1;
+    if (need_ins > MAX_INSTRUCTIONS) {
+      unsupported(call->line, "more than %d instructions after inlining", MAX_INSTRUCTIONS);
+    }
+    if (need_blocks > MAX_BLOCKS) {
+      unsupported(call->line, "more than %d basic blocks after inlining", MAX_BLOCKS);
+    }
+    ins_t *new_ins = arena_alloc(sizeof(ins_t) * (size_t)need_ins);
+    block_t *new_blocks = arena_alloc(sizeof(block_t) * (size_t)need_blocks);
+    int new_ins_count = 0;
+    int new_block_count = 0;
+
+    opnd_t *ret_vals = arena_alloc(sizeof(opnd_t) * MAX_PHI_INCOMING);
+    const char **ret_labels = arena_alloc(sizeof(char *) * MAX_PHI_INCOMING);
+    int ret_count = 0;
+
+    for (int b = 0; b < fn->block_count; b++) {
+      if (b != call_block) {
+        int first = new_ins_count;
+        for (int k = 0; k < fn->blocks[b].count; k++) {
+          ins_t copy = fn->ins[fn->blocks[b].first + k];
+          rewrite_phi_incoming(&copy, orig_lbl, cont_lbl);
+          inl_push_ins(new_ins, &new_ins_count, need_ins, &copy);
+        }
+        new_blocks[new_block_count].label = fn->blocks[b].label;
+        new_blocks[new_block_count].first = first;
+        new_blocks[new_block_count].count = new_ins_count - first;
+        new_blocks[new_block_count].label_line = fn->blocks[b].label_line;
+        new_block_count++;
+        continue;
+      }
+
+      /* 1. Pre-call prefix block (keeps orig_lbl). */
+      int pre_first = new_ins_count;
+      for (int k = 0; k < call_pos; k++) {
+        ins_t copy = fn->ins[fn->blocks[b].first + k];
+        inl_push_ins(new_ins, &new_ins_count, need_ins, &copy);
+      }
+      for (int j = 0; j < callee->arg_count; j++) {
+        if ((call->call_arg_noundef[j] || callee->args[j].is_noundef) && call->call_arg_ty[j].kind == TY_INT) {
+          ins_t nd = {0};
+          nd.op = OP_OR;
+          nd.line = call->line;
+          nd.dst = fmt_text("%%__inl_t_%d_argnd_%d", seq, j);
+          nd.ty = call->call_arg_ty[j];
+          nd.a = call->call_args[j];
+          nd.b = make_const_opnd(nd.ty.bits, 0);
+          nd.result_noundef = true;
+          inl_push_ins(new_ins, &new_ins_count, need_ins, &nd);
+        }
+      }
+      ins_t br_entry = {0};
+      br_entry.op = OP_BR;
+      br_entry.line = call->line;
+      br_entry.target_true = callee_entry_lbl;
+      inl_push_ins(new_ins, &new_ins_count, need_ins, &br_entry);
+      new_blocks[new_block_count].label = orig_lbl;
+      new_blocks[new_block_count].first = pre_first;
+      new_blocks[new_block_count].count = new_ins_count - pre_first;
+      new_blocks[new_block_count].label_line = fn->blocks[b].label_line;
+      new_block_count++;
+
+      /* 2. Callee blocks (alpha-renamed, OP_RET rewritten to OP_BR cont_lbl). */
+      for (int cb = 0; cb < callee->block_count; cb++) {
+        const char *cb_lbl = inline_label(callee->blocks[cb].label, seq);
+        int cb_first = new_ins_count;
+        for (int ck = 0; ck < callee->blocks[cb].count; ck++) {
+          ins_t ci = callee->ins[callee->blocks[cb].first + ck];
+          if (ci.op == OP_RET) {
+            if (ret_count >= MAX_PHI_INCOMING) {
+              unsupported(call->line, "callee '@%s' has more than %d returns", call->callee_name, MAX_PHI_INCOMING);
+            }
+            ret_vals[ret_count] = inline_opnd(ci.a, callee, call, seq);
+            ret_labels[ret_count] = cb_lbl;
+            ret_count++;
+            ins_t br_cont = {0};
+            br_cont.op = OP_BR;
+            br_cont.line = ci.line;
+            br_cont.target_true = cont_lbl;
+            inl_push_ins(new_ins, &new_ins_count, need_ins, &br_cont);
+            continue;
+          }
+          if (ci.dst != NULL) {
+            ci.dst = fmt_text("%%__inl_r_%d_%s", seq, ci.dst + 1);
+          }
+          ci.a = inline_opnd(ci.a, callee, call, seq);
+          ci.b = inline_opnd(ci.b, callee, call, seq);
+          ci.c = inline_opnd(ci.c, callee, call, seq);
+          for (int t = 0; t < ci.tbl_count; t++) {
+            ci.tbl[t] = inline_opnd(ci.tbl[t], callee, call, seq);
+          }
+          if (ci.op == OP_PHI) {
+            opnd_t *inc = arena_alloc(sizeof(opnd_t) * (size_t)ci.incoming_count);
+            const char **lbls = arena_alloc(sizeof(char *) * (size_t)ci.incoming_count);
+            for (int j = 0; j < ci.incoming_count; j++) {
+              inc[j] = inline_opnd(ci.incoming[j], callee, call, seq);
+              lbls[j] = inline_label(ci.incoming_label[j], seq);
+            }
+            ci.incoming = inc;
+            ci.incoming_label = lbls;
+          }
+          if (ci.target_true != NULL) {
+            ci.target_true = inline_label(ci.target_true, seq);
+          }
+          if (ci.target_false != NULL) {
+            ci.target_false = inline_label(ci.target_false, seq);
+          }
+          if (ci.op == OP_SWITCH && ci.case_count > 0) {
+            const char **cl = arena_alloc(sizeof(char *) * (size_t)ci.case_count);
+            for (int j = 0; j < ci.case_count; j++) {
+              cl[j] = inline_label(ci.case_label[j], seq);
+            }
+            ci.case_label = cl;
+          }
+          inl_push_ins(new_ins, &new_ins_count, need_ins, &ci);
+        }
+        new_blocks[new_block_count].label = cb_lbl;
+        new_blocks[new_block_count].first = cb_first;
+        new_blocks[new_block_count].count = new_ins_count - cb_first;
+        new_blocks[new_block_count].label_line = callee->blocks[cb].label_line;
+        new_block_count++;
+      }
+
+      if (ret_count == 0) {
+        unsupported(call->line, "callee '@%s' has no ret instruction", call->callee_name);
+      }
+
+      /* 3. Post-call continuation block (cont_lbl). */
+      int post_first = new_ins_count;
+      bool need_callee_chk = callee->ret_range.present || callee->ret_noundef;
+      bool need_call_chk = call->result_range.present || call->result_noundef;
+      const char *merge_dst = (need_callee_chk || need_call_chk) ? fmt_text("%%__inl_t_%d_ret", seq) : call->dst;
+
+      if (ret_count == 1) {
+        ins_t mv = {0};
+        mv.op = OP_OR;
+        mv.line = call->line;
+        mv.dst = merge_dst;
+        mv.ty = call->ty;
+        mv.a = ret_vals[0];
+        mv.b = make_const_opnd(call->ty.bits, 0);
+        inl_push_ins(new_ins, &new_ins_count, need_ins, &mv);
+      } else {
+        ins_t phi = {0};
+        phi.op = OP_PHI;
+        phi.line = call->line;
+        phi.dst = merge_dst;
+        phi.ty = call->ty;
+        phi.incoming_count = ret_count;
+        phi.incoming = ret_vals;
+        phi.incoming_label = ret_labels;
+        inl_push_ins(new_ins, &new_ins_count, need_ins, &phi);
+      }
+
+      const char *cur_ref = merge_dst;
+      if (need_callee_chk) {
+        const char *next_dst = need_call_chk ? fmt_text("%%__inl_t_%d_ret2", seq) : call->dst;
+        ins_t chk = {0};
+        chk.op = OP_OR;
+        chk.line = call->line;
+        chk.dst = next_dst;
+        chk.ty = call->ty;
+        chk.a = (opnd_t){cur_ref, NULL, NULL, 0};
+        chk.b = make_const_opnd(call->ty.bits, 0);
+        chk.result_range = callee->ret_range;
+        chk.result_noundef = callee->ret_noundef;
+        inl_push_ins(new_ins, &new_ins_count, need_ins, &chk);
+        cur_ref = next_dst;
+      }
+      if (need_call_chk) {
+        ins_t chk = {0};
+        chk.op = OP_OR;
+        chk.line = call->line;
+        chk.dst = call->dst;
+        chk.ty = call->ty;
+        chk.a = (opnd_t){cur_ref, NULL, NULL, 0};
+        chk.b = make_const_opnd(call->ty.bits, 0);
+        chk.result_range = call->result_range;
+        chk.result_noundef = call->result_noundef;
+        inl_push_ins(new_ins, &new_ins_count, need_ins, &chk);
+      }
+
+      for (int k = call_pos + 1; k < fn->blocks[b].count; k++) {
+        ins_t copy = fn->ins[fn->blocks[b].first + k];
+        inl_push_ins(new_ins, &new_ins_count, need_ins, &copy);
+      }
+      new_blocks[new_block_count].label = cont_lbl;
+      new_blocks[new_block_count].first = post_first;
+      new_blocks[new_block_count].count = new_ins_count - post_first;
+      new_blocks[new_block_count].label_line = call->line;
+      new_block_count++;
+    }
+
+    fn->ins = new_ins;
+    fn->ins_count = new_ins_count;
+    fn->blocks = new_blocks;
+    fn->block_count = new_block_count;
+  }
+}
+
+static fn_t *parse_module_fn(const char *path, const char *text, size_t len, const char *fn_name,
+                             out_cfg_t out_cfg, bool require_local_linkage, int call_line,
+                             const char **call_stack, int depth, int *inline_seq, int *inline_count) {
   g_file = path;
-  check_input_bytes(text, len);
+  if (depth == 0) {
+    check_input_bytes(text, len);
+  }
   fn_t *fn = arena_alloc(sizeof(fn_t));
-  fn->out_param = g_out_cfg.param;
-  fn->out_bytes = g_out_cfg.bytes;
-  fn->out_init = g_out_cfg.init;
+  fn->out_param = out_cfg.param;
+  fn->out_bytes = out_cfg.bytes;
+  fn->out_init = out_cfg.init;
   fn->returned_param = -1;
   fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
   fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
@@ -2776,7 +3519,9 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
         continue;
       }
       if (lead == 0 && width >= 2 && text[start] == '@') {
-        try_parse_const_global(text + start, width, fn);
+        if (depth == 0) {
+          try_parse_const_global(text + start, width, fn);
+        }
         start = end + 1;
         continue;
       }
@@ -2813,6 +3558,9 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
       fn->name = fn_name;
       fn->line = line;
       parse_define(&cur, fn);
+      if (require_local_linkage && !fn->is_local_linkage) {
+        unsupported(call_line, "call to '@%s' is not supported", fn_name);
+      }
       fn->blocks[0].label = entry_label(fn);
       fn->blocks[0].label_line = line;
       fn->block_count = 1;
@@ -2870,6 +3618,9 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
     fn->blocks[fn->block_count - 1].count++;
   }
   if (fn->name == NULL) {
+    if (require_local_linkage) {
+      unsupported(call_line, "call to '@%s' is not supported", fn_name);
+    }
     unsupported(0, "function '%s' not found", fn_name);
   }
   if (!done) {
@@ -2882,6 +3633,11 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
     unsupported(0, "big-endian datalayout is not supported");
   }
   validate_returned_param(fn);
+  lower_inline_calls(fn, path, text, len, &attr_table, call_stack, depth, inline_seq, inline_count);
+  if (depth > 0) {
+    validate_fn_attr_groups(&attr_table, fn);
+    return fn;
+  }
   lower_ovf(fn);
   lower_ptestz(fn);
   lower_pternlog(fn);
@@ -2894,6 +3650,14 @@ static fn_t *parse_module_text(const char *path, const char *text, size_t len, c
   resolve_slots(fn);
   validate_fn_attr_groups(&attr_table, fn);
   return fn;
+}
+
+static fn_t *parse_module_text(const char *path, const char *text, size_t len, const char *fn_name) {
+  const char *call_stack[MAX_INLINE_DEPTH + 2];
+  call_stack[0] = fn_name;
+  int inline_seq = 0;
+  int inline_count = 0;
+  return parse_module_fn(path, text, len, fn_name, g_out_cfg, false, 0, call_stack, 0, &inline_seq, &inline_count);
 }
 
 static fn_t *parse_module(const char *path, const char *fn_name) {

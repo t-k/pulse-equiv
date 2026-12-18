@@ -4,3 +4,7 @@ cstring	n256	var_i8_zext64	checked	mutated
 array_lit	n64	var_i64_masked	smt	equal
 cstring	n100	oob_var	checked	equal
 zeroinit	n4	const_idx	checked	equal
+packed_zero_tail	n256	var_i8_zext64	checked	equal
+packed_zero_tail	n256	var_i8_zext64	checked	mutated
+packed_mixed	n64	var_i64_masked	smt	equal
+packed_mixed	n100	oob_var	checked	equal

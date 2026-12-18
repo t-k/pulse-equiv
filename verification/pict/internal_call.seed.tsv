@@ -1,0 +1,6 @@
+CCONV	CALL_KIND	LINKAGE	CALLEE_SHAPE	PATH
+fastcc	tail_call	internal	ret_range	checked
+fastcc	tail_call	internal	multi_block_phi	checked
+none	call	private	nested_call	smt
+coldcc	notail_call	internal	single_block	checked
+ccc	call	private	single_block	smt

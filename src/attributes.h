@@ -240,47 +240,52 @@ static void parse_fn_trailing_attrs(cur_t *cur, fn_t *fn) {
   }
 }
 
+static void inspect_attr_group(const attr_table_t *table, uint32_t id, int ref_line, bool allow_write,
+                               bool *forbids_read, bool *forbids_write) {
+  const attr_group_def_t *def = NULL;
+  for (int i = 0; i < table->count; i++) {
+    if (table->defs[i].id == id) {
+      def = &table->defs[i];
+      break;
+    }
+  }
+  if (def == NULL) {
+    unsupported(ref_line, "undefined attribute group #%u", id);
+  }
+  if (def->duplicate) {
+    unsupported(def->line, "duplicate definition of attribute group #%u", id);
+  }
+  cur_t cur = tokenize(def->text, def->len, def->line);
+  expect(&cur, "attributes");
+  expect(&cur, "#");
+  (void)parse_small(&cur, "an attribute group number");
+  expect(&cur, "=");
+  expect(&cur, "{");
+  while (cur.pos < cur.count && strcmp(peek(&cur), "}") != 0) {
+    parse_attr_item(&cur, forbids_read, forbids_write, allow_write, true);
+  }
+  expect(&cur, "}");
+  if (cur.pos != cur.count) {
+    unsupported(def->line, "unexpected token '%s' after attribute group #%u", peek(&cur), id);
+  }
+}
+
 static void validate_fn_attr_groups(const attr_table_t *table, fn_t *fn) {
   for (int r = 0; r < fn->attr_group_count; r++) {
     uint32_t id = fn->attr_groups[r];
     int ref_line = fn->attr_group_lines[r];
-    const attr_group_def_t *def = NULL;
-    for (int i = 0; i < table->count; i++) {
-      if (table->defs[i].id == id) {
-        def = &table->defs[i];
-        break;
-      }
-    }
-    if (def == NULL) {
-      unsupported(ref_line, "undefined attribute group #%u", id);
-    }
-    if (def->duplicate) {
-      unsupported(def->line, "duplicate definition of attribute group #%u", id);
-    }
-    cur_t cur = tokenize(def->text, def->len, def->line);
-    expect(&cur, "attributes");
-    expect(&cur, "#");
-    (void)parse_small(&cur, "an attribute group number");
-    expect(&cur, "=");
-    expect(&cur, "{");
     bool dummy_read = false;
     bool dummy_write = false;
     bool *read_ptr = fn->attr_group_is_call[r] ? &dummy_read : &fn->forbids_argmem_read;
     bool *write_ptr = fn->attr_group_is_call[r] ? &dummy_write : &fn->forbids_argmem_write;
-    while (cur.pos < cur.count && strcmp(peek(&cur), "}") != 0) {
-      parse_attr_item(&cur, read_ptr, write_ptr, fn->out_bytes > 0, true);
-    }
-    expect(&cur, "}");
-    if (cur.pos != cur.count) {
-      unsupported(def->line, "unexpected token '%s' after attribute group #%u", peek(&cur), id);
-    }
+    inspect_attr_group(table, id, ref_line, fn->out_bytes > 0, read_ptr, write_ptr);
     if (fn->attr_group_is_memset[r] && dummy_write) {
       unsupported(ref_line, "memset call-site attribute group #%u forbids memory writes", id);
     }
   }
   if (fn->forbids_argmem_read) {
     for (int i = 0; i < fn->ins_count; i++) {
-      if (fn->ins[i].op == OP_LOAD && fn->ins[i].slot1 <= 0) {
+      if (fn->ins[i].op == OP_LOAD && fn->ins[i].global_name == NULL && fn->ins[i].slot1 <= 0) {
         unsupported(fn->ins[i].line,
                     "function attribute forbids argument-memory reads, but body loads from argument pointer");
       }

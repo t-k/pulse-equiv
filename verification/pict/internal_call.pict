@@ -1,0 +1,6 @@
+# Pairwise test matrix for calling conventions and internal/private helper inlining.
+CCONV:        none, ccc, fastcc, coldcc
+CALL_KIND:    call, tail_call, notail_call
+LINKAGE:      internal, private
+CALLEE_SHAPE: single_block, multi_block_phi, nested_call, ret_range
+PATH:         smt, checked

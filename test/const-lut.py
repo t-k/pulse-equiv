@@ -15,6 +15,7 @@ PICT_TSV = os.path.join(ROOT, "verification", "pict", "const_lut.tsv")
 CLANG = os.environ.get("PEQUIV_CC", "/usr/bin/clang")
 DL = 'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n\n'
 HAS_CHECKER = os.path.isfile(PAIR_CHECKER) and os.access(PAIR_CHECKER, os.X_OK)
+REQUIRE_CHECKER = os.environ.get("PEQUIV_REQUIRE_CHECKER") == "1"
 
 SIZES = {"n4": 4, "n64": 64, "n100": 100, "n256": 256}
 
@@ -67,6 +68,24 @@ def format_global(init_kind, table):
         # Include signed representation for >= 128 to exercise negative i8 parsing too.
         items = ", ".join(f"i8 {b - 256 if b >= 128 else b}" for b in table)
         return f"@lut = private unnamed_addr constant [{n} x i8] [{items}], align 1\n\n"
+    if init_kind == "packed_zero_tail":
+        # bucket_table always has table[0] == 0, so split into [1 x i8] zeroinitializer + [n-1 x i8] c"...".
+        assert table[0] == 0 and n >= 2
+        esc = "".join(f"\\{b:02X}" for b in table[1:])
+        return (
+            f"@lut = internal unnamed_addr constant <{{ [1 x i8], [{n - 1} x i8] }}> "
+            f'<{{ [1 x i8] zeroinitializer, [{n - 1} x i8] c"{esc}" }}>, align 1\n\n'
+        )
+    if init_kind == "packed_mixed":
+        # Exercise zeroinitializer, scalar i8, array literal [i8 ...], and c"..." in one packed struct.
+        assert table[0] == 0 and n >= 4
+        b1 = table[1] - 256 if table[1] >= 128 else table[1]
+        b2 = table[2] - 256 if table[2] >= 128 else table[2]
+        esc = "".join(f"\\{b:02X}" for b in table[3:])
+        return (
+            f"@lut = private unnamed_addr constant <{{ [1 x i8], i8, [1 x i8], [{n - 3} x i8] }}> "
+            f'<{{ [1 x i8] zeroinitializer, i8 {b1}, [1 x i8] [i8 {b2}], [{n - 3} x i8] c"{esc}" }}>, align 1\n\n'
+        )
     raise ValueError(init_kind)
 
 
@@ -246,12 +265,75 @@ uint8_t entry_bucket_bit(uint8_t count) {
     assert "[256 x i8]" in open(lut_ll).read()
     rt = run([PEQUIV, "tokens", "--fn", lut_ll, "entry_bucket_bit"])
     assert rt.returncode == 0, f"clang lut tokens fail: {rt.stderr}"
-    if HAS_CHECKER:
+    if HAS_CHECKER or REQUIRE_CHECKER:
         rc = run([CHECK_PAIR, lut_ll, "entry_bucket_bit", spec_ll, "entry_bucket_bit", "0", "16"])
         assert rc.returncode == 0 and "Equal (checked)" in rc.stdout, f"clang lut checked fail: {rc.stdout} {rc.stderr}"
         rm = run([CHECK_PAIR, lut_ll, "entry_bucket_bit", mut_ll, "entry_bucket_bit", "0", "16"])
         assert rm.returncode == 1 and "NotEqual (replayed)" in rm.stdout, f"clang lut mut fail: {rm.stdout} {rm.stderr}"
     print("PASS real_clang_lut256")
+
+
+def test_real_clang_lut256_zero_tail(td):
+    """Real Clang -O2 256-byte LUT with zero tail (emitted as packed struct <{ [123 x i8], [133 x i8] }>)."""
+    lut_ll = os.path.join(td, "id_lut.ll")
+    spec_ll = os.path.join(td, "id_spec.ll")
+    mut_ll = os.path.join(td, "id_mut.ll")
+    lut_c = """
+#include <stdbool.h>
+#include <stdint.h>
+static const uint8_t tmt_id_lut[256] = {
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0, 2,2,2,2,2,2,2,2,2,2,0,0,0,0,0,0,
+  0,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3,3,3,3,0,0,0,0,3,
+  0,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3, 3,3,3,3,3,3,3,3,3,3,3,0,0,0,0,0,
+};
+bool ident_start(uint8_t ch) { return (tmt_id_lut[ch] & 1U) != 0U; }
+bool ident_continue(uint8_t ch) { return (tmt_id_lut[ch] & 2U) != 0U; }
+"""
+    spec_c = """
+#include <stdbool.h>
+#include <stdint.h>
+bool ident_start(uint8_t ch) {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '$';
+}
+bool ident_continue(uint8_t ch) {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$';
+}
+"""
+    mut_c = spec_c.replace("ch == '$'", "ch == '@'")
+    for src, out in ((lut_c, lut_ll), (spec_c, spec_ll), (mut_c, mut_ll)):
+        r = run([CLANG, "-O2", "-fno-strict-aliasing", "-S", "-emit-llvm", "-x", "c", "-", "-o", out], input=src)
+        assert r.returncode == 0, f"clang failed: {r.stderr}"
+    ir_text = open(lut_ll).read()
+    assert "<{ [" in ir_text and "zeroinitializer }>" in ir_text, f"expected packed struct zero tail in IR:\n{ir_text}"
+    for fn in ("ident_start", "ident_continue"):
+        rt = run([PEQUIV, "tokens", "--fn", lut_ll, fn])
+        assert rt.returncode == 0, f"tokens {fn}: {rt.stderr}"
+        if HAS_CHECKER or REQUIRE_CHECKER:
+            rc = run([CHECK_PAIR, lut_ll, fn, spec_ll, fn, "0", "16"])
+            assert rc.returncode == 0 and "Equal (checked)" in rc.stdout, f"chk {fn}: {rc.stdout} {rc.stderr}"
+            rm = run([CHECK_PAIR, lut_ll, fn, mut_ll, fn, "0", "16"])
+            assert rm.returncode == 1 and "NotEqual (replayed)" in rm.stdout, f"chk mut {fn}: {rm.stdout} {rm.stderr}"
+    print("PASS real_clang_lut256_zero_tail")
+
+
+def test_packed_struct_zeroinitializer(td):
+    a_ll = os.path.join(td, "ps_zero_a.ll")
+    b_ll = os.path.join(td, "ps_zero_b.ll")
+    write_ll(a_ll, """
+@lut = internal unnamed_addr constant <{ [2 x i8], i8, [1 x i8] }> zeroinitializer, align 1
+define i8 @f(ptr %_p, i8 %x) {
+  %m = and i8 %x, 3
+  %z = zext i8 %m to i64
+  %g = getelementptr inbounds nuw [4 x i8], ptr @lut, i64 0, i64 %z
+  %v = load i8, ptr %g, align 1
+  ret i8 %v
+}
+""")
+    write_ll(b_ll, "define i8 @f(ptr %_p, i8 %x) {\n  ret i8 0\n}\n")
+    r = run([CHECK_SMT, "--a", a_ll, "f", "--b", b_ll, "f", "--bytes", "1"])
+    assert r.returncode == 0 and "verdict: OracleEqual" in r.stdout, f"ps zeroinit: {r.stdout} {r.stderr}"
+    print("PASS packed_struct_zeroinitializer")
 
 
 def test_rejections(td):
@@ -335,6 +417,46 @@ define i8 @f(ptr %_p, i8 %x) {
   ret i8 %v
 }
 """),
+        ("unpacked_struct", """
+@lut = internal constant { [2 x i8], [2 x i8] } { [2 x i8] zeroinitializer, [2 x i8] zeroinitializer }, align 1
+define i8 @f(ptr %_p, i8 %x) {
+  %g = getelementptr inbounds [4 x i8], ptr @lut, i64 0, i64 0
+  %v = load i8, ptr %g, align 1
+  ret i8 %v
+}
+"""),
+        ("packed_struct_i16_field", """
+@lut = internal constant <{ [2 x i8], i16 }> <{ [2 x i8] zeroinitializer, i16 0 }>, align 1
+define i8 @f(ptr %_p, i8 %x) {
+  %g = getelementptr inbounds [4 x i8], ptr @lut, i64 0, i64 0
+  %v = load i8, ptr %g, align 1
+  ret i8 %v
+}
+"""),
+        ("packed_struct_len_mismatch", """
+@lut = internal constant <{ [2 x i8], [2 x i8] }> <{ [3 x i8] zeroinitializer, [1 x i8] zeroinitializer }>, align 1
+define i8 @f(ptr %_p, i8 %x) {
+  %g = getelementptr inbounds [4 x i8], ptr @lut, i64 0, i64 0
+  %v = load i8, ptr %g, align 1
+  ret i8 %v
+}
+"""),
+        ("packed_struct_count_mismatch", """
+@lut = internal constant <{ [2 x i8], [2 x i8] }> <{ [2 x i8] zeroinitializer }>, align 1
+define i8 @f(ptr %_p, i8 %x) {
+  %g = getelementptr inbounds [4 x i8], ptr @lut, i64 0, i64 0
+  %v = load i8, ptr %g, align 1
+  ret i8 %v
+}
+"""),
+        ("packed_struct_oversized_257", """
+@lut = internal constant <{ [128 x i8], [129 x i8] }> zeroinitializer, align 1
+define i8 @f(ptr %_p, i8 %x) {
+  %g = getelementptr inbounds [256 x i8], ptr @lut, i64 0, i64 0
+  %v = load i8, ptr %g, align 1
+  ret i8 %v
+}
+"""),
     ]
     for name, body in cases:
         ll = os.path.join(td, f"rej_{name}.ll")
@@ -373,6 +495,8 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         test_pict_matrix(td)
         test_real_clang_lut256(td)
+        test_real_clang_lut256_zero_tail(td)
+        test_packed_struct_zeroinitializer(td)
         test_multiline_metadata_string(td)
         test_rejections(td)
     print("ALL const-lut tests passed")
