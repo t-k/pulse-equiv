@@ -3,6 +3,12 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0] - 2026-12-18
+
+### Added
+- **Packed struct constant byte LUT parsing (`try_parse_const_global`)**: accepts non-interposable (`internal`/`private`) constant packed structs of `[Ni x i8]` and `i8` fields (`<{ [123 x i8] c"...", [133 x i8] zeroinitializer }>`, mixed packed structs, and whole-struct `zeroinitializer`) up to 256 total bytes as emitted by `clang -O2` for zero-tailed 256-byte lookup tables, while refusing unpacked structs, non-`i8` fields, field-type/count mismatches, and oversized (`> 256` bytes) tables.
+- **Calling convention support (`ccc`/`fastcc`/`coldcc`) and same-module `internal`/`private` helper inlining (`lower_inline_calls`)**: parses `ccc`/`fastcc`/`coldcc` on both `define` and `call`/`tail call`/`notail call` instructions (rejecting calling-convention mismatches and non-`ccc` calls to LLVM intrinsics) and safely inlines non-recursive, bounded-depth same-module `internal`/`private` helper calls with collision-proof alpha-renaming, caller block splitting and successor `phi` rewriting, multi-return `phi` merging, and strict preservation of `noundef`, `range`, `memory(...)`, `readonly`, `readnone`, `noalias`, and `tail call` + `alloca` UB contracts without changing the F\* TCB.
+
 ## [0.9.2] - 2026-12-17
 
 ### Changed

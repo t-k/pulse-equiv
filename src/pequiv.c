@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PEQUIV_VERSION "0.9.2"
+#define PEQUIV_VERSION "0.10.0"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
