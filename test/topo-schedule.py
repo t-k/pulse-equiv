@@ -471,10 +471,10 @@ define i8 @fb_ref(ptr %p) {
 
         # 5) Data-dependent early-exit bounded loop: verifies cycle fallback preserves block-order fuel
         # Body (blk 2) < exit0 (blk 3) < exit1 (blk 4) < exit2 (blk 5):
-        # Under block-order fallback, all 4 iterations finish before exit0..exit2 run once each:
-        # entry(1) + 5*hdr + 4*body + exit0 + exit1 + exit2 = 13 steps.
-        # If exit0..exit2 were mistakenly ranked before body, each early exit would run exit0..exit2
-        # 4 times -> 1 + 5 + 4 + 4*3 = 22 steps, failing at fuel=13.
+        # Under block-order fallback, all 4 iterations finish before exit0..exit2 run once each
+        # (13 steps total). We check both tight fuel=13 and generous fuel=64 with a strict CNF
+        # variable bound (to catch any regression where cycle fallback fails and exit blocks run
+        # repeatedly under generous fuel).
         ll_early = os.path.join(tmp, "early_exit_loop.ll")
         early_ir = HEADER + """\
 define i8 @early_loop(ptr %p) {
@@ -505,13 +505,74 @@ exit2:
         with open(ll_early, "w", encoding="utf-8") as f:
             f.write(early_ir)
         r_early = run_pair(ll_early, "early_loop", ll_early, "early_loop", 4, 13)
-        if r_early.returncode == 0 and "verdict: Equal (checked)\n" in r_early.stdout:
+        r_early_gen = run_pair(ll_early, "early_loop", ll_early, "early_loop", 4, 64)
+        v_early_tight = parse_vars(r_early.stdout)
+        v_early_gen = parse_vars(r_early_gen.stdout)
+        if (
+            r_early.returncode == 0
+            and "verdict: Equal (checked)\n" in r_early.stdout
+            and r_early_gen.returncode == 0
+            and "verdict: Equal (checked)\n" in r_early_gen.stdout
+            and v_early_tight is not None
+            and v_early_gen is not None
+            and v_early_gen == v_early_tight
+        ):
             passed += 1
         else:
             fails += 1
-            print(f"FAIL early_exit_loop (tight fuel=13): rc={r_early.returncode}\n{r_early.stdout}\n{r_early.stderr}")
+            print(
+                f"FAIL early_exit_loop: tight(rc={r_early.returncode}, vars={v_early_tight}) "
+                f"gen(rc={r_early_gen.returncode}, vars={v_early_gen})\n{r_early.stdout}\n{r_early_gen.stdout}"
+            )
 
-        # 6) Reverse-order DAG with asymmetric freeze counts on two paths (different k must not merge)
+        # 6) Fallback when topological merging hits SROutOfFuel (path-local constant folding prunes
+        # a dead 8-block chain under original block order in 7 steps, whereas topological order
+        # explores the chain and exhausts fuel=7 before retrying in original order).
+        ll_fb_fuel = os.path.join(tmp, "fallback_out_of_fuel.ll")
+        chain_blks = ""
+        for ci in range(8):
+            prev = "%b0" if ci == 0 else f"%dc{ci - 1}"
+            nxt = "br label %ok" if ci == 7 else f"br label %dead{ci + 1}"
+            chain_blks += f"dead{ci}:\n  %dc{ci} = add i8 {prev}, 1\n  {nxt}\n"
+        fb_fuel_ir = HEADER + f"""\
+define i8 @fb_fuel_rev(ptr %p) {{
+  %b0 = load i8, ptr %p, align 1
+  %p1 = getelementptr inbounds i8, ptr %p, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %g = icmp eq i8 %b0, 0
+  %h = icmp eq i8 %b1, 0
+  br i1 %g, label %a, label %b
+join:
+  %pv = phi i1 [ true, %a ], [ false, %b ]
+  %q = and i1 %pv, %h
+  %r = xor i1 %pv, true
+  %bad = and i1 %q, %r
+  br i1 %bad, label %dead0, label %ok
+ok:
+  %rv = phi i8 [ %b0, %join ], [ %dc7, %dead7 ]
+  ret i8 %rv
+{chain_blks}a:
+  br label %join
+b:
+  br label %join
+}}
+
+define i8 @fb_fuel_ref(ptr %p) {{
+  %b0 = load i8, ptr %p, align 1
+  ret i8 %b0
+}}
+"""
+        with open(ll_fb_fuel, "w", encoding="utf-8") as f:
+            f.write(fb_fuel_ir)
+        r_fb_fuel = run_pair(ll_fb_fuel, "fb_fuel_rev", ll_fb_fuel, "fb_fuel_ref", 2, 7)
+        if r_fb_fuel.returncode == 0 and "verdict: Equal (checked)\n" in r_fb_fuel.stdout:
+            passed += 1
+        else:
+            fails += 1
+            print(f"FAIL fallback_out_of_fuel: rc={r_fb_fuel.returncode}\n{r_fb_fuel.stdout}\n{r_fb_fuel.stderr}")
+
+        # 7) Reverse-order DAG with asymmetric freeze counts on two paths (different k must not merge):
+        # entry(1) + left(1) + right(1) + join(k=1) + join(k=0) = 5 steps; fuel=4 must refuse, fuel=5 must pass.
         ll_frz = os.path.join(tmp, "freeze_dag.ll")
         frz_ir = HEADER + """\
 define i8 @frz_rev(ptr %p) {
@@ -538,12 +599,21 @@ define i8 @frz_ref(ptr %p) {
 """
         with open(ll_frz, "w", encoding="utf-8") as f:
             f.write(frz_ir)
-        r_frz = run_pair(ll_frz, "frz_rev", ll_frz, "frz_ref", 1, 8)
-        if r_frz.returncode == 0 and "verdict: Equal (checked)\n" in r_frz.stdout:
+        r_frz4 = run_pair(ll_frz, "frz_rev", ll_frz, "frz_ref", 1, 4)
+        r_frz5 = run_pair(ll_frz, "frz_rev", ll_frz, "frz_ref", 1, 5)
+        if (
+            r_frz4.returncode == 3
+            and "verdict: Refused (fuel exhausted: 4; try a larger --fuel)\n" in r_frz4.stdout
+            and r_frz5.returncode == 0
+            and "verdict: Equal (checked)\n" in r_frz5.stdout
+        ):
             passed += 1
         else:
             fails += 1
-            print(f"FAIL freeze_dag: rc={r_frz.returncode}\n{r_frz.stdout}\n{r_frz.stderr}")
+            print(
+                f"FAIL freeze_dag (fuel 4/5): f4(rc={r_frz4.returncode}) f5(rc={r_frz5.returncode})\n"
+                f"{r_frz4.stdout}\n{r_frz5.stdout}"
+            )
 
     print(f"topo-schedule: {passed} passed, {fails} failed")
     return 0 if fails == 0 else 1
