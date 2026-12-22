@@ -3,6 +3,11 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.1] - 2026-12-22
+
+### Changed
+- **DAG topological block scheduling in `PEquiv.Sym.Front` (`topo_rank_opt`)**: when the CFG reachable from block 0 is acyclic, checked-mode symbolic execution (`srunm_r`) now schedules frontier blocks by Kahn topological rank (using tail-recursive `PEquiv.Trie` helpers in $O((V + E) \log V)$) instead of raw block numbering, ensuring merge points wait until all predecessor paths have run. Cyclic CFGs (including self-loops) keep the original block numbering, and if topological execution runs out of fuel or hits an unsupported instruction after merging path-local constants, `srunm_r` automatically retries from the initial state in the original block order. Eliminates repeated slow-path re-execution on non-topological `clang -O2` DAGs (reducing `pulsec` `pequiv_custard_trivia_from16` from 640,019 vars / 2,086,421 clauses / 272.59s–300s timeout to 154,647 vars / 500,394 clauses, completing `Equal (checked)` within 300s even under concurrent load) without changing IR tokens, Span certificates, or the F\* soundness theorem.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

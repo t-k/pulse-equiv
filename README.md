@@ -22,8 +22,8 @@ Unlike hand-written SMT-LIB models that can drift from shipped C code, PulseEqui
 Download the tarball for your platform from [GitHub Releases](https://github.com/t-k/pulse-equiv/releases) (`linux-x86_64` or `macos-arm64`), verify `SHA256SUMS`, and extract. Each archive bundles `bin/pequiv`, `bin/pair-checker`, `bin/span-checker` (with a bundled LGPL-3.0 `lib/libgmp.*` shared library), `scripts/`, and `tools/` so both SMT checking and solver-free LRAT proof bundle replay work out of the box:
 
 ```sh
-tar -xzf pulse-equiv-v0.10.0-macos-arm64.tar.gz
-./pulse-equiv-v0.10.0-macos-arm64/bin/pequiv --version
+tar -xzf pulse-equiv-v0.10.1-macos-arm64.tar.gz
+./pulse-equiv-v0.10.1-macos-arm64/bin/pequiv --version
 ```
 
 ### Build from Source
@@ -141,7 +141,7 @@ PulseEquiv refuses unmodelled constructs rather than silently dropping semantics
 ```sh
 make test             # Core translator, attributes, report, explain, oracle, suite, compare, span-scaffold
 make test-asan        # Core + attributes under ASan + UBSan
-make test-checked     # Full Checked + Span + TCB gate (f64, outbuf, ovf, fuel, readnone, returned, nofree, pternlog, shufflevector, addp, dot, span-synth, tcb, compare, suite)
+make test-checked     # Full Checked + Span + TCB gate (f64, outbuf, ovf, fuel, readnone, returned, nofree, pternlog, shufflevector, addp, dot, const-lut, internal-call, topo-schedule, span-synth, tcb, compare, suite)
 make test-f64         # IEEE 754 binary64 & fcmp (SMT + checked)
 make test-outbuf      # Writable output buffers: poison / zero / symbolic (checked)
 make test-ovf         # llvm.{u,s}{add,sub,mul}.with.overflow + extractvalue (SMT + checked)
@@ -153,6 +153,9 @@ make test-pternlog          # AVX-512 pternlog.{d,q}.{128,256,512} lowering & 25
 make test-shufflevector     # Non-uniform constant-mask shufflevector lowering & NEON hex encode (SMT + checked)
 make test-addp              # ARM64 NEON @llvm.aarch64.neon.addp.* (vpaddq_u8 / simdjson to_bitmask, SMT + checked)
 make test-dot               # ARMv8.2-A NEON @llvm.aarch64.neon.{sdot,udot}.* (vdotq_s32 / llama.cpp Q8_0, SMT + checked)
+make test-const-lut         # Constant byte LUTs including packed struct zero-tailed tables (SMT + checked)
+make test-internal-call     # Calling conventions (ccc/fastcc/coldcc) & internal/private helper inlining (SMT + checked)
+make test-topo-schedule     # DAG topological scheduling & cyclic/fallback regression suite (checked)
 make test-span-synth  # Automatic 1-cut and 16-byte NEON SIMD 2-cut Span certificate synthesis
 make test-tcb         # TCB soundness hygiene + F* NBE fstar/tokens round-trip audit
 make test-oracle      # Independent llvm-as + native clang cross-check across test/cases.tsv
