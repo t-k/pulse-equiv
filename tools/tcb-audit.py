@@ -29,13 +29,12 @@ FSTAR = os.environ.get(
 FSTAR_CACHE = os.path.join(ROOT, "build", "fstar-cache")
 
 FORBIDDEN_PATTERNS = [
-    ("admit", re.compile(r"\badmit\b")),
-    ("assume val", re.compile(r"\bassume\s+val\b")),
-    ("assume type", re.compile(r"\bassume\s+type\b")),
-    ("admit_smt_queries", re.compile(r"admit_smt_queries")),
+    ("admit", re.compile(r"\bt?admit\w*")),
+    ("assume", re.compile(r"\b_?assume\w*")),
     ("unsafe_coerce", re.compile(r"\bunsafe_coerce\b")),
-    ("Obj.magic", re.compile(r"\bObj\.magic\b")),
+    ("magic", re.compile(r"\b(?:Obj\.)?magic\w*")),
     ("--lax", re.compile(r"--lax\b")),
+    ("--warn_error", re.compile(r"--warn_error\b")),
 ]
 
 
@@ -86,12 +85,14 @@ def require(cond, msg):
         raise RuntimeError(msg)
 
 
-def check_fstar_hygiene():
+def check_fstar_hygiene(fstar_dir=None, root=ROOT):
+    if fstar_dir is None:
+        fstar_dir = os.path.join(root, "proof", "fstar")
     files = sorted(
-        glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
-        + glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fsti"))
+        glob.glob(os.path.join(fstar_dir, "*.fst"))
+        + glob.glob(os.path.join(fstar_dir, "*.fsti"))
     )
-    require(bool(files), "no F* files found under proof/fstar/")
+    require(bool(files), f"no F* files found under {fstar_dir}")
     violations = []
     for path in files:
         with open(path, "r", encoding="utf-8") as f:
@@ -99,7 +100,7 @@ def check_fstar_hygiene():
         for label, pat in FORBIDDEN_PATTERNS:
             for m in pat.finditer(stripped):
                 line_no = stripped[: m.start()].count("\n") + 1
-                violations.append(f"{os.path.relpath(path, ROOT)}:{line_no}: forbidden '{label}'")
+                violations.append(f"{os.path.relpath(path, root)}:{line_no}: forbidden '{label}'")
     if violations:
         raise RuntimeError("F* soundness hygiene violations:\n  " + "\n  ".join(violations))
     return len(files)
@@ -164,7 +165,10 @@ def check_freshness():
     for src in [os.path.join(ROOT, "src", "pequiv.c"), os.path.join(ROOT, "src", "attributes.h")]:
         require(os.path.getmtime(src) <= peq_m, f"{PEQUIV} is older than {src}")
     chk_m = os.path.getmtime(CHECKER)
-    fstar_srcs = glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
+    fstar_srcs = (
+        glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fst"))
+        + glob.glob(os.path.join(ROOT, "proof", "fstar", "*.fsti"))
+    )
     sources = fstar_srcs + [os.path.join(ROOT, "tools", "driver.ml"), os.path.join(ROOT, "tools", "lrat_trim.ml")]
     for src in sources:
         require(os.path.getmtime(src) <= chk_m, f"{CHECKER} is older than {src}")

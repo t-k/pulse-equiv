@@ -584,6 +584,19 @@ define i8 @entry(ptr %_p, i8 %x) {
   ret i8 %r
 }
 """),
+        ("empty_explicit_entry_label", "is empty", """
+define i32 @entry(ptr %_p) {
+entry:
+next:
+  ret i32 0
+}
+"""),
+        ("returned_param_collides_explicit_entry_label", "is defined twice", """
+define i32 @entry(i32 returned %x) {
+x:
+  ret i32 %x
+}
+"""),
     ]
     for name, expected_err, body in cases:
         ll = os.path.join(td, f"rej_{name}.ll")
@@ -594,6 +607,139 @@ define i8 @entry(ptr %_p, i8 %x) {
     print(f"PASS rejections ({len(cases)} cases)")
 
 
+def test_self_loop_explicit_entry_and_many_calls(td):
+    # 1. Self-loop block calling an internal helper (single call and two calls in the same self-loop)
+    self_loop_call = os.path.join(td, "self_loop_call.ll")
+    self_loop_ref = os.path.join(td, "self_loop_ref.ll")
+    self_loop_mut = os.path.join(td, "self_loop_mut.ll")
+    write_ll(self_loop_call, """
+define internal fastcc i32 @step(i32 %x, i8 %b) {
+entry:
+  %z = zext i8 %b to i32
+  %s = add i32 %x, %z
+  ret i32 %s
+}
+define i32 @f(ptr readonly %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %acc2, %loop ]
+  %gep = getelementptr inbounds i8, ptr %p, i64 %i
+  %b = load i8, ptr %gep, align 1
+  %acc1 = call fastcc i32 @step(i32 %acc, i8 %b)
+  %acc2 = call fastcc i32 @step(i32 %acc1, i8 1)
+  %i1 = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i1, 3
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 %acc2
+}
+""")
+    write_ll(self_loop_ref, """
+define i32 @f(ptr readonly %p) {
+start:
+  %p0 = load i8, ptr %p, align 1
+  %g1 = getelementptr inbounds i8, ptr %p, i64 1
+  %p1 = load i8, ptr %g1, align 1
+  %g2 = getelementptr inbounds i8, ptr %p, i64 2
+  %p2 = load i8, ptr %g2, align 1
+  %z0 = zext i8 %p0 to i32
+  %z1 = zext i8 %p1 to i32
+  %z2 = zext i8 %p2 to i32
+  %s0 = add i32 %z0, %z1
+  %s1 = add i32 %s0, %z2
+  %s2 = add i32 %s1, 3
+  ret i32 %s2
+}
+""")
+    write_ll(self_loop_mut, """
+define i32 @f(ptr readonly %p) {
+start:
+  %p0 = load i8, ptr %p, align 1
+  %g1 = getelementptr inbounds i8, ptr %p, i64 1
+  %p1 = load i8, ptr %g1, align 1
+  %g2 = getelementptr inbounds i8, ptr %p, i64 2
+  %p2 = load i8, ptr %g2, align 1
+  %z0 = zext i8 %p0 to i32
+  %z1 = zext i8 %p1 to i32
+  %z2 = zext i8 %p2 to i32
+  %s0 = add i32 %z0, %z1
+  %s1 = add i32 %s0, %z2
+  %s2 = add i32 %s1, 4
+  ret i32 %s2
+}
+""")
+    # Self-loop is cyclic: SMT mode rejects cycles, while tokens + Checked mode prove it.
+    r_tok = run([PEQUIV, "tokens", "--fn", self_loop_call, "f"])
+    assert r_tok.returncode == 0, f"self-loop tokens failed: {r_tok.stdout} {r_tok.stderr}"
+    if HAS_CHECKER:
+        r_chk = run([CHECK_PAIR, self_loop_call, "f", self_loop_ref, "f", "3", "32"])
+        assert r_chk.returncode == 0 and "verdict: Equal (checked)" in r_chk.stdout, f"self-loop Checked equal failed: {r_chk.stdout} {r_chk.stderr}"
+        r_chk_mut = run([CHECK_PAIR, self_loop_call, "f", self_loop_mut, "f", "3", "32"])
+        assert r_chk_mut.returncode == 1 and "verdict: NotEqual (replayed)" in r_chk_mut.stdout, f"self-loop Checked mut failed: {r_chk_mut.stdout} {r_chk_mut.stderr}"
+    elif REQUIRE_CHECKER:
+        raise AssertionError("PEQUIV_REQUIRE_CHECKER=1 but build/pair-checker is missing")
+
+    # 1b. Acyclic caller + callee with explicit entry:/start: labels (both SMT and Checked)
+    exp_call = os.path.join(td, "explicit_entry_call.ll")
+    write_ll(exp_call, """
+define internal fastcc i32 @add7(i8 %b) {
+entry:
+  %z = zext i8 %b to i32
+  %s = add i32 %z, 7
+  ret i32 %s
+}
+define i32 @f(ptr readonly %p) {
+start:
+  %b = load i8, ptr %p, align 1
+  %r = call fastcc i32 @add7(i8 %b)
+  ret i32 %r
+}
+define i32 @ref(ptr readonly %p) {
+  %b = load i8, ptr %p, align 1
+  %z = zext i8 %b to i32
+  %s = add i32 %z, 7
+  ret i32 %s
+}
+""")
+    r_exp_smt = run([CHECK_SMT, "--a", exp_call, "f", "--b", exp_call, "ref", "--bytes", "1"])
+    assert r_exp_smt.returncode == 0 and "verdict: OracleEqual" in r_exp_smt.stdout, f"explicit entry SMT failed: {r_exp_smt.stdout} {r_exp_smt.stderr}"
+    if HAS_CHECKER:
+        r_exp_chk = run([CHECK_PAIR, exp_call, "f", exp_call, "ref", "1", "16"])
+        assert r_exp_chk.returncode == 0 and "verdict: Equal (checked)" in r_exp_chk.stdout, f"explicit entry Checked failed: {r_exp_chk.stdout} {r_exp_chk.stderr}"
+
+    # 2. 64 inlined calls in one function (memory efficiency & ASan/UBSan check)
+    many_ll = os.path.join(td, "many64.ll")
+    lines = [
+        "define internal fastcc i32 @inc(i32 %x) {",
+        "entry:",
+        "  %y = add i32 %x, 1",
+        "  ret i32 %y",
+        "}",
+        "define i32 @f(ptr readonly %p) {",
+        "entry:",
+        "  %b = load i8, ptr %p, align 1",
+        "  %v0 = zext i8 %b to i32",
+    ]
+    for i in range(64):
+        lines.append(f"  %v{i+1} = call fastcc i32 @inc(i32 %v{i})")
+    lines += [
+        "  ret i32 %v64",
+        "}",
+        "define i32 @ref(ptr readonly %p) {",
+        "  %b = load i8, ptr %p, align 1",
+        "  %v0 = zext i8 %b to i32",
+        "  %v64 = add i32 %v0, 64",
+        "  ret i32 %v64",
+        "}",
+    ]
+    write_ll(many_ll, "\n".join(lines) + "\n")
+    r_many = run([CHECK_SMT, "--a", many_ll, "f", "--b", many_ll, "ref", "--bytes", "1"])
+    assert r_many.returncode == 0 and "verdict: OracleEqual" in r_many.stdout, f"many64 SMT failed: {r_many.stdout} {r_many.stderr}"
+    print("PASS self-loop + explicit entry/start + 64-call inlining")
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         test_pict_matrix(td)
@@ -601,6 +747,7 @@ def main():
         test_ub_contracts(td)
         test_fresh_alpha_and_cconv_default(td)
         test_real_clang_fastcc_e2e(td)
+        test_self_loop_explicit_entry_and_many_calls(td)
         test_rejections(td)
     print("ALL internal-call tests passed")
 

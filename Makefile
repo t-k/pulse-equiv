@@ -38,6 +38,7 @@ test: build/pequiv
 	PEQUIV=build/pequiv python3 test/dot.py
 	PEQUIV=build/pequiv python3 test/internal-call.py
 	python3 test/span-scaffold.py
+	python3 test/tcb-audit-test.py
 	test/shell-abort.sh
 	test/solver-portfolio.sh
 
@@ -140,6 +141,7 @@ test-tcb: build/pequiv build/pair-checker build/span-checker
 test-checked: build/pequiv build/pair-checker build/span-checker test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-dot test-const-lut test-internal-call test-topo-schedule test-span-synth test-tcb
 	PEQUIV=build/pequiv python3 test/compare.py
 	PEQUIV=build/pequiv python3 test/suite.py
+	PEQUIV_REQUIRE_CHECKER=1 test/shell-abort.sh
 
 # Real kernels from sibling repositories (skipped with a notice when a repository is absent).
 test-consumers: build/pequiv
@@ -174,7 +176,7 @@ FSTAR_FLAGS_Sem.TestF64 = --use_nbe true
 # critical path of a slow run can be read off afterwards.
 $(FSTAR_CACHE)/PEquiv.%.fst.checked: proof/fstar/PEquiv.%.fst
 	@mkdir -p $(FSTAR_CACHE)
-	@start=$$(date +%s); $(FSTAR) $(FSTAR_FLAGS_$*) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $< && \
+	@start=$$(date +%s); $(FSTAR) --report_assumes error $(FSTAR_FLAGS_$*) --include proof/fstar --cache_dir $(FSTAR_CACHE) --cache_checked_modules $< && \
 	  echo "$* $$(( $$(date +%s) - start ))" >> build/fstar-times.txt
 	@touch $@
 

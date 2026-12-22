@@ -26,9 +26,15 @@ def host_target() -> str:
 TARGET = host_target()
 
 
-def run_suite(args):
-    env = dict(os.environ, PEQUIV=PEQUIV)
-    return subprocess.run([sys.executable, SUITE] + args, capture_output=True, text=True, env=env)
+def run_suite(args, extra_env=None, cwd=None):
+    env = dict(os.environ, PEQUIV=os.path.abspath(PEQUIV))
+    if extra_env:
+        for k, v in extra_env.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+    return subprocess.run([sys.executable, SUITE] + args, capture_output=True, text=True, env=env, cwd=cwd)
 
 
 def main() -> int:
@@ -402,6 +408,119 @@ def main() -> int:
             else:
                 print(f"FAIL suite outbuf: rc={rob.returncode} out={rob.stdout!r} err={rob.stderr!r}")
                 fails += 1
+
+            # 8. Footprint mode must be part of cache key and contract (regression: stale Equal on lhs-implied)
+            fp_c = os.path.join(tmp, "fp.c")
+            with open(fp_c, "w") as f:
+                f.write(
+                    "#include <stdint.h>\n"
+                    "uint8_t fp_a(const uint8_t *p) {\n"
+                    "  if (p[0] == 0) return 0;\n"
+                    "  return (uint8_t)(p[1] + p[2] + p[3]);\n"
+                    "}\n"
+                    "uint8_t fp_b(const uint8_t *p) {\n"
+                    "  uint8_t s = (uint8_t)(p[1] + p[2] + p[3]);\n"
+                    "  return p[0] ? s : 0;\n"
+                    "}\n"
+                )
+            m_fp = os.path.join(tmp, "fp_suite.json")
+            with open(m_fp, "w") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "suite": "footprint-cache",
+                        "base_dir": ".",
+                        "builds": {"fp": {"kind": "source", "source": "fp.c", "target": TARGET}},
+                        "checks": [
+                            {
+                                "name": "fp-checked",
+                                "mode": "checked",
+                                "a": {"build": "fp", "fn": "fp_a"},
+                                "b": {"build": "fp", "fn": "fp_b"},
+                                "bytes": 4,
+                                "fuel": 8,
+                                "expect": "Equal (checked)",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            fp_cache = os.path.join(tmp, "fp_cache")
+            fp_rep1 = os.path.join(tmp, "fp_rep1.json")
+            fp_rep2 = os.path.join(tmp, "fp_rep2.json")
+            r_fp1 = run_suite(
+                [m_fp, "--cache-dir", fp_cache, "--report", fp_rep1, "--quiet"],
+                extra_env={"PEQUIV_FOOTPRINT": None},
+            )
+            r_fp2 = run_suite(
+                [m_fp, "--cache-dir", fp_cache, "--report", fp_rep2, "--quiet"],
+                extra_env={"PEQUIV_FOOTPRINT": "lhs-implied"},
+            )
+            j_fp1 = json.loads(open(fp_rep1).read())
+            j_fp2 = json.loads(open(fp_rep2).read())
+            if (
+                r_fp1.returncode == 0
+                and j_fp1["checks"][0]["verdict"] == "Equal (checked)"
+                and j_fp1["checks"][0]["contract"].get("footprint") is None
+                and r_fp2.returncode == 1
+                and j_fp2["checks"][0]["cached"] is False
+                and j_fp2["checks"][0]["verdict"].startswith("Refused")
+                and j_fp2["checks"][0]["contract"].get("footprint") == "lhs-implied"
+            ):
+                passed += 1
+            else:
+                print(f"FAIL footprint cache isolation: rc1={r_fp1.returncode} rc2={r_fp2.returncode} j1={j_fp1} j2={j_fp2}")
+                fails += 1
+
+        # 9. SMT cache key must include Z3 identity (changing Z3_EXE must miss cache) and never run CWD ./z3
+        import shutil
+        z3_env = os.environ.get("Z3_EXE")
+        if z3_env:
+            real_z3 = z3_env if os.path.sep in z3_env else shutil.which(z3_env)
+        else:
+            real_z3 = shutil.which("z3") or ("/opt/homebrew/bin/z3" if os.path.isfile("/opt/homebrew/bin/z3") else None)
+        if real_z3 and os.path.isfile(real_z3):
+            z3_w1 = os.path.join(tmp, "z3_wrap1.sh")
+            z3_w2 = os.path.join(tmp, "z3_wrap2.sh")
+            for wp, tag in ((z3_w1, "wrap1"), (z3_w2, "wrap2")):
+                with open(wp, "w") as f:
+                    f.write(f"#!/bin/sh\n# {tag}\nexec '{real_z3}' \"$@\"\n")
+                os.chmod(wp, 0o755)
+            z3_cache = os.path.join(tmp, "z3_cache")
+            z3_rep1 = os.path.join(tmp, "z3_rep1.json")
+            z3_rep2 = os.path.join(tmp, "z3_rep2.json")
+            rz1 = run_suite([m_cache, "--cache-dir", z3_cache, "--report", z3_rep1, "--quiet"], extra_env={"Z3_EXE": z3_w1})
+            rz2 = run_suite([m_cache, "--cache-dir", z3_cache, "--report", z3_rep2, "--quiet"], extra_env={"Z3_EXE": z3_w2})
+            jz1 = json.loads(open(z3_rep1).read())
+            jz2 = json.loads(open(z3_rep2).read())
+            if (
+                rz1.returncode == 0
+                and rz2.returncode == 0
+                and jz1["checks"][0]["cached"] is False
+                and jz2["checks"][0]["cached"] is False
+            ):
+                passed += 1
+            else:
+                print(f"FAIL z3 cache key: rc1={rz1.returncode} rc2={rz2.returncode} jz1={jz1} jz2={jz2}")
+                fails += 1
+
+            # CWD ./z3 decoy must never be executed by resolve_z3 / z3_identity
+            decoy_dir = os.path.join(tmp, "decoy_cwd")
+            os.makedirs(decoy_dir, exist_ok=True)
+            marker = os.path.join(decoy_dir, "ran")
+            decoy_z3 = os.path.join(decoy_dir, "z3")
+            with open(decoy_z3, "w") as f:
+                f.write(f"#!/bin/sh\ntouch '{marker}'\necho 'DECOY'\n")
+            os.chmod(decoy_z3, 0o755)
+            decoy_path = os.path.dirname(real_z3) + os.pathsep + os.environ.get("PATH", "")
+            r_decoy = run_suite([m_cache, "--quiet"], extra_env={"Z3_EXE": None, "PATH": decoy_path}, cwd=decoy_dir)
+            if r_decoy.returncode == 0 and not os.path.exists(marker):
+                passed += 1
+            else:
+                print(f"FAIL CWD ./z3 decoy: rc={r_decoy.returncode} ran={os.path.exists(marker)}")
+                fails += 1
+        else:
+            print("SKIP z3 cache key test (z3 not found)")
 
     print(f"suite: passed={passed}, failed={fails}")
     return 0 if fails == 0 else 1

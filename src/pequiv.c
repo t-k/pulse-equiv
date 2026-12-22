@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PEQUIV_VERSION "0.10.1"
+#define PEQUIV_VERSION "0.10.2"
 #ifdef PEQUIV_FUZZ
 #include <setjmp.h>
 static jmp_buf g_fuzz_jmp;
@@ -2971,7 +2971,7 @@ static bool same_local_name(const char *a, const char *b) {
   return strcmp(a, b) == 0;
 }
 
-static void validate_returned_param(const fn_t *fn) {
+static void validate_returned_param(const fn_t *fn, bool explicit_entry_label) {
   if (fn->returned_param < 0) {
     return;
   }
@@ -2981,8 +2981,8 @@ static void validate_returned_param(const fn_t *fn) {
       unsupported(fn->line, "value '%s' is defined twice", ret_name);
     }
   }
-  /* Start at b = 1: block 0 is the synthetic implicit entry block, not an explicit label. */
-  for (int b = 1; b < fn->block_count; b++) {
+  /* Skip block 0 only when it is the synthetic implicit entry block, not an explicit label. */
+  for (int b = explicit_entry_label ? 0 : 1; b < fn->block_count; b++) {
     if (same_local_name(fn->blocks[b].label, ret_name + 1)) {
       unsupported(fn->blocks[b].label_line, "value '%s' is defined twice", ret_name);
     }
@@ -3296,6 +3296,7 @@ static void lower_inline_calls(fn_t *fn, const char *path, const char *text, siz
       int pre_first = new_ins_count;
       for (int k = 0; k < call_pos; k++) {
         ins_t copy = fn->ins[fn->blocks[b].first + k];
+        rewrite_phi_incoming(&copy, orig_lbl, cont_lbl);
         inl_push_ins(new_ins, &new_ins_count, need_ins, &copy);
       }
       for (int j = 0; j < callee->arg_count; j++) {
@@ -3472,15 +3473,18 @@ static fn_t *parse_module_fn(const char *path, const char *text, size_t len, con
   fn->out_bytes = out_cfg.bytes;
   fn->out_init = out_cfg.init;
   fn->returned_param = -1;
-  fn->ins = arena_alloc(sizeof(ins_t) * MAX_INSTRUCTIONS);
-  fn->blocks = arena_alloc(sizeof(block_t) * MAX_BLOCKS);
+  int ins_cap = 64;
+  int block_cap = 16;
+  fn->ins = arena_alloc(sizeof(ins_t) * (size_t)ins_cap);
+  fn->blocks = arena_alloc(sizeof(block_t) * (size_t)block_cap);
   const char *wanted = fmt_text("@%s", fn_name);
   bool little_endian = false;
   bool have_layout = false;
   bool in_body = false;
   bool done = false;
   bool in_quote = false;
-  ins_t *open_switch = NULL;
+  bool explicit_entry_label = false;
+  int open_switch_idx = -1;
   attr_table_t attr_table = {0};
   int line = 0;
   size_t start = 0;
@@ -3570,11 +3574,12 @@ static fn_t *parse_module_fn(const char *path, const char *text, size_t len, con
     if (cur.has_quoted_name) {
       unsupported(line, "quoted names are not supported");
     }
-    if (open_switch != NULL) {
+    if (open_switch_idx >= 0) {
+      ins_t *open_switch = &fn->ins[open_switch_idx];
       /* Case lines of a switch: `iN <const>, label %target`, closed by `]`. */
       if (accept(&cur, "]")) {
         parse_trailer(&cur, fn);
-        open_switch = NULL;
+        open_switch_idx = -1;
         continue;
       }
       if (open_switch->case_count == MAX_SWITCH_CASES) {
@@ -3599,8 +3604,24 @@ static fn_t *parse_module_fn(const char *path, const char *text, size_t len, con
       continue;
     }
     if (cur.count == 2 && strcmp(cur.tok[1], ":") == 0) {
+      if (fn->block_count == 1 && fn->blocks[0].count == 0 && !explicit_entry_label) {
+        fn->blocks[0].label = cur.tok[0];
+        fn->blocks[0].label_line = line;
+        explicit_entry_label = true;
+        continue;
+      }
       if (fn->block_count == MAX_BLOCKS) {
         unsupported(line, "more than %d basic blocks", MAX_BLOCKS);
+      }
+      if (fn->block_count == block_cap) {
+        int next_cap = block_cap * 2;
+        if (next_cap > MAX_BLOCKS) {
+          next_cap = MAX_BLOCKS;
+        }
+        block_t *grown = arena_alloc(sizeof(block_t) * (size_t)next_cap);
+        memcpy(grown, fn->blocks, sizeof(block_t) * (size_t)fn->block_count);
+        fn->blocks = grown;
+        block_cap = next_cap;
       }
       block_t *block = &fn->blocks[fn->block_count++];
       block->label = cur.tok[0];
@@ -3611,9 +3632,19 @@ static fn_t *parse_module_fn(const char *path, const char *text, size_t len, con
     if (fn->ins_count == MAX_INSTRUCTIONS) {
       unsupported(line, "more than %d instructions", MAX_INSTRUCTIONS);
     }
+    if (fn->ins_count == ins_cap) {
+      int next_cap = ins_cap * 2;
+      if (next_cap > MAX_INSTRUCTIONS) {
+        next_cap = MAX_INSTRUCTIONS;
+      }
+      ins_t *grown = arena_alloc(sizeof(ins_t) * (size_t)next_cap);
+      memcpy(grown, fn->ins, sizeof(ins_t) * (size_t)fn->ins_count);
+      fn->ins = grown;
+      ins_cap = next_cap;
+    }
     parse_instruction(&cur, &fn->ins[fn->ins_count++], fn);
     if (fn->ins[fn->ins_count - 1].op == OP_SWITCH) {
-      open_switch = &fn->ins[fn->ins_count - 1];
+      open_switch_idx = fn->ins_count - 1;
     }
     fn->blocks[fn->block_count - 1].count++;
   }
@@ -3632,7 +3663,7 @@ static fn_t *parse_module_fn(const char *path, const char *text, size_t len, con
   if (!little_endian) {
     unsupported(0, "big-endian datalayout is not supported");
   }
-  validate_returned_param(fn);
+  validate_returned_param(fn, explicit_entry_label);
   lower_inline_calls(fn, path, text, len, &attr_table, call_stack, depth, inline_seq, inline_count);
   if (depth > 0) {
     validate_fn_attr_groups(&attr_table, fn);

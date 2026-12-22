@@ -115,6 +115,7 @@ def main(argv=None) -> int:
     contract = {"bytes": args.bytes, "alignment": 16, "shared_input_buffer": True}
     if args.mode == "checked":
         contract["fuel"] = args.fuel
+        contract["footprint"] = os.environ.get("PEQUIV_FOOTPRINT") or None
 
     report = {
         "schema_version": 1,

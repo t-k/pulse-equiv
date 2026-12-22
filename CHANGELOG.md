@@ -3,6 +3,22 @@
 All notable changes to PulseEquiv are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.2] - 2026-12-22
+
+### Fixed
+- **Suite cache soundness & freshness (`tools/pequiv-suite.py`, `tools/pequiv-compare.py`, `tools/pequiv-report.py`)**:
+  - Included `PEQUIV_FOOTPRINT` in checked-mode cache keys so a cached `Equal (checked)` verdict computed without footprint enforcement can never be reused when `PEQUIV_FOOTPRINT=lhs-implied` or `window` is enabled; recorded `contract.footprint` (`null` when unset/empty) consistently across `pequiv-suite.py`, `pequiv-compare.py`, and `pequiv-report.py`.
+  - Included Z3 binary SHA-256 and `z3 --version` in SMT-mode cache keys (resolving bare executable names via `PATH` only, never executing a CWD `./z3` file, and passing the resolved path via `Z3_EXE` to `scripts/pequiv-check`).
+  - Added `tools/driver.ml` and recursive `proof/fstar/*.fsti` hashing plus checker executability/freshness checks before returning cached `checked`/`span` verdicts.
+- **TCB audit gate hardening (`tools/tcb-audit.py`, `Makefile`)**: widened forbidden F\* patterns to catch `assume` (including `assume (...)`, `assume False`, `assume Ax : ...`, `_assume`), `admit1`, `admitP`, `[@@admitted]`, `[@@admit_termination]`, `admit_all`, `tadmit`/`tadmit_t`, `magic`/`magic_dump`, `--admit_except`, and `--warn_error`, added `--report_assumes error` to `verify-fstar` in `Makefile`, and added `test/tcb-audit-test.py`.
+- **Self-loop helper call inlining (`src/pequiv.c`)**: `lower_inline_calls` now rewrites `phi` incoming labels in the pre-call prefix block (`orig_lbl -> cont_lbl`), allowing internal/private helper calls inside self-looping basic blocks to be proved in checked mode.
+- **Explicit entry block labels (`src/pequiv.c`)**: `parse_module_fn` now accepts explicit entry block labels (`entry:`, `start:`, etc.) instead of rejecting them as an empty implicit `%0` block, while still rejecting genuinely empty entry blocks and checking explicit entry labels for collisions with `returned` parameters.
+- **Checker freshness false positives & `make test` stability (`tools/check-pair.sh`, `tools/check-span.sh`, `test/shell-abort.sh`, `Makefile`)**: restricted `find` freshness checks to `-type f` (`*.fst`/`*.fsti` under `proof/fstar` and driver `.ml` files) so directory mtime updates or editor temp files do not trigger false staleness; `test/shell-abort.sh` skips missing/stale checkers in `make test` and enforces them via `PEQUIV_REQUIRE_CHECKER=1` in `make test-checked`.
+
+### Changed
+- **Inliner peak memory reduction (`src/pequiv.c`)**: `parse_module_fn` now grows `fn->ins` and `fn->blocks` dynamically from small initial capacities (64 / 16) up to `MAX_INSTRUCTIONS` / `MAX_BLOCKS` (with index-based `open_switch_idx`), reducing peak memory for 64 inlined calls from ~916 MB to ~19 MB.
+- **Pinned CI/Release OCaml opam package versions (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: pinned `zarith=1.14` and companion OCaml libraries installed during checker builds.
+
 ## [0.10.1] - 2026-12-22
 
 ### Changed

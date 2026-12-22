@@ -107,7 +107,7 @@ jobs:
 
       - name: Install OCaml libraries for fstar.lib
         run: |
-          opam install -y ocamlfind batteries pprint ppx_deriving ppx_deriving_yojson stdint yojson zarith
+          opam install -y ocamlfind=1.9.8 batteries=3.11.0 pprint=20230830 ppx_deriving=6.2.0 ppx_deriving_yojson=3.10.0 stdint=0.7.2 yojson=3.0.0 zarith=1.14
 
       - name: Verify F*, build checkers, and run Checked + Span + TCB tests
         run: |

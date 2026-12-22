@@ -419,6 +419,7 @@ def main(argv=None) -> int:
         exit_code = 4
 
     elapsed = round(time.monotonic() - t0, 3)
+    footprint = env.get("PEQUIV_FOOTPRINT", "") if mode == "checked" else ""
     record = {
         "schema_version": 1,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -434,7 +435,7 @@ def main(argv=None) -> int:
             "alignment": 16,
             "shared_input_buffer": True,
             "timeout_s": timeout,
-            **({"fuel": fuel} if mode == "checked" else {}),
+            **({"fuel": fuel, "footprint": footprint or None} if mode == "checked" else {}),
             **(
                 {"out_param": out_param, "out_bytes": out_bytes, "out_init": out_init or "poison"}
                 if out_flags

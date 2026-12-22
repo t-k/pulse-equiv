@@ -28,15 +28,34 @@ probe() { # SCRIPT ARGS...
 }
 B="$ROOT/test/fixtures/basic.ll"
 C="$ROOT/test/fixtures/crc.ll"
-if [ -x "$ROOT/build/pair-checker" ]; then
+is_fresh() { # CHECKER EXTRA_SRCS...
+  local chk="$1"
+  shift
+  [ -x "$chk" ] || return 1
+  if [ -d "$ROOT/proof/fstar" ]; then
+    local stale
+    stale="$(find "$ROOT/proof/fstar" -type f \( -name '*.fst' -o -name '*.fsti' \) -newer "$chk" -print -quit)"
+    [ -z "$stale" ] || return 1
+    stale="$(find "$@" -type f -newer "$chk" -print -quit)"
+    [ -z "$stale" ] || return 1
+  fi
+  return 0
+}
+if is_fresh "$ROOT/build/pair-checker" "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml"; then
   probe tools/check-pair.sh "$C" arm_cb_byte "$C" x86_byte 0 4000
+elif [ "${PEQUIV_REQUIRE_CHECKER:-0}" = 1 ]; then
+  echo "FAIL tools/check-pair.sh: build/pair-checker is missing or stale"
+  fail=$((fail + 1))
 else
-  echo "SKIP tools/check-pair.sh (build/pair-checker not built)"
+  echo "SKIP tools/check-pair.sh (build/pair-checker not built or stale)"
 fi
 probe scripts/pequiv-check --a "$B" ret_five --b "$B" ret_five --bytes 16
-if [ -x "$ROOT/build/span-checker" ]; then
+if is_fresh "$ROOT/build/span-checker" "$ROOT/tools/span-driver.ml" "$ROOT/tools/lrat_trim.ml" "$ROOT/tools/cert_parse.ml"; then
   probe tools/check-span.sh "$C" arm_cb_byte "$C" x86_byte "$ROOT/test/fixtures/crc.ll"
+elif [ "${PEQUIV_REQUIRE_CHECKER:-0}" = 1 ]; then
+  echo "FAIL tools/check-span.sh: build/span-checker is missing or stale"
+  fail=$((fail + 1))
 else
-  echo "SKIP tools/check-span.sh (build/span-checker not built)"
+  echo "SKIP tools/check-span.sh (build/span-checker not built or stale)"
 fi
 [ "$fail" = 0 ]

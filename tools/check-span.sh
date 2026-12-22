@@ -21,7 +21,10 @@ if [ ! -x "$CHECKER" ]; then
   exit 4
 fi
 if [ -d "$ROOT/proof/fstar" ]; then
-  stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/span-driver.ml" "$ROOT/tools/lrat_trim.ml" "$ROOT/tools/cert_parse.ml" -newer "$CHECKER" -print -quit)"
+  stale="$(find "$ROOT/proof/fstar" -type f \( -name '*.fst' -o -name '*.fsti' \) -newer "$CHECKER" -print -quit)"
+  if [ -z "$stale" ]; then
+    stale="$(find "$ROOT/tools/span-driver.ml" "$ROOT/tools/lrat_trim.ml" "$ROOT/tools/cert_parse.ml" -type f -newer "$CHECKER" -print -quit)"
+  fi
   if [ -n "$stale" ]; then
     echo "check-span: $CHECKER is older than $stale; run make build/span-checker" >&2
     exit 4

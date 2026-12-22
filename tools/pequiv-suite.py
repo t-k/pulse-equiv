@@ -29,14 +29,20 @@ PEQUIV_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def sha256_tree(dirpath: str, suffix: str) -> str:
     h = hashlib.sha256()
     if os.path.isdir(dirpath):
-        for name in sorted(os.listdir(dirpath)):
-            if name.endswith(suffix):
-                p = os.path.join(dirpath, name)
-                if os.path.isfile(p):
-                    h.update(name.encode("utf-8"))
-                    h.update(b"\0")
-                    h.update((sha256_file(p) or "").encode("utf-8"))
-                    h.update(b"\n")
+        rel_files = []
+        for root, dirs, files in os.walk(dirpath):
+            dirs.sort()
+            for name in sorted(files):
+                if name.endswith(suffix):
+                    full = os.path.join(root, name)
+                    if os.path.isfile(full):
+                        rel = os.path.relpath(full, dirpath).replace(os.sep, "/")
+                        rel_files.append((rel, full))
+        for rel, full in sorted(rel_files):
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update((sha256_file(full) or "").encode("utf-8"))
+            h.update(b"\n")
     return h.hexdigest()
 
 
@@ -50,10 +56,58 @@ def sha256_file(path: str):
     return h.hexdigest()
 
 
-def resolve_exe(cmd: str):
-    if os.path.isfile(cmd):
-        return os.path.abspath(cmd)
-    return shutil.which(cmd)
+def resolve_exe(cmd: str, path: str = None):
+    if not cmd:
+        return None
+    if os.path.sep in cmd or (os.path.altsep and os.path.altsep in cmd):
+        return os.path.abspath(cmd) if os.path.isfile(cmd) else None
+    return shutil.which(cmd, path=path)
+
+
+def resolve_z3(env: dict[str, str]):
+    z3_env = env.get("Z3_EXE")
+    if z3_env:
+        if os.path.sep in z3_env or (os.path.altsep and os.path.altsep in z3_env):
+            return os.path.abspath(z3_env) if os.path.isfile(z3_env) else None
+        return shutil.which(z3_env, path=env.get("PATH"))
+    found = shutil.which("z3", path=env.get("PATH"))
+    if found:
+        return found
+    if os.path.isfile("/opt/homebrew/bin/z3"):
+        return "/opt/homebrew/bin/z3"
+    return None
+
+
+def z3_identity(env: dict[str, str]):
+    z3_path = resolve_z3(env)
+    z3_sha = sha256_file(z3_path) if z3_path else None
+    z3_ver = None
+    if z3_path:
+        try:
+            r = subprocess.run([z3_path, "--version"], capture_output=True, text=True, check=False, timeout=10)
+            if r.returncode == 0:
+                z3_ver = r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return z3_path, {"z3_sha256": z3_sha, "z3_version": z3_ver}
+
+
+def checker_is_fresh(checker_path: str, extra_sources: list[str]) -> bool:
+    if not checker_path or not os.path.isfile(checker_path) or not os.access(checker_path, os.X_OK):
+        return False
+    chk_mtime = os.path.getmtime(checker_path)
+    fstar_dir = os.path.join(PEQUIV_ROOT, "proof", "fstar")
+    if os.path.isdir(fstar_dir):
+        for root, _dirs, files in os.walk(fstar_dir):
+            for name in files:
+                if name.endswith((".fst", ".fsti")):
+                    p = os.path.join(root, name)
+                    if os.path.isfile(p) and os.path.getmtime(p) > chk_mtime:
+                        return False
+        for src in extra_sources:
+            if os.path.isfile(src) and os.path.getmtime(src) > chk_mtime:
+                return False
+    return True
 
 
 def git_info(repo: str):
@@ -372,21 +426,23 @@ def run_one_check(
         sha_a = sha256_file(file_a)
         sha_b = sha256_file(file_b)
         run_env = dict(base_env)
+        footprint = run_env.get("PEQUIV_FOOTPRINT", "") if mode == "checked" else ""
 
         contract = {
             "bytes": nbytes,
             "alignment": 16,
             "shared_input_buffer": True,
             "timeout_s": timeout,
-            **({"fuel": fuel} if mode == "checked" else {}),
+            **({"fuel": fuel, "footprint": footprint or None} if mode == "checked" else {}),
             **({"out_param": int(out_param), "out_bytes": int(out_bytes), "out_init": out_init or "poison"} if out_flags else {}),
             **({"cert": cert_path, "cert_sha256": cert_sha} if mode == "span" else {}),
         }
 
         ckey = None
         can_use_cache = bool(cache_dir) and not (
-            (mode == "checked" and not (tool_hashes or {}).get("pair_checker_sha256"))
-            or (mode == "span" and not (tool_hashes or {}).get("span_checker_sha256"))
+            (mode == "checked" and not ((tool_hashes or {}).get("pair_checker_sha256") and (tool_hashes or {}).get("pair_checker_fresh")))
+            or (mode == "span" and not ((tool_hashes or {}).get("span_checker_sha256") and (tool_hashes or {}).get("span_checker_fresh")))
+            or (mode == "smt" and not ((tool_hashes or {}).get("z3_sha256") or (tool_hashes or {}).get("z3_version")))
         )
         if can_use_cache:
             ckey = cache_key_for_check({
@@ -397,6 +453,7 @@ def run_one_check(
                 "fn_b": fn_b,
                 "bytes": nbytes,
                 "fuel": fuel if mode == "checked" else None,
+                "footprint": footprint if mode == "checked" else None,
                 "out_flags": out_flags,
                 "cert_sha": cert_sha,
                 "tools": tool_hashes or {},
@@ -640,18 +697,45 @@ def main(argv=None) -> int:
             for bidx, bname in enumerate(needed_builds):
                 built_ll[bname] = emit_build(bidx, bname, builds_spec[bname], repo_root, work_dir)
 
+            has_smt = any(c.get("mode", "checked") == "smt" for c in selected)
+            if has_smt:
+                z3_path, z3_id = z3_identity(env)
+                if z3_path:
+                    env["Z3_EXE"] = z3_path
+            else:
+                z3_id = {}
+            pair_fresh = checker_is_fresh(
+                pair_checker,
+                [
+                    os.path.join(PEQUIV_ROOT, "tools", "driver.ml"),
+                    os.path.join(PEQUIV_ROOT, "tools", "lrat_trim.ml"),
+                ],
+            )
+            span_fresh = checker_is_fresh(
+                span_checker,
+                [
+                    os.path.join(PEQUIV_ROOT, "tools", "span-driver.ml"),
+                    os.path.join(PEQUIV_ROOT, "tools", "lrat_trim.ml"),
+                    os.path.join(PEQUIV_ROOT, "tools", "cert_parse.ml"),
+                ],
+            )
             tool_hashes = {
                 "smt_pequiv_sha256": sha256_file(resolved_pequiv),
                 "smt_check_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "scripts", "pequiv-check")),
+                **z3_id,
                 "checked_pequiv_sha256": sha256_file(default_pequiv),
                 "pair_checker_sha256": sha256_file(pair_checker),
+                "pair_checker_fresh": pair_fresh,
+                "driver_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "driver.ml")),
                 "check_pair_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-pair.sh")),
                 "check_span_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "check-span.sh")),
                 "span_checker_sha256": sha256_file(span_checker),
+                "span_checker_fresh": span_fresh,
                 "span_driver_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "span-driver.ml")),
                 "cert_parse_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "cert_parse.ml")),
                 "lrat_trim_sha256": sha256_file(os.path.join(PEQUIV_ROOT, "tools", "lrat_trim.ml")),
                 "fstar_proofs_sha256": sha256_tree(os.path.join(PEQUIV_ROOT, "proof", "fstar"), ".fst"),
+                "fstar_iface_sha256": sha256_tree(os.path.join(PEQUIV_ROOT, "proof", "fstar"), ".fsti"),
             }
             max_workers = max(1, min(args.jobs, len(selected)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:

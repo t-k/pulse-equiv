@@ -62,7 +62,10 @@ if [ ! -x "$CHECKER" ]; then
 fi
 # A checker older than a proof module or the driver is not the one they describe.
 if [ -d "$ROOT/proof/fstar" ]; then
-  stale="$(find "$ROOT/proof/fstar" "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" -newer "$CHECKER" -print -quit)"
+  stale="$(find "$ROOT/proof/fstar" -type f \( -name '*.fst' -o -name '*.fsti' \) -newer "$CHECKER" -print -quit)"
+  if [ -z "$stale" ]; then
+    stale="$(find "$ROOT/tools/driver.ml" "$ROOT/tools/lrat_trim.ml" -type f -newer "$CHECKER" -print -quit)"
+  fi
   if [ -n "$stale" ]; then
     echo "check-pair: $CHECKER is older than $stale; run make build/pair-checker" >&2
     exit 4
