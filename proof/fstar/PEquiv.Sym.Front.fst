@@ -1,10 +1,13 @@
 (* Symbolic execution with merging.
 
    The state is a frontier of guarded entries, each standing at the start of a
-   block's body with the phis already resolved. One step takes every entry
-   waiting at the lowest-numbered block, merges them into one (guards or-ed,
-   environments selected by guard) and executes the block once. A block
-   reached along many paths is therefore executed once, not once per path.
+   block's body with the phis already resolved. When the CFG reachable from
+   block 0 is acyclic (a DAG), one step picks the waiting entries whose block
+   has the smallest topological rank (falling back to the lowest-numbered block
+   when a reachable cycle exists or if topological execution runs out of fuel
+   or hits an unsupported instruction), merges entries sharing the same block
+   and freeze count `k` (guards or-ed, environments selected by guard), and
+   executes the block once.
 
    What is proved: every leaf whose guard is true under an assignment carries
    the value that the concrete run returns, for some amount of fuel. Nothing
@@ -100,32 +103,40 @@ let rec leaves_append (asg:assignment) (x:ctx) (c:circuit) (a b:list leaf)
 (* ---- choosing what to run next ---- *)
 
 (* Topological ranking for acyclic CFGs (Kahn's algorithm on blocks reachable from block 0).
-   When the reachable subgraph is a DAG, each block gets a unique rank respecting all edges
-   so merge points wait until all predecessors have run. When a reachable cycle exists, falls
-   back to the original block numbering so loop exits are not executed ahead of loop bodies. *)
-let rec mem_nat (x:nat) (xs:list nat) : bool =
-  match xs with
-  | [] -> false
-  | y :: tl -> x = y || mem_nat x tl
+   When the reachable subgraph is a DAG, each reachable block gets a unique rank respecting
+   all edges so merge points wait until all predecessors have run (entries with different
+   freeze counts `k` still run separately). When a reachable cycle exists, returns None so
+   execution keeps the original block numbering (avoiding merging loop-entry constants into
+   symbolic counters or reordering cyclic CFGs). All helpers are tail-recursive and use
+   PEquiv.Trie for O((V + E) log V) preprocessing. *)
+let add_unique_bounded (n:nat) (x:nat) (seen:PEquiv.Trie.trie bool) (acc:list nat)
+  : PEquiv.Trie.trie bool & list nat =
+  if x < n then
+    match PEquiv.Trie.find seen x with
+    | Some true -> (seen, acc)
+    | _ -> (PEquiv.Trie.insert seen x true, x :: acc)
+  else (seen, acc)
 
-let rec dedup_bounded (n:nat) (xs:list nat) (acc:list nat) : list nat =
-  match xs with
-  | [] -> acc
-  | x :: tl ->
-    if x < n && not (mem_nat x acc) then dedup_bounded n tl (x :: acc)
-    else dedup_bounded n tl acc
-
-let rec case_targets (cases:list (nat & nat)) : list nat =
+let rec dedup_cases_bounded (n:nat) (cases:list (nat & nat))
+                            (seen:PEquiv.Trie.trie bool) (acc:list nat)
+  : list nat =
   match cases with
-  | [] -> []
-  | (_, t) :: tl -> t :: case_targets tl
+  | [] -> acc
+  | (_, t) :: tl ->
+    let (seen', acc') = add_unique_bounded n t seen acc in
+    dedup_cases_bounded n tl seen' acc'
 
 let term_succs (n:nat) (t:terminator) : list nat =
   match t with
   | TRet _ _ -> []
-  | TBr tgt -> dedup_bounded n [tgt] []
-  | TCondBr _ l1 l2 -> dedup_bounded n [l1; l2] []
-  | TSwitch _ _ def cases -> dedup_bounded n (def :: case_targets cases) []
+  | TBr tgt -> if tgt < n then [tgt] else []
+  | TCondBr _ l1 l2 ->
+    let (s1, a1) = add_unique_bounded n l1 PEquiv.Trie.Leaf [] in
+    let (_, a2) = add_unique_bounded n l2 s1 a1 in
+    a2
+  | TSwitch _ _ def cases ->
+    let (s1, a1) = add_unique_bounded n def PEquiv.Trie.Leaf [] in
+    dedup_cases_bounded n cases s1 a1
 
 let rec build_adj (n:nat) (bs:list block) (i:nat) (acc:PEquiv.Trie.trie (list nat))
   : PEquiv.Trie.trie (list nat) =
@@ -174,16 +185,11 @@ let rec build_indeg (adj:PEquiv.Trie.trie (list nat)) (nodes:list nat) (indeg:PE
   | [] -> indeg
   | u :: tl -> build_indeg adj tl (add_indegs (get_succs adj u) indeg)
 
-let rec insert_sorted (x:nat) (xs:list nat) : list nat =
-  match xs with
-  | [] -> [x]
-  | y :: tl -> if x <= y then x :: xs else y :: insert_sorted x tl
-
 let rec init_ready (nodes:list nat) (indeg:PEquiv.Trie.trie nat) (acc:list nat) : list nat =
   match nodes with
   | [] -> acc
   | u :: tl ->
-    if get_nat indeg u = 0 then init_ready tl indeg (insert_sorted u acc)
+    if get_nat indeg u = 0 then init_ready tl indeg (u :: acc)
     else init_ready tl indeg acc
 
 let rec dec_indegs (ss:list nat) (indeg:PEquiv.Trie.trie nat) (ready:list nat)
@@ -194,7 +200,7 @@ let rec dec_indegs (ss:list nat) (indeg:PEquiv.Trie.trie nat) (ready:list nat)
     let d = get_nat indeg v in
     let d' = if d > 0 then d - 1 else 0 in
     let indeg' = PEquiv.Trie.insert indeg v d' in
-    let ready' = if d = 1 then insert_sorted v ready else ready in
+    let ready' = if d = 1 then v :: ready else ready in
     dec_indegs tl indeg' ready'
 
 let rec kahn (adj:PEquiv.Trie.trie (list nat)) (fuel:nat)
@@ -210,9 +216,9 @@ let rec kahn (adj:PEquiv.Trie.trie (list nat)) (fuel:nat)
       let (indeg', ready') = dec_indegs (get_succs adj u) indeg rest in
       kahn adj (fuel - 1) ready' indeg' ranks' (next_r + 1)
 
-let topo_rank (f:func) : nat -> nat =
+let topo_rank_opt (f:func) : option (nat -> nat) =
   let n = length f.blocks in
-  if n <= 1 then (fun b -> b)
+  if n <= 1 then None
   else
     let adj = build_adj n f.blocks 0 PEquiv.Trie.Leaf in
     let (_, reach) = collect_reach adj n [0] (PEquiv.Trie.insert PEquiv.Trie.Leaf 0 true) [0] in
@@ -221,9 +227,9 @@ let topo_rank (f:func) : nat -> nat =
     let ready = init_ready reach indeg [] in
     let (ranks, placed) = kahn adj rlen ready indeg PEquiv.Trie.Leaf 0 in
     if placed = rlen then
-      (fun b -> match PEquiv.Trie.find ranks b with | Some r -> r | None -> n + b)
+      Some (fun b -> match PEquiv.Trie.find ranks b with | Some r -> r | None -> n + b)
     else
-      (fun b -> b)
+      None
 
 let rec min_blk (rank:nat -> nat) (fr:list entry) (best_b:nat) (best_r:nat) : nat =
   match fr with
@@ -643,7 +649,12 @@ let rec srunm_loop (rank:nat -> nat) (fvk:nat -> nat -> nat) (v:view) (f:func) (
 let srunm_r (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
             (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
   : srun_result =
-  srunm_loop (topo_rank f) fvk v f stop budget c fr leaves cuts
+  match topo_rank_opt f with
+  | None -> srunm_loop (fun b -> b) fvk v f stop budget c fr leaves cuts
+  | Some rank ->
+    match srunm_loop rank fvk v f stop budget c fr leaves cuts with
+    | SROk c' ls cs -> SROk c' ls cs
+    | _ -> srunm_loop (fun b -> b) fvk v f stop budget c fr leaves cuts
 
 let srunm (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
           (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
@@ -705,7 +716,13 @@ let srunm_r_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:n
           (ensures (match srunm_r fvk v x.f stop budget c fr leaves cuts with
                     | SROk c' ls cs -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs
                     | _ -> True)) =
-  srunm_loop_ok (topo_rank x.f) asg x fvk v stop budget c fr leaves cuts
+  match topo_rank_opt x.f with
+  | None -> srunm_loop_ok (fun b -> b) asg x fvk v stop budget c fr leaves cuts
+  | Some rank ->
+    srunm_loop_ok rank asg x fvk v stop budget c fr leaves cuts;
+    match srunm_loop rank fvk v x.f stop budget c fr leaves cuts with
+    | SROk _ _ _ -> ()
+    | _ -> srunm_loop_ok (fun b -> b) asg x fvk v stop budget c fr leaves cuts
 
 let srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
              (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)

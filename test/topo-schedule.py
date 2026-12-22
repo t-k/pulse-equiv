@@ -200,14 +200,14 @@ def build_loop(name: str, exit_first: bool, edge_feature: str, mutate: bool) -> 
     phi_extra = ", [ 0, %dead_pred ]" if edge_feature == "unreachable_phi_pred" else ""
     ir = f"define i8 @{name}(ptr %p) {{\n"
     ir += "  br label %hdr\n"
-    hdr = (
-        "hdr:\n"
-        f"  %i = phi i64 [ 0, %0 ], [ %ni, %body ]{phi_extra}\n"
-        f"  %acc = phi i8 [ 0, %0 ], [ %nacc, %body ]{phi_extra}\n"
-        "  %done = icmp eq i64 %i, 4\n"
-        "  br i1 %done, label %exit, label %body\n"
-    )
     if edge_feature == "dup_switch_target":
+        hdr = (
+            "hdr:\n"
+            f"  %i = phi i64 [ 0, %0 ], [ %ni, %body ], [ %ni, %body ], [ %ni, %body ]{phi_extra}\n"
+            f"  %acc = phi i8 [ 0, %0 ], [ %nacc, %body ], [ %nacc, %body ], [ %nacc, %body ]{phi_extra}\n"
+            "  %done = icmp eq i64 %i, 4\n"
+            "  br i1 %done, label %exit, label %body\n"
+        )
         body = (
             "body:\n"
             "  %g = getelementptr inbounds i8, ptr %p, i64 %i\n"
@@ -217,6 +217,13 @@ def build_loop(name: str, exit_first: bool, edge_feature: str, mutate: bool) -> 
             "  switch i8 %v, label %hdr [\n    i8 0, label %hdr\n    i8 1, label %hdr\n  ]\n"
         )
     else:
+        hdr = (
+            "hdr:\n"
+            f"  %i = phi i64 [ 0, %0 ], [ %ni, %body ]{phi_extra}\n"
+            f"  %acc = phi i8 [ 0, %0 ], [ %nacc, %body ]{phi_extra}\n"
+            "  %done = icmp eq i64 %i, 4\n"
+            "  br i1 %done, label %exit, label %body\n"
+        )
         body = (
             "body:\n"
             "  %g = getelementptr inbounds i8, ptr %p, i64 %i\n"
@@ -416,6 +423,127 @@ define void @out_fwd(ptr %in, ptr %out) {
         else:
             fails += 1
             print(f"FAIL alloca+out-param: rc={r_out.returncode}\n{r_out.stdout}\n{r_out.stderr}")
+
+        # 4) Fallback when topological merging loses path-local constant folding and hits an unsupported block
+        ll_fb = os.path.join(tmp, "fallback_unsupported.ll")
+        fb_ir = HEADER + """\
+declare i24 @llvm.fshl.i24(i24, i24, i24)
+
+define i8 @fb_rev(ptr %p) {
+  %b0 = load i8, ptr %p, align 1
+  %p1 = getelementptr inbounds i8, ptr %p, i64 1
+  %b1 = load i8, ptr %p1, align 1
+  %g = icmp eq i8 %b0, 0
+  %h = icmp eq i8 %b1, 0
+  br i1 %g, label %a, label %b
+join:
+  %pv = phi i1 [ true, %a ], [ false, %b ]
+  %q = and i1 %pv, %h
+  %r = xor i1 %pv, true
+  %bad = and i1 %q, %r
+  br i1 %bad, label %dead_unsup, label %ok
+ok:
+  ret i8 %b0
+dead_unsup:
+  %z = zext i8 %b0 to i24
+  %f = call i24 @llvm.fshl.i24(i24 %z, i24 %z, i24 1)
+  %t = trunc i24 %f to i8
+  ret i8 %t
+a:
+  br label %join
+b:
+  br label %join
+}
+
+define i8 @fb_ref(ptr %p) {
+  %b0 = load i8, ptr %p, align 1
+  ret i8 %b0
+}
+"""
+        with open(ll_fb, "w", encoding="utf-8") as f:
+            f.write(fb_ir)
+        r_fb = run_pair(ll_fb, "fb_rev", ll_fb, "fb_ref", 2, 16)
+        if r_fb.returncode == 0 and "verdict: Equal (checked)\n" in r_fb.stdout:
+            passed += 1
+        else:
+            fails += 1
+            print(f"FAIL fallback_unsupported: rc={r_fb.returncode}\n{r_fb.stdout}\n{r_fb.stderr}")
+
+        # 5) Data-dependent early-exit bounded loop: verifies cycle fallback preserves block-order fuel
+        # Body (blk 2) < exit0 (blk 3) < exit1 (blk 4) < exit2 (blk 5):
+        # Under block-order fallback, all 4 iterations finish before exit0..exit2 run once each:
+        # entry(1) + 5*hdr + 4*body + exit0 + exit1 + exit2 = 13 steps.
+        # If exit0..exit2 were mistakenly ranked before body, each early exit would run exit0..exit2
+        # 4 times -> 1 + 5 + 4 + 4*3 = 22 steps, failing at fuel=13.
+        ll_early = os.path.join(tmp, "early_exit_loop.ll")
+        early_ir = HEADER + """\
+define i8 @early_loop(ptr %p) {
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %0 ], [ %ni, %body ]
+  %acc = phi i8 [ 0, %0 ], [ %nacc, %body ]
+  %done = icmp eq i64 %i, 4
+  br i1 %done, label %exit0, label %body
+body:
+  %g = getelementptr inbounds i8, ptr %p, i64 %i
+  %v = load i8, ptr %g, align 1
+  %nacc = add i8 %acc, %v
+  %ni = add i64 %i, 1
+  %stop = icmp eq i8 %v, 0
+  br i1 %stop, label %exit0, label %hdr
+exit0:
+  %e0 = phi i8 [ %acc, %hdr ], [ %nacc, %body ]
+  %e1 = add i8 %e0, 1
+  br label %exit1
+exit1:
+  %e2 = xor i8 %e1, 3
+  br label %exit2
+exit2:
+  ret i8 %e2
+}
+"""
+        with open(ll_early, "w", encoding="utf-8") as f:
+            f.write(early_ir)
+        r_early = run_pair(ll_early, "early_loop", ll_early, "early_loop", 4, 13)
+        if r_early.returncode == 0 and "verdict: Equal (checked)\n" in r_early.stdout:
+            passed += 1
+        else:
+            fails += 1
+            print(f"FAIL early_exit_loop (tight fuel=13): rc={r_early.returncode}\n{r_early.stdout}\n{r_early.stderr}")
+
+        # 6) Reverse-order DAG with asymmetric freeze counts on two paths (different k must not merge)
+        ll_frz = os.path.join(tmp, "freeze_dag.ll")
+        frz_ir = HEADER + """\
+define i8 @frz_rev(ptr %p) {
+  %x = load i8, ptr %p, align 1
+  %c = icmp ult i8 %x, 128
+  br i1 %c, label %left, label %right
+join:
+  %v = phi i8 [ %lv, %left ], [ %rv, %right ]
+  ret i8 %v
+left:
+  %lf = freeze i8 %x
+  %lv = add i8 %lf, 1
+  br label %join
+right:
+  %rv = add i8 %x, 1
+  br label %join
+}
+
+define i8 @frz_ref(ptr %p) {
+  %x = load i8, ptr %p, align 1
+  %y = add i8 %x, 1
+  ret i8 %y
+}
+"""
+        with open(ll_frz, "w", encoding="utf-8") as f:
+            f.write(frz_ir)
+        r_frz = run_pair(ll_frz, "frz_rev", ll_frz, "frz_ref", 1, 8)
+        if r_frz.returncode == 0 and "verdict: Equal (checked)\n" in r_frz.stdout:
+            passed += 1
+        else:
+            fails += 1
+            print(f"FAIL freeze_dag: rc={r_frz.returncode}\n{r_frz.stdout}\n{r_frz.stderr}")
 
     print(f"topo-schedule: {passed} passed, {fails} failed")
     return 0 if fails == 0 else 1
