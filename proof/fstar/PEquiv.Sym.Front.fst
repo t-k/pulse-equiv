@@ -99,10 +99,138 @@ let rec leaves_append (asg:assignment) (x:ctx) (c:circuit) (a b:list leaf)
 
 (* ---- choosing what to run next ---- *)
 
-let rec min_blk (fr:list entry) (acc:nat) : nat =
-  match fr with
+(* Topological ranking for acyclic CFGs (Kahn's algorithm on blocks reachable from block 0).
+   When the reachable subgraph is a DAG, each block gets a unique rank respecting all edges
+   so merge points wait until all predecessors have run. When a reachable cycle exists, falls
+   back to the original block numbering so loop exits are not executed ahead of loop bodies. *)
+let rec mem_nat (x:nat) (xs:list nat) : bool =
+  match xs with
+  | [] -> false
+  | y :: tl -> x = y || mem_nat x tl
+
+let rec dedup_bounded (n:nat) (xs:list nat) (acc:list nat) : list nat =
+  match xs with
   | [] -> acc
-  | e :: tl -> min_blk tl (if e.blk < acc then e.blk else acc)
+  | x :: tl ->
+    if x < n && not (mem_nat x acc) then dedup_bounded n tl (x :: acc)
+    else dedup_bounded n tl acc
+
+let rec case_targets (cases:list (nat & nat)) : list nat =
+  match cases with
+  | [] -> []
+  | (_, t) :: tl -> t :: case_targets tl
+
+let term_succs (n:nat) (t:terminator) : list nat =
+  match t with
+  | TRet _ _ -> []
+  | TBr tgt -> dedup_bounded n [tgt] []
+  | TCondBr _ l1 l2 -> dedup_bounded n [l1; l2] []
+  | TSwitch _ _ def cases -> dedup_bounded n (def :: case_targets cases) []
+
+let rec build_adj (n:nat) (bs:list block) (i:nat) (acc:PEquiv.Trie.trie (list nat))
+  : PEquiv.Trie.trie (list nat) =
+  match bs with
+  | [] -> acc
+  | b :: tl -> build_adj n tl (i + 1) (PEquiv.Trie.insert acc i (term_succs n b.term))
+
+let get_succs (adj:PEquiv.Trie.trie (list nat)) (u:nat) : list nat =
+  match PEquiv.Trie.find adj u with
+  | Some ss -> ss
+  | None -> []
+
+let rec push_unseen (ss:list nat) (work:list nat) (vis:PEquiv.Trie.trie bool) (acc:list nat)
+  : list nat & PEquiv.Trie.trie bool & list nat =
+  match ss with
+  | [] -> (work, vis, acc)
+  | v :: tl ->
+    (match PEquiv.Trie.find vis v with
+     | Some true -> push_unseen tl work vis acc
+     | _ -> push_unseen tl (v :: work) (PEquiv.Trie.insert vis v true) (v :: acc))
+
+let rec collect_reach (adj:PEquiv.Trie.trie (list nat)) (fuel:nat)
+                      (work:list nat) (vis:PEquiv.Trie.trie bool) (acc:list nat)
+  : Tot (PEquiv.Trie.trie bool & list nat) (decreases fuel) =
+  if fuel = 0 then (vis, acc)
+  else
+    match work with
+    | [] -> (vis, acc)
+    | u :: rest ->
+      let (work', vis', acc') = push_unseen (get_succs adj u) rest vis acc in
+      collect_reach adj (fuel - 1) work' vis' acc'
+
+let get_nat (t:PEquiv.Trie.trie nat) (k:nat) : nat =
+  match PEquiv.Trie.find t k with
+  | Some v -> v
+  | None -> 0
+
+let rec add_indegs (ss:list nat) (indeg:PEquiv.Trie.trie nat) : PEquiv.Trie.trie nat =
+  match ss with
+  | [] -> indeg
+  | v :: tl -> add_indegs tl (PEquiv.Trie.insert indeg v (get_nat indeg v + 1))
+
+let rec build_indeg (adj:PEquiv.Trie.trie (list nat)) (nodes:list nat) (indeg:PEquiv.Trie.trie nat)
+  : PEquiv.Trie.trie nat =
+  match nodes with
+  | [] -> indeg
+  | u :: tl -> build_indeg adj tl (add_indegs (get_succs adj u) indeg)
+
+let rec insert_sorted (x:nat) (xs:list nat) : list nat =
+  match xs with
+  | [] -> [x]
+  | y :: tl -> if x <= y then x :: xs else y :: insert_sorted x tl
+
+let rec init_ready (nodes:list nat) (indeg:PEquiv.Trie.trie nat) (acc:list nat) : list nat =
+  match nodes with
+  | [] -> acc
+  | u :: tl ->
+    if get_nat indeg u = 0 then init_ready tl indeg (insert_sorted u acc)
+    else init_ready tl indeg acc
+
+let rec dec_indegs (ss:list nat) (indeg:PEquiv.Trie.trie nat) (ready:list nat)
+  : PEquiv.Trie.trie nat & list nat =
+  match ss with
+  | [] -> (indeg, ready)
+  | v :: tl ->
+    let d = get_nat indeg v in
+    let d' = if d > 0 then d - 1 else 0 in
+    let indeg' = PEquiv.Trie.insert indeg v d' in
+    let ready' = if d = 1 then insert_sorted v ready else ready in
+    dec_indegs tl indeg' ready'
+
+let rec kahn (adj:PEquiv.Trie.trie (list nat)) (fuel:nat)
+             (ready:list nat) (indeg:PEquiv.Trie.trie nat)
+             (ranks:PEquiv.Trie.trie nat) (next_r:nat)
+  : Tot (PEquiv.Trie.trie nat & nat) (decreases fuel) =
+  if fuel = 0 then (ranks, next_r)
+  else
+    match ready with
+    | [] -> (ranks, next_r)
+    | u :: rest ->
+      let ranks' = PEquiv.Trie.insert ranks u next_r in
+      let (indeg', ready') = dec_indegs (get_succs adj u) indeg rest in
+      kahn adj (fuel - 1) ready' indeg' ranks' (next_r + 1)
+
+let topo_rank (f:func) : nat -> nat =
+  let n = length f.blocks in
+  if n <= 1 then (fun b -> b)
+  else
+    let adj = build_adj n f.blocks 0 PEquiv.Trie.Leaf in
+    let (_, reach) = collect_reach adj n [0] (PEquiv.Trie.insert PEquiv.Trie.Leaf 0 true) [0] in
+    let rlen = length reach in
+    let indeg = build_indeg adj reach PEquiv.Trie.Leaf in
+    let ready = init_ready reach indeg [] in
+    let (ranks, placed) = kahn adj rlen ready indeg PEquiv.Trie.Leaf 0 in
+    if placed = rlen then
+      (fun b -> match PEquiv.Trie.find ranks b with | Some r -> r | None -> n + b)
+    else
+      (fun b -> b)
+
+let rec min_blk (rank:nat -> nat) (fr:list entry) (best_b:nat) (best_r:nat) : nat =
+  match fr with
+  | [] -> best_b
+  | e :: tl ->
+    let r = rank e.blk in
+    if r < best_r then min_blk rank tl e.blk r else min_blk rank tl best_b best_r
 
 let rec first_k (b:nat) (fr:list entry) : option nat =
   match fr with
@@ -490,15 +618,15 @@ noeq type srun_result =
 (* Explores the frontier until it is empty. Returns the leaves (returns) and
    the entries that reached a cut point. The entries first given are run even
    when they stand at a cut point. *)
-let rec srunm_r (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
-                (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+let rec srunm_loop (rank:nat -> nat) (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
+                   (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
   : Tot srun_result (decreases budget) =
   match fr with
   | [] -> SROk c leaves cuts
   | e0 :: _ ->
     if budget = 0 then SROutOfFuel
     else
-      let b = min_blk fr e0.blk in
+      let b = min_blk rank fr e0.blk (rank e0.blk) in
       match first_k b fr with
       | None -> SRUnsupported
       | Some k0 ->
@@ -510,7 +638,12 @@ let rec srunm_r (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (bu
           | None -> SRUnsupported
           | Some (c2, succs, newleaves) ->
             let (here, go) = part stop succs in
-            srunm_r fvk v f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts)
+            srunm_loop rank fvk v f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts)
+
+let srunm_r (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
+            (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : srun_result =
+  srunm_loop (topo_rank f) fvk v f stop budget c fr leaves cuts
 
 let srunm (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:nat)
           (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
@@ -520,11 +653,11 @@ let srunm (fvk:nat -> nat -> nat) (v:view) (f:func) (stop:nat -> bool) (budget:n
   | _ -> None
 
 #push-options "--z3rlimit 150"
-let rec srunm_r_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
-                   (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+let rec srunm_loop_ok (rank:nat -> nat) (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
+                      (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
   : Lemma (requires front_ok asg x c fr /\ leaves_ok asg x c leaves /\ front_ok asg x c cuts /\
                     mworld asg x fvk v c)
-          (ensures (match srunm_r fvk v x.f stop budget c fr leaves cuts with
+          (ensures (match srunm_loop rank fvk v x.f stop budget c fr leaves cuts with
                     | SROk c' ls cs -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs
                     | _ -> True))
           (decreases budget) =
@@ -533,7 +666,7 @@ let rec srunm_r_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (st
   | e0 :: _ ->
     if budget = 0 then ()
     else begin
-      let b = min_blk fr e0.blk in
+      let b = min_blk rank fr e0.blk (rank e0.blk) in
       match first_k b fr with
       | None -> ()
       | Some k0 ->
@@ -558,12 +691,21 @@ let rec srunm_r_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (st
             front_append asg x c2 here cuts;
             leaves_append asg x c2 newleaves leaves;
             mworld_ext asg x fvk v c1 c2;
-            srunm_r_ok asg x fvk v stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts);
-            match srunm_r fvk v x.f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts) with
+            srunm_loop_ok rank asg x fvk v stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts);
+            match srunm_loop rank fvk v x.f stop (budget - 1) c2 (go @ rest) (newleaves @ leaves) (here @ cuts) with
             | SROk c3 _ _ -> ext_trans c c2 c3
             | _ -> ()
     end
 #pop-options
+
+let srunm_r_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
+               (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)
+  : Lemma (requires front_ok asg x c fr /\ leaves_ok asg x c leaves /\ front_ok asg x c cuts /\
+                    mworld asg x fvk v c)
+          (ensures (match srunm_r fvk v x.f stop budget c fr leaves cuts with
+                    | SROk c' ls cs -> ext c c' /\ leaves_ok asg x c' ls /\ front_ok asg x c' cs
+                    | _ -> True)) =
+  srunm_loop_ok (topo_rank x.f) asg x fvk v stop budget c fr leaves cuts
 
 let srunm_ok (asg:assignment) (x:ctx) (fvk:nat -> nat -> nat) (v:view) (stop:nat -> bool) (budget:nat)
              (c:circuit) (fr:list entry) (leaves:list leaf) (cuts:list entry)

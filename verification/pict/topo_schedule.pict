@@ -1,0 +1,9 @@
+# Pairwise test matrix for DAG topological scheduling in PEquiv.Sym.Front.
+CFG_SHAPE:    dag_reverse, dag_forward, dag_diamond_slow, loop_body_first, loop_exit_first, self_loop, single_block
+EDGE_FEATURE: normal, dup_switch_target, unreachable_cycle, unreachable_phi_pred
+PAIR_KIND:    equal, not_equal
+FUEL_MODE:    tight, generous
+
+IF [CFG_SHAPE] = "single_block" THEN [EDGE_FEATURE] = "normal";
+IF [CFG_SHAPE] = "self_loop" THEN [EDGE_FEATURE] = "normal" AND [FUEL_MODE] = "generous";
+IF [CFG_SHAPE] = "loop_body_first" OR [CFG_SHAPE] = "loop_exit_first" THEN [FUEL_MODE] = "generous";

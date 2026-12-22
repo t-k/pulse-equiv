@@ -3,7 +3,7 @@ CC = /usr/bin/clang
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror
 SAN_CFLAGS = -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: all test test-asan test-checked test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-dot test-const-lut test-internal-call test-span-synth test-tcb clean
+.PHONY: all test test-asan test-checked test-consumers e2e-ir test-fuzz-smoke test-oracle test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-dot test-const-lut test-internal-call test-topo-schedule test-span-synth test-tcb clean
 
 all: build/pequiv
 
@@ -126,6 +126,9 @@ test-const-lut: build/pequiv build/pair-checker
 test-internal-call: build/pequiv build/pair-checker
 	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/internal-call.py
 
+test-topo-schedule: build/pequiv build/pair-checker
+	PEQUIV=build/pequiv PEQUIV_REQUIRE_CHECKER=1 python3 test/topo-schedule.py
+
 test-span-synth: build/pequiv build/span-checker
 	python3 test/span-synth.py
 
@@ -134,7 +137,7 @@ test-tcb: build/pequiv build/pair-checker build/span-checker
 	FSTAR="$(FSTAR)" python3 tools/tcb-audit.py
 
 # Full Checked + Span + TCB verification gate (requires F*-extracted pair-checker, span-checker, and cadical).
-test-checked: build/pequiv build/pair-checker build/span-checker test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-dot test-const-lut test-internal-call test-span-synth test-tcb
+test-checked: build/pequiv build/pair-checker build/span-checker test-f64 test-outbuf test-ovf test-fuel-refusal test-pointer-readnone test-param-returned test-param-nofree test-pternlog test-shufflevector test-addp test-dot test-const-lut test-internal-call test-topo-schedule test-span-synth test-tcb
 	PEQUIV=build/pequiv python3 test/compare.py
 	PEQUIV=build/pequiv python3 test/suite.py
 
